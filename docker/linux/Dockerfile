@@ -1,19 +1,30 @@
-FROM alpine@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
-COPY --from=oci.17166969.xyz/owned-tools@sha256:aaec19e7a44cbc53b40db2d22093600ee888689b89be94da90e5398ed02f1883 /opt/laputa /opt/laputa
-ENV PATH=$PATH:/opt/laputa/bin
+FROM ghcr.io/joshuarli/musl-toolchain@sha256:f088acc11e8573ebee6a0b15c151c1f172ad5dfe902eea0d821830048035b8dd AS rust
+FROM oci.17166969.xyz/fleet/alpine@sha256:18e8d8bac0133eb0e38c6c29bf0ec278fab454b3af55de7326ef5b7afbddb793 AS base
+
+FROM base AS graphics-headers
+WORKDIR /sdk
+RUN apk update && apk fetch glib-dev harfbuzz-dev libva-dev && apk extract ./*.apk
+
+FROM base
+COPY --from=oci.17166969.xyz/owned-tools@sha256:be78618c72ffc8bba93ab4cab1ed965372d6a58050f749af1258f486513c2021 /opt/laputa /opt/laputa
+ENV PATH=/opt/laputa/cpython/bin:$PATH:/opt/laputa/bin
 
 RUN apk add --no-cache \
-        bash=5.3.9-r1 build-base=0.5-r4 pkgconf=2.5.1-r0 python3=3.14.10-r2 \
+        bash=5.3.9-r1 build-base=0.5-r4 pkgconf=2.5.1-r0 aws-lc=5.0.0-r3 \
         linux-headers=7.0.0-r1 curl=8.23.0-r0 xz=5.8.4-r0 bzip2 tar=1.35-r5 perl=5.42.3-r0 patchelf file=5.47-r2 \
         util-linux coreutils=9.11-r0 findutils diffutils time \
         wayland-dev wayland-protocols alsa-lib-dev \
         vulkan-loader-dev vulkan-headers \
         mesa-vulkan-swrast weston weston-backend-headless weston-clients weston-shell-desktop font-dejavu fontconfig \
-        libva-dev libdrm-dev mesa-va-gallium libva-utils \
-        rustup \
-        harfbuzz-dev freetype-dev \
+        libva libdrm-dev mesa-va-gallium libva-utils \
+        harfbuzz freetype-dev graphite2-dev pcre2-dev \
         font-noto font-noto-arabic font-noto-hebrew font-noto-devanagari font-noto-thai \
         font-noto-cjk font-noto-emoji
+
+COPY --from=graphics-headers /sdk/usr/lib/pkgconfig/glib-2.0.pc /sdk/usr/lib/pkgconfig/harfbuzz.pc /sdk/usr/lib/pkgconfig/libva.pc /usr/lib/pkgconfig/
+COPY --from=graphics-headers /sdk/usr/include/harfbuzz /usr/include/harfbuzz
+COPY --from=graphics-headers /sdk/usr/include/va /usr/include/va
+RUN ln -s libharfbuzz.so.0 /usr/lib/libharfbuzz.so && ln -s libva.so.2 /usr/lib/libva.so
 
 RUN archive=ffmpeg-fixtures-9.0.2-x86_64-unknown-linux-musl.tar.xz \
  && curl -fsSL --retry 3 "https://github.com/laputa-systems/ffmpeg-build/releases/download/release-ac29c7720327f7dee4ed4677ce8421673fcc3563/$archive" -o "/tmp/$archive" \
@@ -23,15 +34,14 @@ RUN archive=ffmpeg-fixtures-9.0.2-x86_64-unknown-linux-musl.tar.xz \
  && rm "/tmp/$archive"
 
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/ffmpeg-fixtures/bin:/opt/cargo/bin:$PATH
-RUN rustup-init -y --profile minimal --default-toolchain none
+COPY --from=rust /root/.rustup /opt/rustup
+COPY --from=rust /root/.cargo/bin /opt/cargo/bin
 
 COPY rust-toolchain.toml /tmp/rust-toolchain.toml
 RUN channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' /tmp/rust-toolchain.toml)" \
- && test -n "$channel" \
- && rustup toolchain install "$channel" --profile minimal \
-        -c rust-src -c clippy -t x86_64-unknown-linux-musl \
- && rustup default "$channel" \
- && rm /tmp/rust-toolchain.toml \
- && chmod -R a+rX /opt/rustup /opt/cargo
+ && test "$(rustup default | cut -d' ' -f1)" = "$channel-$(rustc --print host-tuple)" \
+ && rustup component list --installed | rg -x rust-src \
+ && rustup component list --installed | rg -x "clippy-$(rustc --print host-tuple)" \
+ && rm /tmp/rust-toolchain.toml
 
 WORKDIR /work
