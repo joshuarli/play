@@ -27,6 +27,18 @@ enum {
     PLAYER_MAC_EVENT_SCROLL = 5,
 };
 
+enum {
+    PLAYER_MAC_MEDIA_SUBTYPE = 8,
+    PLAYER_MAC_MEDIA_KEY_DOWN = 0x0A,
+    PLAYER_MAC_MEDIA_KEY_UP = 0x0B,
+    PLAYER_MAC_KEYTYPE_PLAY = 16,
+    PLAYER_MAC_KEYTYPE_PREVIOUS = 18,
+    PLAYER_MAC_KEYTYPE_NEXT = 17,
+    PLAYER_MAC_KEYCODE_F7 = 98,
+    PLAYER_MAC_KEYCODE_F8 = 100,
+    PLAYER_MAC_KEYCODE_F9 = 101,
+};
+
 #define PLAYER_MAC_PATH_MAX 4096
 
 struct PlayerMacInputEvent {
@@ -136,6 +148,46 @@ static void player_mac_stop_run_loop(void) {
 }
 
 static PlayerMacAppDelegate *player_mac_delegate;
+static id player_mac_media_monitor;
+
+static void player_mac_install_media_monitor(void) {
+    if (player_mac_media_monitor) {
+        return;
+    }
+    player_mac_media_monitor = [NSEvent
+        addLocalMonitorForEventsMatchingMask:NSEventMaskSystemDefined
+                                     handler:^NSEvent *(NSEvent *event) {
+        if (event.subtype != PLAYER_MAC_MEDIA_SUBTYPE || !player_mac_main_window) {
+            return event;
+        }
+        NSInteger data1 = event.data1;
+        int key_type = (int)((data1 & 0xFFFF0000) >> 16);
+        int key_state = (int)((data1 & 0x0000FF00) >> 8);
+        if (key_state != PLAYER_MAC_MEDIA_KEY_DOWN && key_state != PLAYER_MAC_MEDIA_KEY_UP) {
+            return event;
+        }
+        int key_code;
+        switch (key_type) {
+            case PLAYER_MAC_KEYTYPE_PREVIOUS:
+                key_code = PLAYER_MAC_KEYCODE_F7;
+                break;
+            case PLAYER_MAC_KEYTYPE_PLAY:
+                key_code = PLAYER_MAC_KEYCODE_F8;
+                break;
+            case PLAYER_MAC_KEYTYPE_NEXT:
+                key_code = PLAYER_MAC_KEYCODE_F9;
+                break;
+            default:
+                return event;
+        }
+        player_mac_push_input(player_mac_main_window, (struct PlayerMacInputEvent){
+            .kind = PLAYER_MAC_EVENT_KEY,
+            .key_code = key_code,
+            .pressed = key_state == PLAYER_MAC_MEDIA_KEY_DOWN ? 1 : 0,
+        });
+        return nil;
+    }];
+}
 
 static void player_mac_prepare_app(void) {
     if (player_mac_delegate) {
@@ -149,6 +201,7 @@ static void player_mac_prepare_app(void) {
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
     player_mac_delegate = [[PlayerMacAppDelegate alloc] init];
     app.delegate = player_mac_delegate;
+    player_mac_install_media_monitor();
 }
 
 struct PlayerMacBody {

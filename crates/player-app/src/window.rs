@@ -198,7 +198,22 @@ fn gui_key_name(code: u32) -> Option<String> {
         31 => "o",
         38 => "j",
         47 => ".",
+        98 => "F7",
+        100 => "F8",
+        101 => "F9",
         _ => return None,
     };
     Some(name.to_owned())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_function_keys_map_to_f7_f8_f9() {
+        assert_eq!(gui_key_name(98).as_deref(), Some("F7"));
+        assert_eq!(gui_key_name(100).as_deref(), Some("F8"));
+        assert_eq!(gui_key_name(101).as_deref(), Some("F9"));
+    }
 }

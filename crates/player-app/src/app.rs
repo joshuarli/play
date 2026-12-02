@@ -1555,6 +1555,9 @@ impl App {
             "DOWN" => self.set_volume((self.volume - 2.0) as f32),
             "9" => self.set_volume((self.volume + 2.0) as f32),
             "0" => self.set_volume((self.volume - 2.0) as f32),
+            "F7" => self.playlist_previous()?,
+            "F8" => self.set_paused(!self.paused)?,
+            "F9" => self.playlist_next()?,
             _ => {}
         }
         Ok(())
