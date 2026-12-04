@@ -61,7 +61,7 @@ Linux x86-64 musl uses the same engine and application as macOS. The platform sp
 | Window | `player-display/bridge/metal_window.m` | Wayland client |
 | Build | `scripts/build.sh`, `scripts/release.sh` | `scripts/build-linux.sh` |
 
-`scripts/build-linux.sh` builds `x86_64-unknown-linux-musl` with `-C target-feature=-crt-static`, because a static-pie with Wayland in NEEDED dies in the loader before `main`. It links the static prefix from `scripts/build-deps-linux.sh` and the shared FFmpeg runtime. The executable needs musl, the Vulkan loader, Wayland client, ALSA, the text stack, and the four FFmpeg runtime libraries (which need libva), and `scripts/audit-linux.sh` enforces the actual NEEDED set and RUNPATH. The scheduler can select VA-API or VideoToolbox and falls back to software when device setup fails; `docs/linux.md` covers the decoder status and drivers. There is no glibc build.
+`scripts/build-linux.sh` builds `x86_64-unknown-linux-musl` with `-C target-feature=-crt-static`, because a static-pie with Wayland in NEEDED dies in the loader before `main`. It links the static prefix from `scripts/build-deps-linux.sh` and the shared FFmpeg runtime. The executable needs musl, the Vulkan loader, Wayland client, ALSA, the text stack, and the four FFmpeg runtime libraries (whose libva dependencies are bundled in the runtime), and `scripts/audit-linux.sh` enforces the actual NEEDED set and RUNPATH. The scheduler can select VA-API or VideoToolbox and falls back to software when device setup fails; `docs/linux.md` covers the decoder status and drivers. There is no glibc build.
 
 ## Pins
 

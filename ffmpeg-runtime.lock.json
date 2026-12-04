@@ -3,11 +3,11 @@
   "repository": "laputa-systems/ffmpeg-build",
   "profile": "runtime",
   "ffmpeg": "9.0.2",
-  "release": "release-ac29c7720327f7dee4ed4677ce8421673fcc3563",
+  "release": "release-941c35359d442b01d14ef386ce9b381ac234bd52",
   "libraries": ["libavformat", "libavcodec", "libswscale", "libavutil"],
   "sha256": {
-    "aarch64-apple-darwin": "380471e07416eb636836d8428e8b2c6bf8052b8df030cff85e4008ccab70369d",
-    "aarch64-unknown-linux-musl": "db6364f646b763a7fe2560d38b29e985232c3925ab48347d3a4fa39a94b86549",
-    "x86_64-unknown-linux-musl": "9b917fe0939b31430a338b12033d80bac3d32b62777f26ffe44d4a71fc850e65"
+    "aarch64-apple-darwin": "655359de50c6eaa815ee41a9be6e945048dadd766f08eae161931171b730e404",
+    "aarch64-unknown-linux-musl": "abfdda63371178df196ef08c344e97437a20efb1774efe9c4aa742da36f96312",
+    "x86_64-unknown-linux-musl": "db6316f5ea8629f9fed6cc65cbc2aef85cd6f3e94a2a97eca4d5951c84615343"
   }
 }
