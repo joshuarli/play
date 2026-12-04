@@ -2,7 +2,7 @@
 
 Player is a local-only media player built on a Rust playback engine, the pinned shared FFmpeg n9.0.2 runtime, libplacebo, and an mpv-compatible application surface. The macOS release artifact is `dist/Player.app`; the Linux x86-64 musl artifact is `dist/player-x86_64-linux-musl.tar.xz`. The Cargo workspace manifest is at the repository root and the crates are under `crates/`.
 
-The roadmap, [docs/roadmap.md](docs/roadmap.md), holds all current and future work; its Status is the resume point.
+The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; it has no active campaign. Open tickets are in [TODO.md](TODO.md).
 
 ## Commands
 
@@ -56,6 +56,8 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds all current and future wo
 - [docs/ffmpeg.md](docs/ffmpeg.md): FFmpeg runtime pin, installed layout, fetch, link, and gates.
 - [docs/metrics.md](docs/metrics.md): measurement history and release budgets.
 - [docs/manual-checklist.md](docs/manual-checklist.md): owner-run visual and audio checks.
+- [docs/buildlib-adoption.md](docs/buildlib-adoption.md): BLD-2 record of the verified FFmpeg runtime acquisition.
+- [docs/rust-text-differential.md](docs/rust-text-differential.md): LAP-51 evidence for the Rust text stack against HarfBuzz and FreeType.
 - [docs/tui-design.md](docs/tui-design.md): terminal UI layout, art transport, and limits.
 - [docs/rfc/PLAY-30-osc-coordinates.md](docs/rfc/PLAY-30-osc-coordinates.md): draft OSC coordinate and injected-input contract.
 - [TODO.md](TODO.md): open work.
