@@ -48,7 +48,7 @@ There is no C playback loop or Meson player build.
 
 ## CLI
 
-Run `player -h` or `player --help` for the complete option reference, defaults, and examples. `--` ends option parsing. Unknown options are accepted and ignored for compatibility.
+Run `player -h` or `player --help` for the complete option reference, defaults, and examples; running `player` with no arguments prints the same text. The help ends with the owned-tool footer once, and no other output carries it. Usage and startup errors print `player: MESSAGE` to stderr and exit 1 (not the design-cli code 2; existing callers depend on 1). `--` ends option parsing. Unknown options are accepted and ignored for compatibility.
 
 Supported: `player FILE...`, `--tui`, `--gui`, `--gate` (GUI gate), `--fullscreen` and `--fs` (a window opens fullscreen unless `--fs=no` or `--geometry` is given), `--start`, `--playlist`, `--audio-file`, `--sub-file`, `--osc` and `--no-osc`, `--disable-art` (show no album art in the TUI or GUI), `--input-ipc-server`, `--audio-device` (Linux ALSA), `--geometry`, `--gpu-api=auto|vulkan|metal` (renderer backend; `auto` means `metal` on macOS and `vulkan` on Linux, `metal` is macOS-only, any other value fails startup; readable as `options/gpu-api`), `--frames`, `--term-playing-msg`, `--list-protocols`, `--version`, `--help`, and the playback, track, and OSD controls used by the OSC and local playback. `--tui` is audio-first and keeps `vo=null`; it is not a terminal video output.
 

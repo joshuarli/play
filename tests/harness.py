@@ -1030,6 +1030,18 @@ def gate_cli_help(results, args):
     protocols = invoke(["--list-protocols"])
     results.check("cli-help: footer excluded from normal output",
                   protocols.returncode == 0 and "Maintained by Joshua Li:" not in protocols.stdout)
+    version = invoke(["--version"])
+    results.check("cli-help: footer excluded from version output",
+                  version.returncode == 0 and version.stdout.startswith("player ") and
+                  "Maintained by Joshua Li:" not in version.stdout + version.stderr)
+    for argv, named in ((["--ytdl=yes"], "--ytdl"),
+                        (["--volume=loud"], "--volume"), (["--fs=maybe"], "--fs")):
+        failed = invoke(argv)
+        results.check(f"cli-help: usage error for {named} exits 1 on stderr only",
+                      failed.returncode == 1 and not failed.stdout and
+                      failed.stderr.startswith("player: ") and
+                      "Maintained by Joshua Li:" not in failed.stderr,
+                      f"exit {failed.returncode}: {failed.stderr.strip()}")
 
 
 def gate_cli(results, args):
