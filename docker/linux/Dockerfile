@@ -6,10 +6,11 @@ WORKDIR /sdk
 RUN apk update && apk fetch glib-dev harfbuzz-dev libva-dev && apk extract ./*.apk
 
 FROM base
+ADD --checksum=sha256:720a05ea4b6dbac75d19bb8fd9540e5083a429f0023aeb2bb08f19f97a1eb8dd https://mirror.17166969.xyz/current/alpine/keys/stuff-078fd572.rsa.pub /etc/apk/keys/stuff-078fd572.rsa.pub
 COPY --from=oci.17166969.xyz/owned-tools@sha256:df23a1a8a44386afea9a5c5325809f2dfb4c6657021a7c8eb839a435354015cb /opt/laputa /opt/laputa
 ENV PATH=/opt/laputa/cpython/bin:$PATH:/opt/laputa/bin
 
-RUN apk add --no-cache \
+RUN apk add --no-cache --repository=https://mirror.17166969.xyz/current/alpine/v3.24/main --repository=https://mirror.17166969.xyz/current/alpine/v3.24/community \
         bash=5.3.9-r1 build-base=0.5-r4 pkgconf=2.5.1-r0 aws-lc=5.0.0-r3 \
         linux-headers=7.0.0-r1 curl=8.23.0-r0 xz=5.8.4-r0 bzip2 tar=1.35-r5 perl=5.42.3-r0 patchelf file=5.47-r2 \
         util-linux coreutils=9.11-r0 findutils diffutils time \
