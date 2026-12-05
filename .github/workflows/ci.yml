@@ -55,6 +55,9 @@ jobs:
       - name: Test
         run: make test
 
+      - name: FFmpeg fetch boundary tests
+        run: scripts/linux-container.sh python3 -m unittest tests.test_ffmpeg_fetch -v
+
       - name: Verify tarball
         run: |
           python3 -m unittest discover -s tests -p test_release_archives.py

@@ -74,7 +74,7 @@ exit 0, `Ran 10 tests ... OK`). The injected faults each fail before installatio
 | --- | --- | --- |
 | wrong digest | pin digest zeroed, valid archive | `error: ... sha256 <hex> != pinned 000...` |
 | wrong size | pin `size` one byte over the archive | `error: ... size 3122496 != pinned 3122497` |
-| truncated download | HTTPS mirror behind a CONNECT proxy serves half the archive | `error: ... no URL served the pinned bytes: ... sha256 ...` |
+| truncated download | HTTPS mirror behind a CONNECT proxy serves half the archive (`tests/tls_fixture.py` mints a throwaway P-256 certificate in pure Python, no OpenSSL) | `error: ... no URL served the pinned bytes: ... sha256 ...` |
 | wrong target | `riscv64-unknown-linux-musl` | `error: target not supported: 'riscv64-unknown-linux-musl' (supported: [...])` |
 | truncated local archive | half the archive, original digest | `error: ... sha256 ... != pinned ...` |
 | manifest disagreement | archive target differs from the pin | `error: ... disagrees with ffmpeg-runtime.lock.json: ...` |
