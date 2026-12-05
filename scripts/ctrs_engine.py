@@ -66,6 +66,13 @@ def write_executable(path: Path, data: bytes) -> None:
     os.replace(partial, path)
 
 
+def required_env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise EngineError(f"{name} is not set; run this from a GitHub Actions job step")
+    return value
+
+
 def append(path: str, line: str) -> None:
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(line + "\n")
@@ -122,6 +129,8 @@ def start(log: Path) -> None:
             subprocess.run(["docker", "info"], check=True)
             return
         time.sleep(1)
+    daemon.terminate()
+    daemon.wait(timeout=STOP_SECONDS)
     sys.stderr.write(log.read_text(encoding="utf-8", errors="replace"))
     raise EngineError(f"ctrs engine did not answer on {SOCKET} within {START_SECONDS} s")
 
@@ -149,14 +158,14 @@ def main(argv: list[str]) -> int:
     args = root.parse_args(argv)
     try:
         if args.command == "install":
-            install(Path(os.environ["RUNNER_TEMP"]), os.environ["GITHUB_PATH"], os.environ["GITHUB_ENV"])
+            install(Path(required_env("RUNNER_TEMP")), required_env("GITHUB_PATH"), required_env("GITHUB_ENV"))
         elif args.command == "start":
-            start(Path(os.environ["CTRS_ENGINE_LOG"]))
+            start(Path(required_env("CTRS_ENGINE_LOG")))
         elif args.command == "stop":
             stop()
         else:
             root.print_help()
-    except EngineError as error:
+    except (EngineError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     return 0
