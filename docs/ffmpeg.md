@@ -38,7 +38,7 @@ An absolute path is rejected, so no build-tree path reaches the executable. The 
 - **Laputa.** The runtime's libraries are in `/usr/lib`, so build with `PLAYER_FFMPEG_RPATH=none` and the normal loader search finds them; `player` can live in `/usr/bin`.
 - **macOS.** `Player.app` sits in a directory whose `lib/` holds the pinned runtime's libraries: `<prefix>/Player.app` and `<prefix>/lib`. The executable links each library as `@rpath/<library>.<major>.dylib`, the producer's install name. An installer that cannot use that layout can add its own `LC_RPATH` with `install_name_tool -add_rpath` and must then re-sign the app ad hoc (`codesign --force --deep --sign - Player.app`).
 
-The runtime itself needs only musl and the system `libva` and `libva-drm` on Linux; dav1d and zlib are inside libavcodec and libavformat.
+On Linux the runtime itself needs only a musl loader; `libva` and `libva-drm` are bundled beside the FFmpeg libraries, while dav1d and zlib are inside libavcodec and libavformat. VA-API hardware decoding additionally needs a compatible host driver, discovered by libva under `/usr/lib/dri` or through its normal driver-path configuration; software decoding remains available without one.
 
 ## Fetch
 
@@ -76,7 +76,7 @@ Development and release trees use the installed layout. On Linux `scripts/instal
 - each pinned library carries its SONAME or install name;
 - the required playback demuxers (`mov`, `matroska`, `avi`, `mp3`, `flac`, `wav`, `ogg`) and decoders (`h264`, `hevc`, `libdav1d`, `vp9`, `mpeg4`, `png`, `mjpeg`) are present. macOS also needs the VideoToolbox hwaccels. Linux needs the native `av1` decoder and the VA-API hwaccels;
 - the license is GPL version 2 or later;
-- `dav1d` is the only external library, and `dav1d` and `zlib` are the only bundled dependencies.
+- `dav1d` is the only external library. macOS bundles only dav1d and zlib; Linux additionally bundles libva and libdrm, and the audit requires SONAMEs for the bundled `libva` and `libva-drm` libraries.
 
 The runtime also carries encoders, muxers, FFmpeg audio decoders, and filters for `ffmpeg` and `ffprobe`. Player does not use them, and its own code enforces that rather than the component list:
 

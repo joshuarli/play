@@ -111,10 +111,16 @@ def check():
 
     case("license is GPL version 2 or later", manifest.get("license") == "GPL version 2 or later",
          manifest.get("license"))
+    if target.endswith("-linux-musl"):
+        missing_va = [name for name in ("libva", "libva-drm") if not libraries.get(name, {}).get("soname")]
+        case("bundled VA libraries carry a soname", not missing_va, f"missing: {missing_va}")
     external = set(manifest.get("external_libraries", []))
     case("dav1d is the only external library", external == {"dav1d"}, sorted(external))
     bundled = set(manifest.get("bundled_dependencies", []))
-    case("dav1d and zlib are the only bundled dependencies", bundled == {"dav1d", "zlib"}, sorted(bundled))
+    expected_bundled = {"dav1d", "zlib"}
+    if target.endswith("-linux-musl"):
+        expected_bundled |= {"libdrm", "libva"}
+    case("bundled dependencies match the target contract", bundled == expected_bundled, sorted(bundled))
 
     failed = sum(1 for ok in results if not ok)
     print(f"TOTAL {len(results) - failed} passed, {failed} failed")
