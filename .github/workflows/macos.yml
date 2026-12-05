@@ -47,9 +47,9 @@ jobs:
       - name: Install build tools
         run: brew install pkgconf
 
-      - uses: laputa-systems/buildlib/setup@e17359d523dcc5eaa2639e675b98c40b3a17294d # v0.3.1 [pin:v0.5.0]
+      - uses: laputa-systems/buildlib/setup@93bc21bee5531eab4793e7a66649767d8bdd4337 # v0.13.0
         with:
-          tools: rg
+          tools: rg cpython
           lock: .github/tools.lock.json
 
       - name: Cache dependencies

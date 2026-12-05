@@ -58,6 +58,10 @@ jobs:
       - name: FFmpeg fetch boundary tests
         run: scripts/linux-container.sh python3 -m unittest tests.test_ffmpeg_fetch -v
 
+      - uses: laputa-systems/buildlib/setup@93bc21bee5531eab4793e7a66649767d8bdd4337 # v0.13.0
+        with:
+          tools: cpython
+          lock: .github/tools.lock.json
       - name: Verify tarball
         run: |
           python3 -m unittest discover -s tests -p test_release_archives.py
