@@ -20,7 +20,7 @@ contract, the application layout or any public Make target.
   and `buildlib.targets.target_for_triple`, imported from the pinned wheel by
   `scripts/fetch_ffmpeg_runtime.py` through `bootstrap/buildlib-run`.
 - **Supported targets.** Buildlib's set: `aarch64-apple-darwin`,
-  `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`. `riscv64-unknown-linux-musl`
+  `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`. any other target
   now fails with `target not supported` rather than an incidental missing-digest error.
 - **Output and error contracts.** The archive is still published atomically under
   `.work/tmp/ffmpeg-runtime`, extracted through a fresh staging directory, checked for
@@ -75,7 +75,7 @@ exit 0, `Ran 10 tests ... OK`). The injected faults each fail before installatio
 | wrong digest | pin digest zeroed, valid archive | `error: ... sha256 <hex> != pinned 000...` |
 | wrong size | pin `size` one byte over the archive | `error: ... size 3122496 != pinned 3122497` |
 | truncated download | HTTPS mirror behind a CONNECT proxy serves half the archive (`tests/tls_fixture.py` mints a throwaway P-256 certificate in pure Python, no OpenSSL) | `error: ... no URL served the pinned bytes: ... sha256 ...` |
-| wrong target | `riscv64-unknown-linux-musl` | `error: target not supported: 'riscv64-unknown-linux-musl' (supported: [...])` |
+| wrong target | `unsupported-target` | `error: target not supported: 'unsupported-target' (supported: [...])` |
 | truncated local archive | half the archive, original digest | `error: ... sha256 ... != pinned ...` |
 | manifest disagreement | archive target differs from the pin | `error: ... disagrees with ffmpeg-runtime.lock.json: ...` |
 | wrong archive name | local archive for another product version | `error: ... is not the pinned archive ...` |

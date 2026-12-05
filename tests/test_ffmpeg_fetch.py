@@ -183,11 +183,11 @@ class FetchTest(unittest.TestCase):
     def test_rejects_an_unsupported_target(self):
         archive = make_archive(self.base)
         pin = json.loads(make_pin(self.base, archive).read_text())
-        pin["sha256"]["riscv64-unknown-linux-musl"] = digest(archive)
+        pin["sha256"]["unsupported-target"] = digest(archive)
         (self.base / "ffmpeg-runtime.lock.json").write_text(json.dumps(pin))
-        result = run_helper(self.base, "riscv64-unknown-linux-musl", str(archive))
+        result = run_helper(self.base, "unsupported-target", str(archive))
         self.assertEqual(result.returncode, 1)
-        self.assertIn("target not supported: 'riscv64-unknown-linux-musl'", result.stderr)
+        self.assertIn("target not supported: 'unsupported-target'", result.stderr)
 
     def test_rejects_a_wrong_digest(self):
         archive = make_archive(self.base)
