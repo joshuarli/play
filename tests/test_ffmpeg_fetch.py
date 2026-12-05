@@ -9,8 +9,13 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tls_fixture import self_signed_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOTSTRAP = ROOT / "bootstrap" / "buildlib-run"
@@ -221,17 +226,11 @@ class FetchTest(unittest.TestCase):
         target.parent.mkdir(parents=True)
         target.write_bytes(data[: len(data) // 2])
 
-        openssl = shutil.which("openssl")
-        if not openssl:
-            self.skipTest("requires openssl to generate a test certificate")
         certificate = base / "cert.pem"
         key = base / "key.pem"
-        subprocess.run(
-            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
-             "-out", str(certificate), "-days", "1", "-subj", "/CN=github.com",
-             "-addext", "subjectAltName=DNS:github.com"],
-            check=True, capture_output=True,
-        )
+        identity = self_signed_identity("github.com")
+        certificate.write_text(identity.certificate_pem)
+        key.write_text(identity.key_pem)
 
         warm_bootstrap()
         tls, proxy = start_tunnel(server_root, certificate, key)
