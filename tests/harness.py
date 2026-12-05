@@ -2528,6 +2528,7 @@ def run_script_gate(results, name, command):
 UNIT_TESTS = (
     ("scripts", "test_perfstat.py", ("ComparePairedTests", "MetricFloorTests", "CpuSecondsTests",
                                      "ResultWritingTests", "RangeStatsTests")),
+    ("scripts", "test_ctrs_engine.py", ()),
     ("tests", "test_harness.py", ()),
 )
 
