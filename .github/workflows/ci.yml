@@ -56,7 +56,7 @@ jobs:
         run: make test
 
       - name: FFmpeg fetch boundary tests
-        run: bootstrap/buildlib-run -- -m unittest tests.test_ffmpeg_fetch -v
+        run: scripts/linux-container.sh python3 -m unittest tests.test_ffmpeg_fetch -v
 
       - name: Verify tarball
         run: |

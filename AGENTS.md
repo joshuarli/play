@@ -23,7 +23,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
 
 - Costs (M-series Mac, busy host, observations): `make test` 202 s warm; cold (empty `.work` and `target`) 481 s before it built the release app, which adds 287 s; it runs `build/mpv`, `scripts/release.sh`, then `tests/run.sh suite` (489 checks, workspace `cargo test` inside the `rust-link` gate). `make lint` 41 s warm, 187 s cold. Python unit tests are outside `make test`: `python3 -m unittest discover -s tests -p 'test_*.py'` 235 s, `-s scripts` 1 s (PLAY-56).
 - The `fixtures` gate compares stream structure against `tests/fixtures/manifest.json` on every platform; byte hashes vary with the host's encoder libraries.
-- CI: `ci.yml` (Linux musl container) runs `make test` on pull requests; `lint.yml` runs `make lint`; the Linux job also runs `tests/test_ffmpeg_fetch.py` under the pinned buildlib Python; `macos.yml` builds and verifies the app and runs no tests.
+- CI: `ci.yml` (Linux musl container) runs `make test` on pull requests; `lint.yml` runs `make lint`; the Linux job also runs `tests/test_ffmpeg_fetch.py` in the Linux container; `macos.yml` builds and verifies the app and runs no tests.
 - Guards by boundary (gates are `tests/run.sh GATE`; unit tests ship in each crate):
   - CLI flags, help text, exit codes: gates `cli`, `cli-help`; `crates/player-app/src/options.rs` tests.
   - Local-only input and wrappers: `local-only`, `local-paths`; `crates/player-core/src/input.rs` tests; `scripts/audit.sh`.
