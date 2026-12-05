@@ -1,0 +1,78 @@
+name: ctrs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.head_ref || github.run_id }}"
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+jobs:
+  linux-ctrs:
+    name: Linux x86-64 musl on ctrs
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .work/deps/linux
+            .work/deps/player-linux/target
+            .work/deps/rust-fontconfig
+            .work/deps/ffmpeg-runtime
+            .work/home/cargo
+          key: player-linux-deps-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'ffmpeg-runtime.lock.json', 'scripts/fetch-ffmpeg-runtime.sh', 'scripts/fetch_ffmpeg_runtime.py', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            player-linux-deps-
+
+      - uses: laputa-systems/buildlib/setup@232ff3c587ba7561129c22dbec21348ec315a534 # v0.9.0
+        with:
+          tools: cpython
+          lock: .github/tools.lock.json
+
+      - name: Install ctrs
+        run: scripts/ctrs_engine.py install
+
+      - name: Start the ctrs engine
+        run: scripts/ctrs_engine.py start
+
+      - name: Build release tarball
+        run: make linux
+
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Test
+        run: make test
+
+      - name: FFmpeg fetch boundary tests
+        run: scripts/linux-container.sh python3 -m unittest tests.test_ffmpeg_fetch -v
+
+      - name: Stop the ctrs engine
+        if: ${{ !cancelled() && env.CTRS_ENGINE_LOG != '' }}
+        run: scripts/ctrs_engine.py stop
+
+      - name: Upload the engine log
+        if: ${{ always() && env.CTRS_ENGINE_LOG != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ctrs-engine-log
+          path: ${{ env.CTRS_ENGINE_LOG }}
+          if-no-files-found: error
