@@ -293,4 +293,56 @@ mod tests {
         second.write_all(b"{\"command\":[\"b\"]}\n").unwrap();
         assert_eq!(poll_until(&mut server, 1), vec![command("b")]);
     }
+
+    fn read_line(client: &mut UnixStream) -> String {
+        client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while byte[0] != b'\n' {
+            client.read_exact(&mut byte).unwrap();
+            line.push(byte[0]);
+        }
+        String::from_utf8(line).unwrap()
+    }
+
+    #[test]
+    fn replies_and_events_reach_the_client_as_json_lines() {
+        let dir = Directory::new();
+        let mut server = IpcServer::bind(&dir.socket()).unwrap();
+        server.send(&reply(0, Ok(NativeValue::None)));
+        let mut client = UnixStream::connect(dir.socket()).unwrap();
+        client.write_all(b"{\"command\":[\"a\"]}\n").unwrap();
+        assert_eq!(poll_until(&mut server, 1), vec![command("a")]);
+        server.send(&reply(3, Ok(NativeValue::Int(5))));
+        server.send(&NativeValue::Double(f64::NAN));
+        server.send(&reply(4, Ok(NativeValue::None)));
+        server.send(&reply(5, Err("property unavailable".to_owned())));
+        server.send(&event("pause", vec![("reason".to_owned(), NativeValue::String("user".to_owned()))]));
+        assert_eq!(read_line(&mut client), "{\"error\":\"success\",\"data\":5,\"request_id\":3}\n");
+        assert_eq!(read_line(&mut client), "{\"error\":\"success\",\"request_id\":4}\n");
+        assert_eq!(read_line(&mut client), "{\"error\":\"property unavailable\",\"request_id\":5}\n");
+        assert_eq!(read_line(&mut client), "{\"event\":\"pause\",\"reason\":\"user\"}\n");
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_is_dropped_once_its_backlog_passes_8_mib() {
+        let dir = Directory::new();
+        let mut server = IpcServer::bind(&dir.socket()).unwrap();
+        let mut stalled = UnixStream::connect(dir.socket()).unwrap();
+        stalled.write_all(b"{\"command\":[\"a\"]}\n").unwrap();
+        assert_eq!(poll_until(&mut server, 1), vec![command("a")]);
+        let chunk = NativeValue::String("x".repeat(64 * 1024));
+        let mut sent = 0;
+        while server.client.is_some() && sent < 1024 {
+            server.send(&chunk);
+            sent += 1;
+        }
+        assert!(server.client.is_none(), "a stalled client kept the server buffering");
+        assert!((128..1024).contains(&sent), "dropped after {sent} messages of 64 KiB");
+        let mut next = UnixStream::connect(dir.socket()).unwrap();
+        next.write_all(b"{\"command\":[\"b\"]}\n").unwrap();
+        assert_eq!(poll_until(&mut server, 1), vec![command("b")]);
+        server.send(&reply(1, Ok(NativeValue::Bool(true))));
+        assert_eq!(read_line(&mut next), "{\"error\":\"success\",\"data\":true,\"request_id\":1}\n");
+    }
 }

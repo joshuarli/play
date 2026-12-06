@@ -282,6 +282,69 @@ mod insertion_tests {
         list.insert(99, vec![entry("X")]);
         assert_eq!(list.current(), None);
     }
+
+    fn names(list: &Playlist) -> Vec<&str> {
+        list.entries().iter().map(|entry| entry.path.as_str()).collect()
+    }
+
+    fn abcd(current: usize) -> Playlist {
+        let mut list = Playlist::new();
+        for path in ["A", "B", "C", "D"] {
+            list.push(entry(path));
+        }
+        list.set_current(Some(current));
+        list
+    }
+
+    #[test]
+    fn removal_keeps_the_active_entry_or_forgets_it() {
+        for (index, current) in [(0, Some(1)), (1, Some(1)), (2, None), (3, Some(2))] {
+            let mut list = abcd(2);
+            assert_eq!(list.remove(index).map(|entry| entry.path), Some(["A", "B", "C", "D"][index].to_owned()));
+            assert_eq!(list.current(), current, "removing {index}");
+            assert_eq!(list.count(), 3);
+        }
+        let mut list = abcd(2);
+        assert!(list.remove(4).is_none());
+        assert_eq!((list.count(), list.current()), (4, Some(2)));
+        list.clear();
+        assert_eq!((list.count(), list.current(), list.next_index()), (0, None, None));
+    }
+
+    #[test]
+    fn moving_entries_follows_the_active_one() {
+        for (from, to, order, current) in [
+            (2, 0, "CABD", 0),
+            (0, 3, "BCDA", 1),
+            (0, 2, "BCAD", 1),
+            (3, 1, "ADBC", 3),
+            (3, 2, "ABDC", 3),
+            (1, 0, "BACD", 2),
+            (0, 1, "BACD", 2),
+            (3, 3, "ABCD", 2),
+        ] {
+            let mut list = abcd(2);
+            assert!(list.move_entry(from, to));
+            assert_eq!(names(&list).concat(), order, "move {from} to {to}");
+            assert_eq!(list.current_entry().unwrap().path, "C", "move {from} to {to}");
+            assert_eq!(list.current(), Some(current), "move {from} to {to}");
+        }
+        let mut list = abcd(2);
+        assert!(!list.move_entry(4, 0));
+        assert!(!list.move_entry(0, 4));
+        assert_eq!(names(&list).concat(), "ABCD");
+    }
+
+    #[test]
+    fn navigation_stops_at_both_ends_and_selection_must_exist() {
+        let mut list = abcd(0);
+        assert_eq!((list.previous_index(), list.next_index()), (None, Some(1)));
+        list.set_current(Some(3));
+        assert_eq!((list.previous_index(), list.next_index()), (Some(2), None));
+        list.set_current(Some(4));
+        assert_eq!((list.current(), list.current_entry().map(|entry| entry.path.clone())), (None, None));
+        assert_eq!((list.previous_index(), list.next_index()), (None, None));
+    }
 }
 
 #[cfg(test)]
@@ -339,6 +402,54 @@ mod read_tests {
         let entries = scratch.read("utf8.m3u8", "#EXTINF:1,Caf\u{e9}\ncaf\u{e9} \u{65e5}\u{672c}.wav\n".as_bytes()).unwrap();
         assert_eq!(paths(&entries), scratch.paths(&["caf\u{e9} \u{65e5}\u{672c}.wav"]));
         assert_eq!(entries[0].title.as_deref(), Some("Caf\u{e9}"));
+    }
+
+    #[test]
+    fn m3u_titles_apply_to_the_next_entry_and_comments_are_skipped() {
+        let scratch = Scratch::new();
+        let text = "#EXTM3U\n#EXTINF:1,  First \n\n  a.wav  \n# comment\n#EXTINF:2,\nb.wav\n/abs/c.wav\nhttps://example.com/d.wav\n";
+        let entries = scratch.read("titles.m3u", text.as_bytes()).unwrap();
+        let mut expected = scratch.paths(&["a.wav", "b.wav"]);
+        expected.push("/abs/c.wav".to_owned());
+        assert_eq!(paths(&entries), expected);
+        let titles: Vec<Option<&str>> = entries.iter().map(|entry| entry.title.as_deref()).collect();
+        assert_eq!(titles, [Some("First"), None, None]);
+    }
+
+    #[test]
+    fn pls_reads_only_file_keys() {
+        let scratch = Scratch::new();
+        let text = "[playlist]\nNumberOfEntries=3\nFile1 = a.wav\nTitle1=Alpha\nfile2=sub/b.wav\nLength1=3\nnot a pair\nFILE3=http://example.com/x.wav\n";
+        let entries = scratch.read("list.PLS", text.as_bytes()).unwrap();
+        assert_eq!(paths(&entries), scratch.paths(&["a.wav", "sub/b.wav"]));
+        assert!(entries.iter().all(|entry| entry.title.is_none()));
+    }
+
+    #[test]
+    fn a_directory_lists_its_media_files_in_order() {
+        let scratch = Scratch::new();
+        for name in ["b.MKV", "a.mp3", "notes.txt", "c.opus", "noext"] {
+            std::fs::write(scratch.0.join(name), b"").unwrap();
+        }
+        std::fs::create_dir(scratch.0.join("d.mp4")).unwrap();
+        let entries = entries_for_path(scratch.0.to_str().unwrap()).unwrap();
+        assert_eq!(paths(&entries), scratch.paths(&["a.mp3", "b.MKV", "c.opus"]));
+        let empty = Scratch::new();
+        std::fs::write(empty.0.join("notes.txt"), b"").unwrap();
+        assert!(entries_for_path(empty.0.to_str().unwrap()).unwrap_err().ends_with("has no playable files"));
+    }
+
+    #[test]
+    fn a_path_is_read_as_a_playlist_only_by_its_extension() {
+        let scratch = Scratch::new();
+        let list = scratch.0.join("set.M3U8");
+        std::fs::write(&list, b"a.wav\n").unwrap();
+        assert_eq!(paths(&entries_for_path(list.to_str().unwrap()).unwrap()), scratch.paths(&["a.wav"]));
+        let media = scratch.0.join("clip.mkv");
+        assert_eq!(paths(&entries_for_path(media.to_str().unwrap()).unwrap()), [media.to_str().unwrap()]);
+        assert!(entries_for_path("https://example.com/list.m3u").is_err());
+        assert_eq!(read_playlist("https://example.com/list.m3u").unwrap_err(), "Refusing non-local playlist");
+        assert!(read_playlist(scratch.0.join("missing.m3u").to_str().unwrap()).unwrap_err().starts_with("cannot read playlist"));
     }
 
     #[test]

@@ -377,4 +377,91 @@ mod tests {
         assert!(parse_json("[1,").is_err());
         assert!(parse_json("true false").is_err());
     }
+
+    fn string(text: &str) -> NativeValue {
+        NativeValue::String(text.to_owned())
+    }
+
+    #[test]
+    fn parses_every_json_form_it_accepts() {
+        let cases: Vec<(&str, NativeValue)> = vec![
+            (" \t\r\n null \n", NativeValue::None),
+            ("false", NativeValue::Bool(false)),
+            ("-0", NativeValue::Int(0)),
+            ("-42", NativeValue::Int(-42)),
+            ("9223372036854775807", NativeValue::Int(i64::MAX)),
+            ("9223372036854775808", NativeValue::Double(9_223_372_036_854_775_808.0)),
+            ("-2.5", NativeValue::Double(-2.5)),
+            ("1e3", NativeValue::Double(1000.0)),
+            ("2.5E-1", NativeValue::Double(0.25)),
+            ("4e+1", NativeValue::Double(40.0)),
+            (r#""\/\b\f\r\t\\""#, string("/\u{08}\u{0c}\r\t\\")),
+            (r#""\u00E9\u00e9""#, string("\u{e9}\u{e9}")),
+            (r#""\ud83d\ude00""#, string("\u{1f600}")),
+            ("\"caf\u{e9} \u{65e5} \u{1f600}\"", string("caf\u{e9} \u{65e5} \u{1f600}")),
+            ("[ ]", NativeValue::Array(vec![])),
+            ("[ 1 , [ ] ]", NativeValue::Array(vec![NativeValue::Int(1), NativeValue::Array(vec![])])),
+            ("{ }", NativeValue::Map(vec![])),
+            (
+                r#"{ "b" : 1 , "a" : { "c" : true } }"#,
+                NativeValue::Map(vec![
+                    ("a".to_owned(), NativeValue::Map(vec![("c".to_owned(), NativeValue::Bool(true))])),
+                    ("b".to_owned(), NativeValue::Int(1)),
+                ]),
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(parse_json(text), Ok(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_json() {
+        let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(parse_json(&nested(65)).is_ok());
+        assert_eq!(parse_json(&nested(66)), Err(JsonError));
+        let objects = |depth: usize| format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+        assert!(parse_json(&objects(64)).is_ok());
+        assert_eq!(parse_json(&objects(65)), Err(JsonError));
+        for text in [
+            "", "nul", "tru", "fals", "x", "-", "-a", "01x", "1.", "1.e5", "1e", "1e+", "+1",
+            r#""open"#, r#""\x""#, r#""\u12""#, r#""\u12g4""#, r#""\ud83d""#, r#""\ud83dx""#,
+            r#""\ud83d\u0041""#, "\"\u{1}\"", "[1 2]", "[1,]", "{1:2}", r#"{"a" 1}"#, r#"{"a":1,}"#,
+            r#"{"a":1 "b":2}"#,
+        ] {
+            assert_eq!(parse_json(text), Err(JsonError), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn formats_escapes_and_refuses_what_json_cannot_hold() {
+        let value = NativeValue::Map(vec![
+            ("k\"".to_owned(), NativeValue::Array(vec![
+                NativeValue::None,
+                NativeValue::Bool(false),
+                NativeValue::Int(-7),
+                NativeValue::Double(0.5),
+                string("\"\\\u{08}\u{0c}\n\r\t\u{01}\u{1f} \u{e9}"),
+            ])),
+            ("z".to_owned(), NativeValue::Map(vec![])),
+        ]);
+        assert_eq!(
+            format_json(&value).unwrap(),
+            r#"{"k\"":[null,false,-7,0.5,"\"\\\b\f\n\r\t\u0001\u001f é"],"z":{}}"#
+        );
+        assert_eq!(format_json(&NativeValue::Double(f64::NAN)), Err(JsonError));
+        assert_eq!(format_json(&NativeValue::Double(f64::INFINITY)), Err(JsonError));
+        let mut deep = NativeValue::None;
+        for _ in 0..64 {
+            deep = NativeValue::Array(vec![deep]);
+        }
+        assert!(format_json(&deep).is_ok());
+        assert_eq!(format_json(&NativeValue::Array(vec![deep])), Err(JsonError));
+        let mut map = NativeValue::None;
+        for _ in 0..64 {
+            map = NativeValue::Map(vec![("a".to_owned(), map)]);
+        }
+        assert!(format_json(&map).is_ok());
+        assert_eq!(format_json(&NativeValue::Map(vec![("a".to_owned(), map)])), Err(JsonError));
+    }
 }

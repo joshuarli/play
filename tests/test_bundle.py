@@ -1,6 +1,9 @@
+import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import tempfile
 import unittest
@@ -102,6 +105,114 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             self.assertTrue(extra.is_symlink())
             self.assertTrue((linux_lib / "libavcodec.so.63").is_symlink())
             self.assertEqual(library.read_bytes(), b"vulkan")
+
+    def test_bundle_rewrites_install_names_rpaths_and_metadata(self):
+        with self.fixture() as (root, environment, log):
+            result = self.bundle(root, environment)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            contents = root / "dist/Player.app/Contents"
+            executable = contents / "MacOS/player"
+            vulkan = contents / "Frameworks/libvulkan.1.dylib"
+            dep = contents / "Frameworks/libdep.dylib"
+            prefix = root / ".work/deps/release/lib"
+            calls = [line.split(" ", 1) for line in log.read_text().splitlines()]
+            self.assertEqual([args for tool, args in calls if tool == "install_name_tool"], [
+                f"-change {prefix}/libvulkan.1.dylib @rpath/libvulkan.1.dylib {executable}",
+                f"-id @rpath/libvulkan.1.dylib {vulkan}",
+                f"-change @loader_path/libdep.dylib @rpath/libdep.dylib {vulkan}",
+                f"-id @rpath/libdep.dylib {dep}",
+                f"-delete_rpath /build/lib {executable}",
+                f"-add_rpath @executable_path/../Frameworks {executable}",
+            ])
+            self.assertEqual(
+                sorted(args for tool, args in calls if tool == "codesign"),
+                sorted([f"--force --sign - {path}" for path in (
+                    executable, vulkan, dep, contents / "Frameworks/libMoltenVK.dylib",
+                )] + [f"--force --deep --sign - {root / 'dist/Player.app'}"]),
+            )
+            self.assertEqual(result.stdout.splitlines()[-1], "frameworks: libdep.dylib, libvulkan.1.dylib")
+            with open(contents / "Info.plist", "rb") as handle:
+                info = plistlib.load(handle)
+            self.assertEqual(
+                {key: info[key] for key in ("CFBundleExecutable", "CFBundleShortVersionString", "CFBundleVersion", "PlayerFFmpegRuntime")},
+                {"CFBundleExecutable": "player", "CFBundleShortVersionString": "1.0.0", "CFBundleVersion": "1.0.0", "PlayerFFmpegRuntime": "9.0.2+fixture"},
+            )
+            icd = json.loads((contents / "Resources/vulkan/icd.d/MoltenVK_icd.json").read_text())
+            self.assertEqual(icd, {"ICD": {"library_path": "../../../Frameworks/libMoltenVK.dylib"}})
+            stamp = json.loads((contents / "Resources/build.json").read_text())
+            self.assertEqual(stamp, {"release_binary_sha256": hashlib.sha256(b"player").hexdigest(), "revision": "fixture"})
+            self.assertEqual(os.readlink(root / "dist/lib"), "../.work/deps/ffmpeg-runtime/aarch64-apple-darwin/lib")
+
+    def test_bundle_refuses_homebrew_and_unpinned_ffmpeg_links(self):
+        for extra, message in (
+            ("/opt/homebrew/lib/libz.1.dylib", "Homebrew dependency in"),
+            ("/usr/local/lib/libavcodec.62.dylib", "player links FFmpeg ['/usr/local/lib/libavcodec.62.dylib'], the pin wants []"),
+        ):
+            with self.subTest(extra=extra), self.fixture() as (root, environment, log):
+                result = self.bundle(root, dict(environment, FAKE_EXTRA_DEP=extra))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("install_name_tool", log.read_text() if log.exists() else "")
+
+    @contextlib.contextmanager
+    def fixture(self):
+        scratch = ROOT / ".work/tmp"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch, prefix="bundle-test-") as directory:
+            root = Path(directory)
+            tools = root / "tools"
+            tools.mkdir()
+            log = root / "tools.log"
+            self.executable(tools / "otool", '''#!/bin/sh
+printf '%s:\n' "$2"
+case "$1:$2" in
+  -L:*/Contents/MacOS/player)
+    printf '\t%s/libvulkan.1.dylib (compatibility version 1.0.0, current version 1.0.0)\n' "$FAKE_PREFIX_LIB"
+    printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n'
+    if [ -n "$FAKE_EXTRA_DEP" ]; then printf '\t%s (compatibility version 1.0.0, current version 1.0.0)\n' "$FAKE_EXTRA_DEP"; fi ;;
+  -L:*/libvulkan.1.dylib) printf '\t@loader_path/libdep.dylib (compatibility version 1.0.0, current version 1.0.0)\n' ;;
+  -l:*/Contents/MacOS/player)
+    printf 'Load command 12\n          cmd LC_RPATH\n      cmdsize 32\n         path /build/lib (offset 12)\n'
+    printf 'Load command 13\n          cmd LC_RPATH\n      cmdsize 40\n         path @loader_path/../lib (offset 12)\n' ;;
+esac
+''')
+            for name in ("install_name_tool", "codesign"):
+                self.executable(tools / name, f'#!/bin/sh\nprintf "%s %s\\n" {name} "$*" >> "{log}"\n')
+            self.executable(tools / "strip", "#!/bin/sh\nexit 0\n")
+            self.executable(tools / "lipo", '''#!/usr/bin/python3
+import shutil, sys
+shutil.copyfile(sys.argv[3], sys.argv[5])
+''')
+            self.executable(tools / "git", "#!/bin/sh\nprintf 'fixture\\n'\n")
+            (root / "ffmpeg-runtime.lock.json").write_text(json.dumps({
+                "ffmpeg": "9.0.2", "release": "fixture", "libraries": [],
+            }))
+            app = root / "crates/player-app"
+            app.mkdir(parents=True)
+            (app / "Cargo.toml").write_text('[package]\nname = "player-app"\nversion = "1.0.0"\n')
+            binary = root / "target/dist/player"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"player")
+            binary.chmod(0o755)
+            lib = root / ".work/deps/release/lib"
+            lib.mkdir(parents=True)
+            for name in ("libvulkan.1.dylib", "libdep.dylib", "libMoltenVK.dylib"):
+                (lib / name).write_bytes(name.encode())
+            icd = root / ".work/deps/release/share/vulkan/icd.d/MoltenVK_icd.json"
+            icd.parent.mkdir(parents=True)
+            icd.write_text(json.dumps({"ICD": {"library_path": "original"}}))
+            manifest = root / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin/share/ffmpeg-build/manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({"libraries": {}}))
+            environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], FAKE_PREFIX_LIB=str(lib))
+            environment.pop("FFMPEG_PREFIX", None)
+            environment.pop("FAKE_EXTRA_DEP", None)
+            yield root, environment, log
+
+    @staticmethod
+    def bundle(root, environment):
+        return subprocess.run(["python3", str(ROOT / "scripts/bundle.py"), str(root)],
+                              env=environment, capture_output=True, text=True)
 
     @staticmethod
     def executable(path, contents):

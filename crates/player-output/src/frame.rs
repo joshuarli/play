@@ -735,6 +735,12 @@ mod tests {
         assert!(validate_planes(PixelLayout::Yuv420p10, &short_row, &specs).is_err());
         let short_buffer = [Plane { data: &data[..15], stride: 8, width: 4, height: 2 }];
         assert!(validate_planes(PixelLayout::Yuv420p10, &short_buffer, &specs).is_err());
+        let exact = [Plane { data: &data, stride: 8, width: 4, height: 2 }];
+        assert_eq!(validate_planes(PixelLayout::Yuv420p10, &exact, &specs), Ok(()));
+        for (width, height) in [(0, 2), (4, 0)] {
+            let empty = [Plane { data: &data, stride: 8, width, height }];
+            assert!(validate_planes(PixelLayout::Yuv420p10, &empty, &specs).is_err(), "{width}x{height}");
+        }
     }
 
     fn nv12_matches_yuv420(open: OpenGpu) {
