@@ -147,6 +147,7 @@ mod tests {
             rescale_to_seconds(-90_000, 1, 90_000).unwrap(),
             -1.0
         ));
+        assert!(close(rescale_to_seconds(3, 1001, 30_000).unwrap(), 0.1001));
         assert_eq!(rescale_to_seconds(NOPTS, 1, 90_000), None);
         assert_eq!(rescale_to_seconds(100, 1, 0), None);
     }
@@ -230,6 +231,7 @@ mod tests {
         assert_eq!(judge_frame(1.05, 1.0), FrameVerdict::Wait);
         assert_eq!(judge_frame(1.0, 1.0), FrameVerdict::Present);
         assert_eq!(judge_frame(0.95, 1.0), FrameVerdict::Present);
+        assert_eq!(judge_frame(0.0, MAX_LATE_SECONDS), FrameVerdict::Present);
         assert_eq!(judge_frame(0.5, 1.0), FrameVerdict::DropLate);
         assert_eq!(judge_frame(-100.0, 1.0), FrameVerdict::DropLate);
     }

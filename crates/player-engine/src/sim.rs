@@ -182,6 +182,7 @@ mod tests {
         sends: usize,
         fail_at_send: Option<usize>,
         chunk_seconds: f64,
+        reject_reconfigure: bool,
     }
 
     impl FakeAudioDecoder {
@@ -191,6 +192,7 @@ mod tests {
                 sends: 0,
                 fail_at_send: None,
                 chunk_seconds,
+                reject_reconfigure: false,
             }
         }
     }
@@ -223,6 +225,13 @@ mod tests {
 
         fn flush(&mut self) {
             self.pending.clear();
+        }
+
+        fn reconfigure(&mut self, _info: &player_media::StreamInfo) -> Result<(), String> {
+            if self.reject_reconfigure {
+                return Err("unsupported codec".to_string());
+            }
+            Ok(())
         }
     }
 
@@ -1403,5 +1412,210 @@ mod tests {
             "the late frame stayed in native storage"
         );
         h.assert_accounting();
+    }
+
+    #[test]
+    fn every_command_the_state_rejects_is_counted() {
+        let mut h = Harness::new(FakeDemux::av(0.4, 25.0, 0.04), false);
+        h.run(300, DT, &[(5, Command::Close)]);
+        assert_eq!(h.sim.state(), State::Idle);
+        h.sim.send(Command::Pause(true));
+        h.sim.send(Command::DisableAudio);
+        h.sim.send(Command::Seek(0.2, SeekPrecision::Exact, 1));
+        h.step_checked(DT);
+        assert_eq!(h.sim.state(), State::Idle);
+        assert_eq!(h.stats().commands_ignored, 3);
+        assert_eq!(h.stats().seeks_completed, 0);
+    }
+
+    #[test]
+    fn switching_to_an_unusable_audio_track_keeps_the_current_one() {
+        let mut h = Harness::new(FakeDemux::build(2.0, 25.0, 0.04, 2, false, false), false);
+        h.sim.open();
+        for _ in 0..10 {
+            h.step_checked(DT);
+        }
+        h.sim.send(Command::SwitchAudio(5));
+        h.step_checked(DT);
+        assert_eq!(h.stats().commands_ignored, 1, "a missing track was not ignored");
+        h.sim.test_handles().1.reject_reconfigure = true;
+        h.sim.send(Command::SwitchAudio(1));
+        h.step_checked(DT);
+        assert_eq!(h.stats().commands_ignored, 2, "a track the decoder rejects was not ignored");
+        assert_eq!(h.sim.demux().selected_audio(), 0);
+        for _ in 0..20 {
+            h.step_checked(DT);
+        }
+        assert_eq!(h.sim.state(), State::Playing);
+        assert!(h.sim.audio_output().log.iter().all(|(_, stream)| *stream == 0));
+    }
+
+    #[test]
+    fn frames_still_inside_the_decoder_are_pending_until_flushed() {
+        let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);
+        h.sim.open();
+        for _ in 0..10 {
+            h.step_checked(DT);
+        }
+        let before = h.stats();
+        h.storage.borrow_mut().push(5.0);
+        h.storage.borrow_mut().push(5.04);
+        let held = h.stats();
+        assert_eq!(held.frames_pending, before.frames_pending + 2);
+        h.assert_accounting();
+        h.sim.send(Command::Close);
+        h.step_checked(DT);
+        assert_eq!(h.sim.state(), State::Idle);
+        let closed = h.stats();
+        assert_eq!(closed.flushed, held.flushed + held.frames_pending);
+        assert_eq!(closed.frames_pending, 0);
+    }
+
+    #[test]
+    fn av_seek_completes_only_once_a_frame_at_the_target_is_shown() {
+        let mut h = Harness::with_video_delay(FakeDemux::av(4.0, 25.0, 0.04), 5);
+        h.sim.open();
+        for _ in 0..20 {
+            h.step_checked(DT);
+        }
+        h.sim.send(Command::Seek(3.0, SeekPrecision::Exact, 4));
+        for _ in 0..200 {
+            h.step_checked(DT);
+            if h.stats().seek_completed_generation == 4 {
+                break;
+            }
+        }
+        let stats = h.stats();
+        assert_eq!(stats.seek_completed_generation, 4, "seek never completed: {stats:?}");
+        let shown = stats.last_presented_pts_ns.expect("a frame was shown");
+        assert!(shown >= 2_960_000_000, "seek completed before the target frame: {stats:?}");
+    }
+
+    #[test]
+    fn subtitle_selection_ignores_tracks_that_do_not_exist() {
+        let mut h = Harness::new(FakeDemux::av(1.0, 25.0, 0.04), false);
+        h.sim.open();
+        assert_eq!(h.sim.selected_sub(), None);
+        h.sim.select_sub(Some(0));
+        assert_eq!(h.sim.selected_sub(), None);
+        assert_eq!(h.sim.add_sub(fed_sub()), 0);
+        assert_eq!(h.sim.selected_sub(), Some(0));
+        h.sim.select_sub(Some(1));
+        assert_eq!(h.sim.selected_sub(), None);
+        h.sim.select_sub(Some(0));
+        assert_eq!(h.sim.selected_sub(), Some(0));
+        h.sim.select_sub(None);
+        assert_eq!(h.sim.selected_sub(), None);
+    }
+
+    #[test]
+    fn video_preroll_starts_audio_at_the_first_video_frame() {
+        let run = |preroll: bool| {
+            let mut demux = FakeDemux::av(2.0, 25.0, 0.04);
+            for packet in &mut demux.script {
+                if packet.kind == StreamKind::Video {
+                    packet.pts = packet.pts.map(|pts| pts + 0.5);
+                }
+            }
+            demux.script.sort_by(|a, b| a.pts.unwrap().total_cmp(&b.pts.unwrap()));
+            let mut h = Harness::new(demux, false);
+            if preroll {
+                h.sim.enable_video_preroll();
+            }
+            h.run(600, DT, &[]);
+            assert_eq!(h.sim.state(), State::Ended);
+            assert_eq!(h.sim.video_output().delivered.first().map(|(pts, _)| *pts), Some(0.5));
+            h.sim.audio_output().log.first().map(|(pts, _)| *pts)
+        };
+        let first_audio = run(true).expect("audio played");
+        assert!((first_audio - 0.5).abs() < 1e-9, "preroll played audio from {first_audio}, before the first frame");
+        assert_eq!(run(false), Some(0.0));
+    }
+
+    #[test]
+    fn audio_wakeup_lands_at_the_low_water_mark() {
+        let mut h = Harness::new(FakeDemux::build(2.0, 0.0, 0.04, 1, false, false), false);
+        h.sim.open();
+        for _ in 0..10 {
+            h.step_checked(DT);
+        }
+        let queued = h.sim.audio_output().queued_seconds();
+        assert!(queued > 0.06, "queue {queued} is below the low-water mark");
+        let wait = h.sim.next_wakeup(h.now).expect("playing");
+        assert!((queued - wait - 0.06).abs() < 1e-9, "woke {wait}s into a {queued}s queue");
+    }
+
+    #[test]
+    fn audio_without_timestamps_is_stamped_back_to_back() {
+        let mut h = Harness::new(FakeDemux::build(0.38, 0.0, 0.04, 1, false, true), false);
+        h.run(300, DT, &[]);
+        assert_eq!(h.sim.state(), State::Ended);
+        let pts: Vec<f64> = h.sim.audio_output().log.iter().map(|(pts, _)| *pts).collect();
+        assert_eq!(pts.len(), 10, "{pts:?}");
+        for (index, pts) in pts.iter().enumerate() {
+            assert!((pts - index as f64 * 0.04).abs() < 1e-9, "chunk {index} stamped {pts}");
+        }
+        assert!(h.sim.audio_output().segments.iter().all(|(_, silent)| !silent));
+    }
+
+    fn embedded_sub(index: usize) -> EngineSub {
+        let info = player_media::StreamInfo {
+            index,
+            kind: player_media::StreamKind::Subtitle,
+            codec_name: "subrip".to_owned(), profile: -99,
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+            time_base: (1, 1000),
+            duration_seconds: None,
+            extradata: Vec::new(),
+            channel_mask: 0,
+            attached: false,
+            default: false,
+            forced: false,
+            language: None,
+            title: None,
+        };
+        EngineSub::open_embedded(&info).expect("subrip opens")
+    }
+
+    fn with_subtitles(mut demux: FakeDemux, cues: &[(usize, f64, &str)]) -> FakeDemux {
+        for (stream, pts, text) in cues {
+            demux.script.push(Packet {
+                stream: *stream,
+                kind: StreamKind::Subtitle,
+                pts: Some(*pts),
+                duration: Some(0.5),
+                payload: text.as_bytes().to_vec(),
+            });
+        }
+        demux.script.sort_by(|a, b| a.pts.unwrap().total_cmp(&b.pts.unwrap()));
+        demux
+    }
+
+    const CUES: [(usize, f64, &str); 4] = [(7, 0.5, "S1"), (8, 0.55, "E1"), (7, 1.2, "S2"), (8, 1.25, "E2")];
+
+    #[test]
+    fn only_the_selected_subtitle_stream_reaches_the_track() {
+        let mut h = Harness::new(with_subtitles(FakeDemux::av(2.0, 25.0, 0.04), &CUES), false);
+        h.sim.set_subs(vec![embedded_sub(7), embedded_sub(8)]);
+        h.sim.select_sub(Some(0));
+        h.run(600, DT, &[]);
+        assert_eq!(h.sim.state(), State::Ended);
+        assert_eq!(h.sim.subs()[0].text_at(700), "S1");
+        assert_eq!(h.sim.subs()[0].text_at(1300), "S2");
+        assert_eq!(h.sim.subs()[1].text_at(700), "");
+    }
+
+    #[test]
+    fn a_seek_primes_the_cue_already_on_screen_at_the_target() {
+        let mut h = Harness::new(with_subtitles(FakeDemux::av(2.0, 25.0, 0.04), &CUES), false);
+        h.sim.set_subs(vec![embedded_sub(7), embedded_sub(8)]);
+        h.sim.select_sub(Some(1));
+        h.run(1, DT, &[(0, Command::Seek(0.8, SeekPrecision::Exact, 1))]);
+        assert_eq!(h.stats().seeks_completed, 1);
+        assert_eq!(h.sim.subs()[1].text_at(800), "E1");
+        assert_eq!(h.sim.subs()[0].text_at(800), "");
     }
 }
