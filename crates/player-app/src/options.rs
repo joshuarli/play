@@ -589,6 +589,84 @@ mod tests {
         );
     }
 
+    fn parsed(values: &[&str]) -> Options {
+        parse(&args(values)).unwrap_or_else(|error| panic!("{values:?}: {error}"))
+    }
+
+    #[test]
+    fn each_option_sets_its_own_field() {
+        let on = parsed(&[
+            "--idle", "--pause", "--keep-open", "--fs", "--tui", "--gui", "--gate", "--list-protocols",
+            "--mute", "--quiet", "--no-osc", "--no-audio", "--no-video", "--vo=null", "--ao", "null",
+            "--frames", "3", "--audio-device=coreaudio/x", "--term-playing-msg", "hi",
+            "--input-ipc-server=/tmp/s", "--start", "+1:30", "--volume", "55.5", "--playlist", "q.m3u",
+            "--sub-file=a.srt", "--sub-file", "b.srt", "--sid=2", "--audio-file", "x.flac",
+            "--geometry", "640x480", "--hwdec=auto", "--no-config", "--hwdec-codecs", "all",
+            "--msg-level", "all=v", "--unknown-flag", "--msg-level=all=v", "a.mkv",
+        ]);
+        assert!(on.idle && on.pause && on.keep_open && on.tui && on.gui && on.gui_gate);
+        assert!(on.list_protocols && on.muted && on.quiet && !on.osc);
+        assert!(on.no_audio && on.no_video && on.null_video && on.null_audio);
+        assert_eq!(on.fullscreen, Some(true));
+        assert_eq!(on.frames, Some(3));
+        assert_eq!(on.audio_device.as_deref(), Some("coreaudio/x"));
+        assert_eq!(on.term_playing_msg.as_deref(), Some("hi"));
+        assert_eq!(on.ipc, Some(PathBuf::from("/tmp/s")));
+        assert!(matches!(on.start, Start::Relative(seconds) if seconds == 90.0));
+        assert_eq!(on.volume, 55.5);
+        assert_eq!(on.playlists, ["q.m3u"]);
+        assert_eq!(on.sub_files, ["a.srt", "b.srt"]);
+        assert_eq!(on.sid.as_deref(), Some("2"));
+        assert_eq!(on.audio_files, ["x.flac"]);
+        assert_eq!(on.geometry, Some((640, 480)));
+        assert_eq!(on.hwdec, "auto");
+        assert_eq!(on.files, ["a.mkv"]);
+        assert!(matches!(on.items.as_slice(), [Item::Playlist(list), Item::File(file)] if list == "q.m3u" && file == "a.mkv"));
+    }
+
+    #[test]
+    fn negations_and_false_booleans_undo_each_option() {
+        let off = parsed(&[
+            "--idle", "--no-idle", "--pause", "--no-pause", "--keep-open", "--no-keep-open", "--fs", "--no-fs",
+            "--tui", "--no-tui", "--gui", "--no-gui", "--mute", "--no-mute", "--no-osc", "--osc",
+            "--no-audio", "--audio", "--no-video", "--video", "--vo=gpu", "--ao=coreaudio", "--frames=0",
+        ]);
+        assert!(!off.idle && !off.pause && !off.keep_open && !off.tui && !off.gui && !off.muted);
+        assert!(off.osc && !off.no_audio && !off.no_video && !off.null_video && !off.null_audio);
+        assert_eq!((off.fullscreen, off.frames), (Some(false), None));
+        let no = parsed(&["--audio=no", "--video=0", "--pause=false", "--fs=1", "--load-scripts=no"]);
+        assert!(no.no_audio && no.no_video && !no.pause);
+        assert_eq!(no.fullscreen, Some(true));
+        assert_eq!(parsed(&["--geometry=wide"]).geometry, None);
+        assert_eq!(parsed(&["--geometry=640"]).geometry, None);
+    }
+
+    #[test]
+    fn start_times_and_bad_values_are_reported() {
+        for (value, expected) in [("90", 90.0), ("1:30", 90.0), ("1:02:03.5", 3723.5), ("-5", -5.0)] {
+            assert!(matches!(parsed(&["--start", value]).start, Start::Absolute(seconds) if seconds == expected), "{value}");
+        }
+        assert!(matches!(parsed(&["--start=+2:00"]).start, Start::Relative(seconds) if seconds == 120.0));
+        assert!(matches!(parsed(&["--start=25%"]).start, Start::Percent(percent) if percent == 25.0));
+        for (arguments, error) in [
+            (&["--start=1:2:3:4"][..], "invalid time value"),
+            (&["--start=a:30"], "invalid time value"),
+            (&["--start=+x"], "invalid time value"),
+            (&["--start=x%"], "invalid --start percent"),
+            (&["--frames=-1"], "invalid --frames"),
+            (&["--volume=loud"], "invalid --volume"),
+            (&["--sid"], "option '--sid' requires a value"),
+            (&["--pause=maybe"], "invalid boolean '--pause=maybe'"),
+            (&["--load-scripts"], "option '--load-scripts' is unsupported: this player has no scripting"),
+            (&["--input-conf=keys.conf"], "unknown option '--input-conf'"),
+            (&["--script-opts=a=b"], "option '--script-opts' is unsupported: this player has no scripting"),
+        ] {
+            assert_eq!(parse(&args(arguments)).unwrap_err(), error, "{arguments:?}");
+        }
+        assert_eq!(parse(&args(&["--version"])).unwrap_err(), "__version__");
+        assert_eq!(parse(&args(&["--help"])).unwrap_err(), "__help__");
+    }
+
     #[test]
     fn environment_rejects_files_and_removed_options_fail() {
         assert!(with_environment(Some("--mute movie.mkv"), &[]).is_err());
@@ -625,6 +703,14 @@ mod hwdec_tests {
         assert_ne!(hardware_request("auto").unwrap(), player_media::HwRequest::None);
         assert_eq!(hardware_request("auto").unwrap(), hardware_request("auto-safe").unwrap());
         assert!(hardware_request("imaginary-decoder").is_err());
+        #[cfg(target_os = "macos")]
+        for name in ["videotoolbox", "videotoolbox-copy"] {
+            assert_eq!(hardware_request(name).unwrap(), player_media::HwRequest::VideoToolbox);
+        }
+        #[cfg(target_os = "linux")]
+        for name in ["vaapi", "vaapi-copy"] {
+            assert_eq!(hardware_request(name).unwrap(), player_media::HwRequest::VaApi);
+        }
         assert!(parse(&["--hwdec=imaginary-decoder".to_owned()]).is_err());
     }
 }

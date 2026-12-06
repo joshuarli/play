@@ -653,4 +653,114 @@ mod tests {
         compositor.render(&[&stable], &[&empty], &mut engine).unwrap();
         assert_eq!(engine.rendered(), 1);
     }
+
+    #[test]
+    fn translucent_layers_mix_in_premultiplied_space() {
+        let mut list = DisplayList::new(4, 1, 1.0);
+        list.fill(Shape::Rect(Rect::new(0.0, 0.0, 3.0, 1.0)), Color::rgba(200, 100, 50, 128));
+        list.fill(Shape::Rect(Rect::new(1.0, 0.0, 3.0, 1.0)), Color::rgba(20, 40, 240, 64));
+        let image = render(&[&list], &mut engine()).unwrap().unwrap();
+        assert_eq!((image.x, image.width), (0, 4));
+        assert_eq!(pixel(&image, 0, 0), [200, 100, 50, 128]);
+        assert_eq!(pixel(&image, 1, 0), [128, 76, 126, 160]);
+        assert_eq!(pixel(&image, 3, 0), [20, 40, 240, 64]);
+    }
+
+    #[test]
+    fn fills_and_strokes_land_on_the_pixels_their_coverage_names() {
+        let triangle = Path::polygon(&[(7.3, 6.2), (19.6, 9.1), (9.4, 17.8)]);
+        let mut list = DisplayList::new(30, 30, 1.0);
+        list.fill(Shape::Path(triangle.clone()), Color::WHITE);
+        let mut outline = DisplayList::new(30, 30, 1.0);
+        outline.stroke(Shape::Path(triangle.clone()), 1.5, Color::WHITE);
+        for (name, list, stroke) in [("fill", list, false), ("stroke", outline, true)] {
+            let image = render(&[&list], &mut engine()).unwrap().unwrap();
+            let mut raster = Coverage::new(30, 30);
+            if stroke {
+                raster.stroke_path(&triangle, 1.5, 1.0, 0.0, 0.0);
+            } else {
+                raster.fill_path(&triangle, 1.0, 0.0, 0.0);
+            }
+            let coverage = raster.finish();
+            for y in 0..30u32 {
+                for x in 0..30u32 {
+                    let expected = (coverage[(y * 30 + x) as usize] * 255.0).round() as u8;
+                    let inside = (image.x..image.x + image.width).contains(&x) && (image.y..image.y + image.height).contains(&y);
+                    let actual = if inside { pixel(&image, x, y)[3] } else { 0 };
+                    assert_eq!(actual, expected, "{name} pixel ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_hanging_off_the_frame_and_clip_shows_only_its_visible_pixels() {
+        let mut canvas = Canvas::new(3, 3);
+        for (index, pixel) in canvas.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *pixel = [10 * index as u8 + 5, 100, 200 - 10 * index as u8, 200];
+        }
+        let mut list = DisplayList::new(10, 10, 1.0);
+        list.push(Item::Image {
+            origin: Point { x: -1.0, y: -1.0 },
+            image: Arc::new(canvas.clone()),
+            opacity: 0.5,
+            clip: Some(Rect::new(0.0, 0.0, 1.0, 2.0)),
+        });
+        let image = render(&[&list], &mut engine()).unwrap().unwrap();
+        assert_eq!((image.x, image.y, image.width, image.height), (0, 0, 1, 2));
+        assert_eq!(image.rgba, [45, 100, 160, 100, 75, 100, 130, 100]);
+    }
+
+    #[test]
+    fn an_empty_stable_layer_does_not_widen_the_output() {
+        let empty = DisplayList::new(40, 40, 1.0);
+        let mut moving = DisplayList::new(40, 40, 1.0);
+        moving.fill(Shape::Rect(Rect::new(10.0, 12.0, 5.0, 4.0)), Color::WHITE);
+        let mut compositor = Compositor::new();
+        let image = compositor.render(&[&empty], &[&moving], &mut engine()).unwrap().unwrap();
+        assert_eq!((image.x, image.y, image.width, image.height), (10, 12, 5, 4));
+    }
+
+    #[test]
+    fn a_changed_stable_layer_replaces_the_cached_one() {
+        let mut engine = engine();
+        let mut first = DisplayList::new(60, 40, 1.0);
+        first.fill(Shape::Rect(Rect::new(5.0, 25.0, 50.0, 10.0)), Color::rgba(0, 0, 0, 175));
+        let mut second = DisplayList::new(60, 40, 1.0);
+        second.fill(Shape::Rect(Rect::new(10.0, 28.0, 30.0, 6.0)), Color::rgba(200, 0, 0, 255));
+        let mut above = DisplayList::new(60, 40, 1.0);
+        above.fill(Shape::Rect(Rect::new(2.0, 2.0, 8.0, 5.0)), Color::WHITE);
+        let mut compositor = Compositor::new();
+        for stable in [&first, &second, &first] {
+            assert_eq!(
+                compositor.render(&[stable], &[&above], &mut engine).unwrap(),
+                render(&[stable, &above], &mut engine).unwrap()
+            );
+        }
+        compositor.release();
+        assert_eq!(
+            compositor.render(&[&second], &[&above], &mut engine).unwrap(),
+            render(&[&second, &above], &mut engine).unwrap()
+        );
+    }
+
+    #[test]
+    fn blending_places_each_overlay_pixel_at_its_own_frame_pixel() {
+        let overlay = OverlayImage {
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255],
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 2,
+        };
+        let mut frame = [0, 0, 0, 255].repeat(9);
+        overlay.blend_onto(&mut frame, 3, 3).unwrap();
+        let pixels: Vec<[u8; 4]> = frame.as_chunks::<4>().0.to_vec();
+        let black = [0, 0, 0, 255];
+        assert_eq!(pixels, [
+            black, black, black,
+            black, [255, 0, 0, 255], [0, 255, 0, 255],
+            black, [0, 0, 255, 255], [255, 255, 255, 255],
+        ]);
+    }
 }

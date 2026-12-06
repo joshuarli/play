@@ -267,6 +267,62 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"is not the pinned archive {ASSET}", result.stderr)
 
+    def test_rejects_each_malformed_pin_field_with_its_reason(self):
+        archive = make_archive(self.base)
+        good = json.loads(make_pin(self.base, archive).read_text())
+        name = "ffmpeg-runtime.lock.json"
+        shape = f"{name} must be contract 2, profile runtime"
+        release = f"{name} release must be release-<40 hex commit>"
+        libraries = f"{name} libraries must be a nonempty list of names"
+        ffmpeg = f"{name} ffmpeg must be a nonempty string"
+        sha = f"{name} sha256 for {ASSET} must be 64 lowercase hex digits"
+        size = f"{name} size for {ASSET} must be a nonnegative integer"
+        repository = f"{name} repository must be a nonempty string"
+        cases = [
+            ("[]", f"{name} must be a JSON object"),
+            ("{", f"{name} unreadable: "),
+            ({"contract": 1}, shape),
+            ({"profile": "full"}, shape),
+            ({"release": 5}, release),
+            ({"release": COMMIT}, release),
+            ({"release": RELEASE[:-1]}, release),
+            ({"release": RELEASE.upper().replace("RELEASE-", "release-")}, release),
+            ({"libraries": []}, libraries),
+            ({"libraries": "libavcodec"}, libraries),
+            ({"libraries": ["libavcodec", ""]}, libraries),
+            ({"ffmpeg": ""}, ffmpeg),
+            ({"ffmpeg": 9}, ffmpeg),
+            ({"sha256": {}}, f"{name} pins no sha256 for {ASSET}"),
+            ({"sha256": {TARGET: digest(archive).upper()}}, sha),
+            ({"sha256": {TARGET: digest(archive)[:-1]}}, sha),
+            ({"size": {TARGET: -1}}, size),
+            ({"size": {TARGET: True}}, size),
+            ({"size": {TARGET: 0}}, f"{ASSET}: size {archive.stat().st_size} != pinned 0"),
+            ({"repository": ""}, repository),
+            ({"repository": None}, repository),
+        ]
+        for change, reason in cases:
+            with self.subTest(change=change):
+                text = change if isinstance(change, str) else json.dumps(good | change)
+                (self.base / name).write_text(text)
+                result = run_helper(self.base, TARGET, str(archive))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertTrue(result.stderr.startswith(f"error: {reason}"), result.stderr)
+                self.assertFalse(self.destination.exists())
+
+    def test_rejects_an_installed_manifest_missing_a_pinned_library(self):
+        archive = make_archive(self.base)
+        pin = json.loads(make_pin(self.base, archive).read_text())
+        pin["libraries"] = LIBRARIES + ["libswresample"]
+        (self.base / "ffmpeg-runtime.lock.json").write_text(json.dumps(pin))
+        result = run_helper(self.base, TARGET, str(archive))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            f"error: {ASSET} disagrees with ffmpeg-runtime.lock.json: runtime manifest lacks pinned libraries ['libswresample']",
+            result.stderr,
+        )
+        self.assertFalse(self.destination.exists())
+
     def test_wrapper_preserves_usage_and_exit_code(self):
         result = subprocess.run([str(WRAPPER)], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 2)

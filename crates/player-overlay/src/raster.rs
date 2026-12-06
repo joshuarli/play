@@ -339,4 +339,135 @@ mod tests {
         let area = sum(&coverage);
         assert!((area - 80.0).abs() < 1.0, "band area {area}");
     }
+
+    fn inside(polygon: &[(f64, f64)], x: f64, y: f64) -> bool {
+        let mut inside = false;
+        for index in 0..polygon.len() {
+            let (ax, ay) = polygon[index];
+            let (bx, by) = polygon[(index + 1) % polygon.len()];
+            if (ay > y) != (by > y) && x < ax + (y - ay) / (by - ay) * (bx - ax) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    fn sampled(width: usize, height: usize, covers: impl Fn(f64, f64) -> bool) -> Vec<f32> {
+        const SAMPLES: usize = 64;
+        let mut out = Vec::with_capacity(width * height);
+        for py in 0..height {
+            for px in 0..width {
+                let mut hits = 0;
+                for sy in 0..SAMPLES {
+                    for sx in 0..SAMPLES {
+                        let x = px as f64 + (sx as f64 + 0.5) / SAMPLES as f64;
+                        let y = py as f64 + (sy as f64 + 0.5) / SAMPLES as f64;
+                        hits += usize::from(covers(x, y));
+                    }
+                }
+                out.push(hits as f32 / (SAMPLES * SAMPLES) as f32);
+            }
+        }
+        out
+    }
+
+    fn assert_matches(name: &str, width: usize, actual: &[f32], expected: &[f32], tolerance: f32) {
+        for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (a - e).abs() <= tolerance,
+                "{name}: pixel ({}, {}) has coverage {a}, sampling gives {e}",
+                index % width,
+                index / width
+            );
+        }
+    }
+
+    #[test]
+    fn every_pixel_matches_a_supersampled_polygon() {
+        let polygons: [(&str, Vec<(f64, f64)>); 5] = [
+            ("shallow triangle", vec![(0.3, 1.2), (15.7, 4.6), (2.2, 9.4)]),
+            ("steep sliver", vec![(7.1, 0.2), (8.9, 0.4), (8.2, 11.8)]),
+            ("rotated square", vec![(8.0, 0.5), (15.5, 6.0), (8.0, 11.5), (0.5, 6.0)]),
+            ("crosses the top and both sides", vec![(-5.0, -3.0), (21.0, 2.5), (9.0, 11.0)]),
+            ("counter-clockwise quad", vec![(1.5, 1.5), (3.0, 10.5), (14.5, 9.0), (12.0, 2.5)]),
+        ];
+        let (width, height) = (16, 12);
+        for (name, polygon) in polygons {
+            let mut raster = Coverage::new(width, height);
+            raster.fill_path(&Path::polygon(&polygon), 1.0, 0.0, 0.0);
+            let expected = sampled(width, height, |x, y| inside(&polygon, x, y));
+            assert_matches(name, width, &raster.finish(), &expected, 0.02);
+        }
+    }
+
+    #[test]
+    fn scale_and_offset_map_the_path_before_rasterizing() {
+        let mut raster = Coverage::new(16, 12);
+        raster.fill_path(&Path::polygon(&[(0.0, 0.0), (6.0, 1.0), (2.0, 4.0)]), 2.0, 1.5, 0.75);
+        let mapped = [(1.5, 0.75), (13.5, 2.75), (5.5, 8.75)];
+        let expected = sampled(16, 12, |x, y| inside(&mapped, x, y));
+        assert_matches("mapped triangle", 16, &raster.finish(), &expected, 0.02);
+    }
+
+    #[test]
+    fn a_curved_fill_matches_a_supersampled_circle() {
+        let mut raster = Coverage::new(24, 24);
+        raster.fill_path(&Path::round_rect(Rect::new(2.0, 2.0, 20.0, 20.0), 10.0), 1.0, 0.0, 0.0);
+        let expected = sampled(24, 24, |x, y| (x - 12.0).powi(2) + (y - 12.0).powi(2) <= 100.0);
+        assert_matches("circle", 24, &raster.finish(), &expected, 0.06);
+    }
+
+    #[test]
+    fn a_diagonal_stroke_covers_its_squared_off_pen_rectangle() {
+        let mut raster = Coverage::new(16, 16);
+        let mut line = Path::default();
+        line.commands.push(PathCommand::MoveTo(Point { x: 3.0, y: 4.0 }));
+        line.commands.push(PathCommand::LineTo(Point { x: 12.0, y: 10.0 }));
+        raster.stroke_path(&line, 2.0, 1.0, 0.0, 0.0);
+        let (ux, uy) = (9.0 / 117f64.sqrt(), 6.0 / 117f64.sqrt());
+        let (nx, ny) = (-uy, ux);
+        let pen = [
+            (3.0 - ux + nx, 4.0 - uy + ny),
+            (12.0 + ux + nx, 10.0 + uy + ny),
+            (12.0 + ux - nx, 10.0 + uy - ny),
+            (3.0 - ux - nx, 4.0 - uy - ny),
+        ];
+        let expected = sampled(16, 16, |x, y| inside(&pen, x, y));
+        assert_matches("stroke", 16, &raster.finish(), &expected, 0.02);
+    }
+
+    #[test]
+    fn a_stroke_covers_the_same_band_whichever_way_its_segments_run() {
+        let mut forward = Path::default();
+        forward.commands.push(PathCommand::MoveTo(Point { x: 1.0, y: 1.5 }));
+        forward.commands.push(PathCommand::LineTo(Point { x: 6.0, y: 4.0 }));
+        let mut there_and_back = forward.clone();
+        there_and_back.commands.push(PathCommand::LineTo(Point { x: 1.0, y: 1.5 }));
+        let mut one = Coverage::new(16, 12);
+        one.stroke_path(&forward, 1.5, 2.0, 0.5, 0.25);
+        let mut both = Coverage::new(16, 12);
+        both.stroke_path(&there_and_back, 1.5, 2.0, 0.5, 0.25);
+        let (one, both) = (one.finish(), both.finish());
+        assert!((sum(&one) - (125f32.sqrt() + 3.0) * 3.0).abs() < 0.05, "pen area {}", sum(&one));
+        let doubled: Vec<f32> = one.iter().map(|value| (2.0 * value).min(1.0)).collect();
+        assert_matches("there and back", 16, &both, &doubled, 1e-5);
+    }
+
+    #[test]
+    fn a_curved_stroke_stays_on_its_ring() {
+        let mut raster = Coverage::new(24, 24);
+        let circle = Path::round_rect(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0);
+        raster.stroke_path(&circle, 1.0, 2.0, 4.0, 4.0);
+        let coverage = raster.finish();
+        for (index, value) in coverage.iter().enumerate() {
+            let (x, y) = ((index % 24) as f64 + 0.5, (index / 24) as f64 + 0.5);
+            let distance = ((x - 12.0).powi(2) + (y - 12.0).powi(2)).sqrt();
+            if !(5.5..=10.5).contains(&distance) {
+                assert!(*value < 1e-6, "pixel ({x}, {y}) is off the ring with coverage {value}");
+            }
+            if (7.5..=8.5).contains(&distance) {
+                assert!(*value > 0.99, "pixel ({x}, {y}) on the ring has coverage {value}");
+            }
+        }
+    }
 }
