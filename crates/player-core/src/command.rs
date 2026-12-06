@@ -573,4 +573,65 @@ mod tests {
         );
         assert!(parse_args(&["seek".to_owned(), "1:2:3:4".to_owned()]).is_err());
     }
+
+    #[test]
+    fn command_parses_every_seek_flag_and_rejects_malformed_times() {
+        let seek = |amount, mode, precision| Some(Command::Seek { amount, mode, precision });
+        assert_eq!(
+            command(&["seek", "-5", "relative+keyframes"]),
+            seek(-5.0, SeekMode::Relative, SeekPrecision::Keyframes)
+        );
+        assert_eq!(
+            command(&["seek", "10", "relative-percent"]),
+            seek(10.0, SeekMode::RelativePercent, SeekPrecision::Default)
+        );
+        assert_eq!(
+            command(&["seek", "90", "absolute+default"]),
+            seek(90.0, SeekMode::Absolute, SeekPrecision::Default)
+        );
+        assert_eq!(
+            command(&["seek", "90", "absolute+"]),
+            seek(90.0, SeekMode::Absolute, SeekPrecision::Default)
+        );
+        assert_eq!(
+            command(&["seek", "5", "absolute+relative"]),
+            seek(5.0, SeekMode::Relative, SeekPrecision::Default)
+        );
+        for bad in ["", "-", "1:-2", "-1:-2", "inf", "1:inf", "NaN"] {
+            let error = parse_args(&["seek".to_owned(), bad.to_owned()]).unwrap_err();
+            assert_eq!(error.to_string(), "invalid parameter", "{bad}");
+        }
+        assert_eq!(
+            parse_args(&["seek".to_owned()]).unwrap_err().to_string(),
+            "seek requires an amount"
+        );
+    }
+
+    #[test]
+    fn command_parses_each_settable_property() {
+        assert_eq!(command(&["cycle", "fullscreen"]), Some(Command::Fullscreen(Toggle::Toggle)));
+        assert_eq!(command(&["set", "mute", "yes"]), Some(Command::Mute(Toggle::Set(true))));
+        assert_eq!(command(&["set", "volume", "50"]), Some(Command::Volume(Adjust::Set(50.0))));
+        assert_eq!(command(&["add", "speed", "-0.25"]), Some(Command::Speed(Adjust::Add(-0.25))));
+        assert_eq!(
+            command(&["set", "vid", "1"]),
+            Some(Command::SelectTrack { kind: TrackKind::Video, id: Some(1) })
+        );
+        for mode in [OscVisibility::Auto, OscVisibility::Always, OscVisibility::Never] {
+            assert_eq!(
+                command(&["set", "osc-visibility", mode.name()]),
+                Some(Command::OscVisibility(OscVisibilityChange::Set(mode)))
+            );
+        }
+        assert_eq!(
+            [OscVisibility::Auto.name(), OscVisibility::Always.name(), OscVisibility::Never.name()],
+            ["auto", "always", "never"]
+        );
+    }
+
+    #[test]
+    fn command_with_only_prefix_flags_is_no_command() {
+        assert_eq!(command(&["no-osd"]), None);
+        assert_eq!(command(&["no-osd", "async"]), None);
+    }
 }
