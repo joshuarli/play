@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 72
+Next: 73
 
 # Backlog
 
@@ -244,16 +244,17 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** M
 
-## P4
+### PLAY-72 · P3 · Qualify direct Linux PCM output
 
-### PLAY-66 · P4 · ALSA write path may fail playback on EINTR and loop on repeated EPIPE
-
-- **Area:** Needs environment · Linux audio
-- **Where:** crates/player-audio/src/backend_alsa.rs:195-225 (AlsaSink::write)
-- **Problem:** Source reading only, not reproduced: this host is macOS and the ALSA null PCM needs the Linux container. write treats every negative snd_pcm_writei result other than EPIPE and ESTRPIPE as fatal, so EINTR (-4, for example from a signal delivered to the process during a blocking write) ends the audio path instead of retrying. The EPIPE branch calls snd_pcm_prepare and continues with no bound, so a device that returns EPIPE on every write spins the thread. snd_pcm_pause failing on a device without pause support surfaces as an error with no snd_pcm_drop fallback. None of these has a test: linux-audio runs only the happy path on alsa/null.
-- **Recommendation:** In the Linux container with alsa/null, inject the three cases with a fake pcm layer or the null device's error hooks and reproduce before changing code; retry EINTR, bound consecutive EPIPE recoveries, and decide the pause fallback with the owner.
-- **Fix with:** lifecycle-concurrency
+- **Area:** Linux audio
+- **Where:** [`backend_alsa.rs`](crates/player-audio/src/backend_alsa.rs), [Linux audio gate](docs/linux.md), [Laputa LAP-119](https://github.com/laputa-systems/laputa/blob/master/TODO.md#lap-119--p3--qualify-direct-pcm-for-play)
+- **Problem:** The Linux backend uses libasound and requests `FLOAT_LE` unconditionally. The `linux-audio` gate exercises libasound's null PCM. PLAY-66's source findings remain open: interrupted writes are fatal, repeated underruns can loop without a bound, and unsupported hardware pause currently fails.
+- **Recommendation:** Replace the backend's libasound calls with the playback subset of the ALSA kernel UAPI. Open `/dev/snd/pcmC*D*p`. Use `HW_REFINE`/`HW_PARAMS`, `SW_PARAMS`, `PREPARE`, `WRITEI_FRAMES`, `DELAY`, `PAUSE` where supported, `DROP`+`PREPARE`, and `DRAIN`. Use the pinned [Linux UAPI headers](https://github.com/gregkh/linux/blob/v7.2.15/include/uapi/sound/asound.h#L680-L704) as the source of truth, and [TinyALSA](https://github.com/tinyalsa/tinyalsa/tree/0310596b6a50ac413fb8bfaa66385c4f01e8debb/src) as a reference. Negotiate the format with a stereo 48 kHz integer baseline. Resume userspace playback cleanly on devices without hardware pause. Retry `EINTR` without advancing the write cursor, and bound consecutive `EPIPE` recoveries.
+- **Acceptance:** Run against a real kernel PCM device using QEMU virtio-snd on Linux with WAV audiodev capture, then share the device and subset with Asterinas LC-51. Compare sample content, frame counts, and channel order. Exercise pause/resume, seek, EOF drain, short writes, interrupted writes, repeated underruns, and device loss. Confirm `libasound.so.2` is absent from the Linux runtime closure.
+- **Fix with:** reference-parity, lifecycle-concurrency
 - **Effort:** M
+
+## P4
 
 ### PLAY-67 · P4 · Small dead-code and safety leftovers from the application and harness pass
 
