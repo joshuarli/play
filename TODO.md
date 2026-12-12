@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 70
+Next: 72
 
 # Backlog
 
@@ -225,6 +225,24 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** When window and audio testing is permitted, run the GUI, GPU API, TUI and audio gates on macOS. Extend the screenshot case to take repeated screenshots and verify correct output through renderer reuse; investigate any failures.
 - **Fix with:** test-audit
 - **Effort:** S
+
+### PLAY-70 · P3 · Build the Linux container's C and C++ with the owned clang
+
+- **Area:** Build
+- **Where:** `docker/linux/Dockerfile`, `docker/linux/musl-cc-wrap.sh`, `scripts/build-deps-linux.sh`; branch `build/owned-clang`
+- **Problem:** The Linux container still compiles the native dependencies and links Player with Alpine's gcc and g++ from build-base. Branch `build/owned-clang` (two commits, 2026-11-25 and 2026-11-30) points cc and c++ at the owned clang from tools image v6. It keeps libstdc++ for the prebuilt libshaderc and links compiler-rt and LLVM's static libunwind. The branch has no PR and has not been rebased onto main.
+- **Recommendation:** Rebase it, confirm the tools image pin is still current, run the Linux container build and `make test`, then open a PR.
+- **Fix with:** none
+- **Effort:** M
+
+### PLAY-71 · P3 · Land or retire the parked playback deslop pass
+
+- **Area:** Code health
+- **Where:** `crates/player-media`, `player-engine`, `player-output`, `player-overlay`, `player-audio`, `player-backend`; branch `deslop/play-finish`
+- **Problem:** Branch `deslop/play-finish` (20 commits, 2026-11-20) removes unwrap and expect from the playback crates, denies that lint, restricts unreachable pub items, adds tests on deterministically mutated fixtures and records its findings in `docs/deslop-*.md`. None of it is on main, it has no PR, and it predates later main changes.
+- **Recommendation:** Rebase it onto main, rerun `make test`, and land the commits that still apply. The macOS gates stay pending until a macOS host is available. Delete the branch when done.
+- **Fix with:** none
+- **Effort:** M
 
 ## P4
 
