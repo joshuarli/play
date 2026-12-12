@@ -8,12 +8,12 @@ TARGET=x86_64-unknown-linux-musl
 RUNTIME=${FFMPEG_PREFIX:-$ROOT/.work/deps/ffmpeg-runtime/$TARGET}
 ALLOWED_NEEDED=(
     libvulkan.so.1 libwayland-client.so.0
-    libasound.so.2 libc.musl-x86_64.so.1 libz.so.1
+    libc.musl-x86_64.so.1 libz.so.1
     librust_fontconfig.so.5.0.2 libharfbuzz.so.0 libfreetype.so.6
 )
 FFMPEG_NEEDED_PATTERN='^lib(av[a-z]*|sw[a-z]*|postproc|dav1d)\.so'
 FFMPEG_SYMBOLS='^(av|avio|avformat|avcodec|avfilter|avutil|sws|swr|ff|dav1d)_'
-EXPECTED_RUNPATH=${PLAYER_FFMPEG_RPATH-'$ORIGIN/../lib'}
+EXPECTED_RUNPATH=${PLAYER_FFMPEG_RPATH-\$ORIGIN/../lib}
 [ "$EXPECTED_RUNPATH" = none ] && EXPECTED_RUNPATH=
 RETIRED_TEXT_STACK='libass|fribidi|pango|cairo|pixman'
 RETIRED_TEXT_SYMBOLS='^(ass|fribidi|pango|cairo|pixman)_'
@@ -78,8 +78,25 @@ runpath=$(readelf -dW "$PLAYER" | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p')
 check "RUNPATH is ${EXPECTED_RUNPATH:-absent}" \
     "$([ "$runpath" = "$EXPECTED_RUNPATH" ] && echo 1 || echo 0)" "${runpath:-absent}"
 
-unresolved=$("${run_env[@]}" ldd "$PLAYER" 2>&1 | rg 'not found|Error' || true)
-check "ldd resolves every library" "$([ -z "$unresolved" ] && echo 1 || echo 0)" "$unresolved"
+if closure=$("${run_env[@]}" ldd "$PLAYER" 2>&1); then
+    unresolved=$(printf '%s\n' "$closure" | rg 'not found|Error' || true)
+    check "ldd resolves every library" "$([ -z "$unresolved" ] && echo 1 || echo 0)" "$unresolved"
+else
+    check "ldd resolves every library" 0 "$closure"
+fi
+asound=$(printf '%s\n' "$closure" | rg 'libasound[.]so' || true)
+check "no libasound in the loaded ELF closure" "$([ -z "$asound" ] && echo 1 || echo 0)" "$asound"
+mapfile -t closure_paths < <(printf '%s\n' "$closure" | awk '$2 == "=>" && $3 ~ /^\// {print $3}')
+if asound_loaders=$(
+    strings -a "$PLAYER" "${closure_paths[@]}" | rg 'libasound[.]so|^snd_pcm_open$'
+    scan_status=("${PIPESTATUS[@]}")
+    [ "${scan_status[0]}" -eq 0 ] && [ "${scan_status[1]}" -le 1 ]
+); then
+    check "no libasound loader or PCM import in the ELF closure" \
+        "$([ -z "$asound_loaders" ] && echo 1 || echo 0)" "$asound_loaders"
+else
+    check "no libasound loader or PCM import in the ELF closure" 0 "cannot scan all ELF objects"
+fi
 
 paths=$(strings -a "$PLAYER" | rg -F -e "$ROOT/" -e "/work/" | head -3 || true)
 check "no build paths" "$([ -z "$paths" ] && echo 1 || echo 0)" "$paths"

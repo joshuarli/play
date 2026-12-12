@@ -246,15 +246,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 
 ## P4
 
-### PLAY-66 · P4 · ALSA write path may fail playback on EINTR and loop on repeated EPIPE
-
-- **Area:** Needs environment · Linux audio
-- **Where:** crates/player-audio/src/backend_alsa.rs:195-225 (AlsaSink::write)
-- **Problem:** Source reading only, not reproduced: this host is macOS and the ALSA null PCM needs the Linux container. write treats every negative snd_pcm_writei result other than EPIPE and ESTRPIPE as fatal, so EINTR (-4, for example from a signal delivered to the process during a blocking write) ends the audio path instead of retrying. The EPIPE branch calls snd_pcm_prepare and continues with no bound, so a device that returns EPIPE on every write spins the thread. snd_pcm_pause failing on a device without pause support surfaces as an error with no snd_pcm_drop fallback. None of these has a test: linux-audio runs only the happy path on alsa/null.
-- **Recommendation:** In the Linux container with alsa/null, inject the three cases with a fake pcm layer or the null device's error hooks and reproduce before changing code; retry EINTR, bound consecutive EPIPE recoveries, and decide the pause fallback with the owner.
-- **Fix with:** lifecycle-concurrency
-- **Effort:** M
-
 ### PLAY-67 · P4 · Small dead-code and safety leftovers from the application and harness pass
 
 - **Area:** Dead code

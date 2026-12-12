@@ -1,5 +1,5 @@
-#!/bin/bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIST="$ROOT/dist"
@@ -10,11 +10,12 @@ STAGE="$ROOT/.work/tmp/release-linux"
 "$ROOT/scripts/build-linux.sh"
 "$ROOT/scripts/audit-linux.sh"
 
-runtime_packages=$(apk list -I 2>/dev/null |
-    awk '$1 ~ /^(musl|zlib|vulkan-loader|wayland-libs-client|alsa-lib|fontconfig|harfbuzz|freetype)-[0-9]/ {print "  " $1}' |
-    sort)
-[ "$(printf '%s\n' "$runtime_packages" | wc -l)" -eq 8 ] || {
-    printf 'error: expected eight runtime packages, found:\n%s\n' "$runtime_packages" >&2
+installed_packages=$(apk list -I 2>/dev/null)
+runtime_packages=$(printf '%s\n' "$installed_packages" |
+    awk '$1 ~ /^(musl|zlib|vulkan-loader|wayland-libs-client|fontconfig|harfbuzz|freetype)-[0-9]/ {print "  " $1}')
+runtime_packages=$(printf '%s\n' "$runtime_packages" | sort)
+[ "$(printf '%s\n' "$runtime_packages" | wc -l)" -eq 7 ] || {
+    printf 'error: expected seven runtime packages, found:\n%s\n' "$runtime_packages" >&2
     exit 1
 }
 
@@ -28,7 +29,8 @@ cat >"$STAGE/README" <<README
 Player for Linux x86-64 on musl
 
 It plays local files only, with vo=gpu-next over Vulkan and Wayland and ALSA
-audio. It links the shared FFmpeg runtime from laputa-systems/ffmpeg-build:
+audio through Linux PCM device nodes. It links the shared FFmpeg runtime
+from laputa-systems/ffmpeg-build:
 
 FFmpeg runtime: $runtime
 
@@ -68,7 +70,8 @@ rm -rf "$VERIFY"
 mkdir -p "$VERIFY/bin"
 (cd "$DIST" && sha256sum -c "$NAME.tar.xz.sha256")
 tar -xJf "$TARBALL" -C "$VERIFY/bin"
-[ "$(ls "$VERIFY/bin" | sort | tr '\n' ' ')" = "README player " ] || {
+set -- "$VERIFY/bin/"*
+[ "$#" -eq 2 ] && [ -f "$VERIFY/bin/README" ] && [ -f "$VERIFY/bin/player" ] || {
     printf 'error: unexpected tarball contents: %s\n' "$(ls "$VERIFY/bin")" >&2
     exit 1
 }

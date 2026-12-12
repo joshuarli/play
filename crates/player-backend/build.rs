@@ -8,7 +8,6 @@ fn main() {
     if target != "linux" {
         return;
     }
-    println!("cargo:rustc-link-arg=/usr/lib/libasound.so");
     player_build::emit_linux_closure(
         "player-backend",
         &dir.join("../player-output/linux-link.args"),

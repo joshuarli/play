@@ -11,7 +11,6 @@ fn main() {
     if target != "linux" {
         return;
     }
-    println!("cargo:rustc-link-arg=/usr/lib/libasound.so");
     let closure = "../player-output/linux-link.args";
     player_build::emit_linux_closure(
         "player-app",
