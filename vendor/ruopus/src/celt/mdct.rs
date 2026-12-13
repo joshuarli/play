@@ -27,12 +27,7 @@ use crate::float::FloatExt;
 #[derive(Debug, Clone)]
 pub struct MdctLookup {
     n: usize,
-    /// `trig[i] = cos(2*pi*i / n)` for `i in 0..=n/4` (float-build table).
-    trig: Vec<f32>,
-    /// Forward pre-rotation twiddles per shift (0..=3), folded so the rotation
-    /// is a plain complex multiply `fc[i] = (re + i·im)·(wr[i] + i·wi[i])` with
-    /// sequential access - vectorisable without gather/reverse. Stored flat and
-    /// interleaved: `[wr0, wi0, wr1, wi1, …]`.
+    /// Interleaved (-cos, sin) for the libopus one-eighth-bin rotation.
     fwd_pre: [Vec<f32>; 4],
 }
 
@@ -40,30 +35,17 @@ impl MdctLookup {
     /// Builds the lookup for transform family size `n` (`clt_mdct_init`).
     #[must_use]
     pub fn new(n: usize) -> Self {
-        let n4 = n >> 2;
-        let trig: Vec<f32> = (0..=n4)
-            .map(|i| (2.0 * core::f64::consts::PI * i as f64 / n as f64).cos() as f32)
-            .collect();
-
-        // Pre-rotation twiddle for shift `s`: with `t1 = trig[i<<s]`,
-        // `t2 = trig[(n4s-i)<<s]`, `sine = 2π·0.125/(n>>s)`, the reference's
-        // `(yr + yi·sine, yi - yr·sine)` equals `(re + i·im)·(wr + i·wi)` with
-        // `wr = -t1 + t2·sine`, `wi = t1·sine + t2`.
-        let fwd_pre = core::array::from_fn(|s| {
-            let ns = n >> s;
-            let n4s = ns >> 2;
-            let sine = (2.0 * core::f64::consts::PI * 0.125 / ns as f64) as f32;
-            let mut v = Vec::with_capacity(2 * n4s);
-            for i in 0..n4s {
-                let t1 = trig[i << s];
-                let t2 = trig[(n4s - i) << s];
-                v.push(-t1 + t2 * sine);
-                v.push(t1 * sine + t2);
+        let fwd_pre = core::array::from_fn(|shift| {
+            let size = n >> shift;
+            let mut table = Vec::with_capacity(size / 2);
+            for i in 0..size / 4 {
+                let angle = core::f64::consts::TAU * (i as f64 + 0.125) / size as f64;
+                table.push(-angle.cos() as f32);
+                table.push(angle.sin() as f32);
             }
-            v
+            table
         });
-
-        MdctLookup { n, trig, fwd_pre }
+        MdctLookup { n, fwd_pre }
     }
 
     /// The family size `n`.
@@ -490,8 +472,6 @@ impl MdctLookup {
         debug_assert!(input.len() >= n2 + overlap);
         debug_assert_eq!(window.len(), overlap);
 
-        let sine = (2.0 * core::f64::consts::PI * 0.125 / n as f64) as f32;
-
         // Window, shuffle, fold the four conceptual blocks [a, b, c, d].
         let mut f = take_f();
         f.resize(n2, 0.0);
@@ -542,12 +522,12 @@ impl MdctLookup {
 
         // Post-rotate and interleave to the strided output.
         {
-            let t = &self.trig;
+            let t = &self.fwd_pre[shift];
             for (i, &(re, im)) in f2.iter().enumerate() {
-                let yr = im * t[(n4 - i) << shift] + re * t[i << shift];
-                let yi = re * t[(n4 - i) << shift] - im * t[i << shift];
-                out[stride * 2 * i] = yr - yi * sine;
-                out[stride * (n2 - 1 - 2 * i)] = yi + yr * sine;
+                let yr = im * t[2 * i + 1] - re * t[2 * i];
+                let yi = re * t[2 * i + 1] + im * t[2 * i];
+                out[stride * 2 * i] = yr;
+                out[stride * (n2 - 1 - 2 * i)] = yi;
             }
         }
 
@@ -565,6 +545,17 @@ mod tests {
 
     use super::*;
     use crate::celt::tables::WINDOW120;
+
+    #[test]
+    fn rotations_preserve_unit_gain_at_every_block_size() {
+        let lookup = MdctLookup::new(1920);
+        for table in &lookup.fwd_pre {
+            for pair in table.chunks_exact(2) {
+                let norm = pair[0] * pair[0] + pair[1] * pair[1];
+                assert!((norm - 1.0).abs() <= f32::EPSILON, "rotation norm {norm}");
+            }
+        }
+    }
 
     /// The Vorbis power window satisfies the TDAC condition
     /// `w[i]^2 + w[overlap-1-i]^2 == 1`.

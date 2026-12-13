@@ -6,7 +6,7 @@
 //! Ogg, Matroska, ...) supplies the total packet length, and the framing uses
 //! it to minimise overhead.
 //!
-//! [`Packet::parse`] validates every constraint the RFC labels [R1]-[R7]
+//! [`Packet::parse`] validates every constraint the RFC labels R1 through R7
 //! (§3.4); packets violating any of them are rejected as malformed, exactly as
 //! the spec requires ("a receiver MUST NOT process packets that violate any of
 //! the rules above as normal Opus packets").
@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-/// Maximum length in bytes of a single Opus frame ([R2], RFC 6716 §3.2.1).
+/// Maximum length in bytes of a single Opus frame (R2, RFC 6716 §3.2.1).
 ///
 /// This is the largest value the one/two-byte length coding can represent
 /// (`255*4 + 255`), and the limit every implicit frame length must also obey
