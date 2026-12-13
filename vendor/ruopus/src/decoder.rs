@@ -121,10 +121,7 @@ impl OpusDecoder {
     ///
     /// Returns the packet-layer error for malformed packets.
     pub fn decode_packet(&mut self, data: &[u8]) -> Result<Vec<f32>, PacketError> {
-        // Payloads of 0 or 1 bytes (TOC only) signal DTX: conceal one
-        // frame of the last good packet's duration (comfort noise after
-        // the concealment fades out).
-        if data.len() <= 1 {
+        if data.is_empty() {
             return Ok(self.decode_lost(self.last_frame_size / self.ds));
         }
         let packet = Packet::parse(data)?;
@@ -329,6 +326,10 @@ impl OpusDecoder {
         let channels = self.channels;
         let ds = self.ds;
         let n_fs = frame_size / ds;
+        // libopus applies the PLC/DTX threshold to each frame after removing the TOC.
+        if data.len() <= 1 {
+            return self.decode_lost(n_fs);
+        }
         let f2_5 = F2_5 / ds;
         let f5 = F5 / ds;
         let mut len = data.len();
@@ -637,4 +638,19 @@ pub fn decode_ogg_opus(data: &[u8]) -> Result<(Vec<f32>, crate::ogg::OpusHead), 
 /// `10^x`.
 fn libm_exp10(x: f64) -> f64 {
     (x * core::f64::consts::LN_10).exp()
+}
+
+#[test]
+fn short_payloads_conceal_each_frame_at_the_signalled_duration() {
+    for (packet, samples) in [
+        (&[0x08, 0][..], 960),
+        (&[0x10, 0], 1920),
+        (&[0x09, 0, 0], 1920),
+        (&[0x10], 1920),
+    ] {
+        let mut decoder = OpusDecoder::new(2);
+        let pcm = decoder.decode_packet(packet).unwrap();
+        assert_eq!(pcm.len(), samples * 2);
+        assert!(pcm.iter().all(|&sample| sample == 0.0));
+    }
 }
