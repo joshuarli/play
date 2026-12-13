@@ -11,5 +11,6 @@ Modified, so not pristine:
 
 - `Cargo.toml`: the `python` feature, its `pyo3` and `numpy` dependencies, the `cdylib` crate type, the `opus` dev-dependency and `[profile.release]` are removed; `src/lib.rs` drops `mod python`. The Python bindings, docs, tests and `Cargo.lock` are not vendored.
 - `src/celt/mdct.rs`: a mixed-radix FFT replaces the O(n^2) direct DFT used when the `spectrograms` feature is off (`f2a64e73`).
+- `src/celt/decoder.rs`: keep the full concealed overlap during the history shift so the CELT recovery prefilter can fold both halves into the first good packet.
 
-The workspace `[patch.crates-io]` entry in the root `Cargo.toml` routes Symphonia's `ruopus` dependency here. Refresh by re-vendoring the new release, then reapplying the two changes above.
+The workspace `[patch.crates-io]` entry in the root `Cargo.toml` routes Symphonia's `ruopus` dependency here. Refresh by re-vendoring the new release, then checking which changes above still apply.
