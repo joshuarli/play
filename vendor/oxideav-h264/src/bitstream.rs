@@ -101,24 +101,17 @@ impl<'a> BitReader<'a> {
         if bits == 0 {
             return Ok(0);
         }
-        if bits <= 25 {
-            // The bits sit in the four bytes from `byte_pos` (bit_pos
-            // + bits <= 32); bytes past the end read as zero and are
-            // never part of the result.
-            let mut word = 0u32;
-            for k in 0..4 {
-                word = (word << 8) | *self.data.get(self.byte_pos + k).unwrap_or(&0) as u32;
-            }
-            let value = (word << self.bit_pos) >> (32 - bits);
-            let pos = self.bit_pos as u32 + bits;
-            self.byte_pos += (pos / 8) as usize;
-            self.bit_pos = (pos % 8) as u8;
-            return Ok(value);
+        // The bits sit in the five bytes from `byte_pos` (bit_pos
+        // <= 7 and bits <= 32 span at most 39 bits); bytes past the
+        // end read as zero and are never part of the result.
+        let mut word = 0u64;
+        for k in 0..5 {
+            word = (word << 8) | *self.data.get(self.byte_pos + k).unwrap_or(&0) as u64;
         }
-        let mut value: u32 = 0;
-        for _ in 0..bits {
-            value = (value << 1) | self.read_bit_unchecked() as u32;
-        }
+        let value = ((word << self.bit_pos) >> (40 - bits)) as u32 & (u32::MAX >> (32 - bits));
+        let pos = self.bit_pos as u32 + bits;
+        self.byte_pos += (pos / 8) as usize;
+        self.bit_pos = (pos % 8) as u8;
         Ok(value)
     }
 
