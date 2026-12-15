@@ -563,13 +563,23 @@ impl VideoFrame {
             let height = crate::vt::plane_height(buffer, 0);
             let chroma_width = (width + 1) / 2;
             let chroma_height = (height + 1) / 2;
+            fn push_samples(dst: &mut Vec<u8>, src: &[u8], bytes: usize) {
+                if bytes == 2 {
+                    for pair in src.chunks_exact(2) {
+                        dst.extend_from_slice(&((u16::from_le_bytes([pair[0], pair[1]]) >> 6).to_le_bytes()));
+                    }
+                } else {
+                    dst.extend_from_slice(src);
+                }
+            }
             let mut y = Vec::with_capacity(width * height * bytes);
             for row in 0..height {
                 // SAFETY: buffer is locked; rows lie within the plane allocation.
                 let base = crate::vt::plane_base(buffer, 0);
                 let stride = crate::vt::plane_stride(buffer, 0);
                 // SAFETY: row offset is within the locked plane.
-                y.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(row * stride), width * bytes) });
+                let line = unsafe { std::slice::from_raw_parts(base.add(row * stride), width * bytes) };
+                push_samples(&mut y, line, bytes);
             }
             let mut u = Vec::with_capacity(chroma_width * chroma_height * bytes);
             let mut v = Vec::with_capacity(chroma_width * chroma_height * bytes);
@@ -581,8 +591,8 @@ impl VideoFrame {
                 // rows hold interleaved U/V sample pairs.
                 let line = unsafe { std::slice::from_raw_parts(base.add(row * stride), width * bytes) };
                 for x in 0..chroma_width {
-                    u.extend_from_slice(&line[2 * x * bytes..(2 * x + 1) * bytes]);
-                    v.extend_from_slice(&line[(2 * x + 1) * bytes..(2 * x + 2) * bytes]);
+                    push_samples(&mut u, &line[2 * x * bytes..(2 * x + 1) * bytes], bytes);
+                    push_samples(&mut v, &line[(2 * x + 1) * bytes..(2 * x + 2) * bytes], bytes);
                 }
             }
             Ok(VideoFrame {
@@ -1175,13 +1185,20 @@ impl VideoSession {
         if hw == HwRequest::VideoToolbox && !info.attached {
             let created = match info.codec_name.as_str() {
                 "h264" => crate::vt::parse_avcc_extradata(&info.extradata).and_then(|(_, _, _, profile)| {
-                    let ten_bit = profile == 110;
-                    crate::vt::VtDecoder::new(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, false))
+                    let candidates: &[bool] = if profile == 110 || profile == 244 {
+                        &[true, false]
+                    } else {
+                        &[false]
+                    };
+                    candidates.iter().find_map(|&ten_bit| {
+                        crate::vt::VtDecoder::new(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, false))
+                    })
                 }),
-                "hevc" => crate::vt::parse_hvcc_extradata(&info.extradata).and_then(|(_, _, profile)| match profile {
-                    1 => crate::vt::VtDecoder::new_hevc(&info.extradata, false).ok().map(|decoder| (decoder, false, true)),
-                    2 => crate::vt::VtDecoder::new_hevc(&info.extradata, true).ok().map(|decoder| (decoder, true, true)),
-                    _ => None,
+                "hevc" => crate::vt::parse_hvcc_extradata(&info.extradata).and_then(|(_, _, profile)| {
+                    let candidates: &[bool] = if profile == 1 { &[false, true] } else { &[true, false] };
+                    candidates.iter().find_map(|&ten_bit| {
+                        crate::vt::VtDecoder::new_hevc(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, true))
+                    })
                 }),
                 _ => None,
             };
