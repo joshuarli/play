@@ -328,7 +328,7 @@ fn get_codec_id(track: &TrackElement) -> Option<CodecId> {
         "S_TEXT/UTF8" => CodecId::Subtitle(CODEC_ID_TEXT_UTF8),
         "S_TEXT/SSA" => CodecId::Subtitle(CODEC_ID_SSA),
         "S_TEXT/ASS" => CodecId::Subtitle(CODEC_ID_ASS),
-        "S_TEXT/WEBVTT" => CodecId::Subtitle(CODEC_ID_WEBVTT),
+        "S_TEXT/WEBVTT" | "D_WEBVTT" | "D_WEBVTT/SUBTITLES" => CodecId::Subtitle(CODEC_ID_WEBVTT),
         "S_IMAGE/BMP" => CodecId::Subtitle(CODEC_ID_BMP),
         "S_VOBSUB" => CodecId::Subtitle(CODEC_ID_VOBSUB),
         "S_DVBSUB" => CodecId::Subtitle(CODEC_ID_DVBSUB),

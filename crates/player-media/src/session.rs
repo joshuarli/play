@@ -356,6 +356,7 @@ fn audio_codec_name(codec: symphonia::core::codecs::audio::AudioCodecId) -> Stri
         CODEC_ID_PCM_F64LE => "pcm_f64le",
         CODEC_ID_PCM_F64BE => "pcm_f64be",
         CODEC_ID_FLAC => "flac",
+        CODEC_ID_ALAC => "alac",
         CODEC_ID_MP1 => "mp1",
         CODEC_ID_MP2 => "mp2",
         CODEC_ID_MP3 => "mp3",
@@ -386,18 +387,18 @@ fn subtitle_codec_name(codec: symphonia::core::codecs::subtitle::SubtitleCodecId
     use symphonia::core::codecs::subtitle::well_known::*;
     match codec {
         CODEC_ID_SRT | CODEC_ID_TEXT_UTF8 => Some("subrip"),
+        CODEC_ID_MOV_TEXT => Some("mov_text"),
+        CODEC_ID_WEBVTT => Some("webvtt"),
         _ => None,
     }
 }
 
 fn pilot_track_supported(params: &Option<symphonia::core::codecs::CodecParameters>) -> bool {
     use symphonia::core::codecs::CodecParameters;
-    match params {
-        Some(CodecParameters::Audio(audio)) => !audio_codec_name(audio.codec).starts_with("unknown"),
-        Some(CodecParameters::Video(video)) => video_codec_name(video.codec).is_some(),
-        Some(CodecParameters::Subtitle(subtitle)) => subtitle_codec_name(subtitle.codec).is_some(),
-        _ => false,
-    }
+    matches!(
+        params,
+        Some(CodecParameters::Audio(_)) | Some(CodecParameters::Video(_)) | Some(CodecParameters::Subtitle(_))
+    )
 }
 
 fn symphonia_pilot_open(path: &std::path::Path) -> Option<Box<dyn symphonia::core::formats::FormatReader>> {
@@ -2043,6 +2044,70 @@ mod tests {
                 }
                 Err(MediaError::Eof) => return payload,
                 Err(error) => panic!("read packet: {error}"),
+            }
+        }
+    }
+
+
+    #[test]
+    fn pilots_accept_every_corpus_fixture() {
+        let names = [
+            "audio-alac.m4a",
+            "audio-cover-jpeg.mp3",
+            "audio-cover.flac",
+            "audio-flac.flac",
+            "audio-mono.wav",
+            "audio-mp3.mp3",
+            "audio-ogg.ogg",
+            "audio-wav.wav",
+            "av1.webm",
+            "chapters.mkv",
+            "colon:name.mp4",
+            "h264-embedded-srt.mkv",
+            "h264-movtext.mp4",
+            "h264.mp4",
+            "hevc.mkv",
+            "mpeg4.avi",
+            "multiaudio.mkv",
+            "naïve 日本語.mp4",
+            "surround51.wav",
+            "vfr.mkv",
+            "vp9-webvtt.webm",
+            "vp9.webm",
+            "with space.mp4",
+        ];
+        for name in names {
+            let path = fixture(name);
+            let mut reference = MediaSession::open_inner(&path, false).expect("reference opens");
+            let reference_streams = reference.streams();
+            let reference_payloads = stream_payloads(&mut reference, &reference_streams);
+            let reference_attachments = reference.attachments().expect("reference attachments");
+
+            let mut pilot = MediaSession::open_inner(&path, true).expect("pilot opens");
+            assert!(
+                pilot.symphonia.is_some() || pilot.avi.is_some(),
+                "{name} should use a pilot, not libavformat"
+            );
+            let pilot_streams = pilot.streams();
+            let describe = |streams: &[StreamInfo]| {
+                Vec::from_iter(streams.iter().map(|s| (s.kind, s.codec_name.clone(), s.attached)))
+            };
+            assert_eq!(describe(&pilot_streams), describe(&reference_streams), "{name} stream list");
+            let pilot_payloads = stream_payloads(&mut pilot, &pilot_streams);
+            for (index, stream) in pilot_streams.iter().enumerate() {
+                if stream.attached {
+                    continue;
+                }
+                if stream.kind == StreamKind::Subtitle && stream.codec_name != "subrip" {
+                    continue;
+                }
+                assert_eq!(pilot_payloads[index], reference_payloads[index], "{name} stream {index} payload bytes");
+            }
+            let pilot_attachments = pilot.attachments().expect("pilot attachments");
+            assert_eq!(pilot_attachments.len(), reference_attachments.len(), "{name} attachment count");
+            for (got, want) in pilot_attachments.iter().zip(reference_attachments.iter()) {
+                assert_eq!(got.codec_name, want.codec_name, "{name} attachment codec");
+                assert_eq!(got.data, want.data, "{name} attachment bytes");
             }
         }
     }

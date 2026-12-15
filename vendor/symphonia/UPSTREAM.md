@@ -9,6 +9,7 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-codec-aac`: multichannel AAC-LC in speaker order (`db7d1688`), configuration 12 and program channel layouts (`2f559d21`), a test (`5cefe2df`).
 - `symphonia-codec-opus`, `symphonia-common/src/xiph/audio/opus`: surround Opus through ruopus's multistream decoder (`05192ccb`).
 - `symphonia-common/src/mpeg/audio`, `symphonia-bundle-mp3`: MPEG layout handling and a clippy fix (`2f559d21`, `0a7cf7a6`).
+- `symphonia-format-mkv`: map the `D_WEBVTT` and `D_WEBVTT/SUBTITLES` Matroska codec ids to `CODEC_ID_WEBVTT` (pilot-or-error audit, 2026-12-15).
 - `Cargo.toml`: smallvec 1.16.5 (`6552f015`).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.
