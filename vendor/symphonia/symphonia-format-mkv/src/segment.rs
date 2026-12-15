@@ -1848,7 +1848,7 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
         }
 
         Ok(Self {
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing edition uid"))?,
+            uid: uid.unwrap_or_else(|| NonZeroU64::new(1).expect("1 is nonzero")),
             is_hidden,
             is_default,
             is_ordered,
@@ -2017,7 +2017,10 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
         }
 
         Ok(Self {
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing chapter uid"))?,
+            uid: uid.unwrap_or_else(|| {
+                let fallback = time_start.map(|ts| ts.0.saturating_add(1)).unwrap_or(1);
+                NonZeroU64::new(fallback.max(1)).expect("fallback is nonzero")
+            }),
             is_enabled,
             is_hidden,
             time_start: time_start

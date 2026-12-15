@@ -582,7 +582,7 @@ fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
     use symphonia::core::meta::StandardTag;
     if let Some(standard) = &tag.std {
         let name = match standard {
-            StandardTag::TrackTitle(_) => "title",
+            StandardTag::TrackTitle(_) | StandardTag::ChapterTitle(_) => "title",
             StandardTag::Artist(_) => "artist",
             StandardTag::Album(_) => "album",
             StandardTag::AlbumArtist(_) => "album_artist",
@@ -2109,6 +2109,30 @@ mod tests {
                 assert_eq!(got, want, "{name} stream {index} payload bytes");
             }
         }
+    }
+
+
+    #[test]
+    fn symphonia_pilot_matches_ffmpeg_chapters() {
+        let path = fixture("chapters.mkv");
+        let describe = |session: &MediaSession| {
+            session
+                .chapters()
+                .iter()
+                .map(|chapter| {
+                    (
+                        chapter.title.clone(),
+                        (chapter.start_seconds * 1000.0).round() as i64,
+                        (chapter.end_seconds * 1000.0).round() as i64,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let reference = MediaSession::open_inner(&path, false).expect("ffmpeg session opens");
+        let pilot = MediaSession::open_inner(&path, true).expect("pilot session opens");
+        assert!(pilot.symphonia.is_some(), "chapters.mkv should use the Symphonia pilot");
+        assert_eq!(describe(&pilot), describe(&reference), "chapter list");
+        assert_eq!(describe(&pilot).len(), 3, "three chapters");
     }
 
     #[test]
