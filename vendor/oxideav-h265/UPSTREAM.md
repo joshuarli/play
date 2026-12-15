@@ -7,5 +7,6 @@ Vendored as plain source for the RUST-7 HEVC software decoder. Local modificatio
 - `benches/`, `examples/`, `fuzz/`, `tests/` and `docs/` not vendored.
 - `Cargo.toml`: `oxideav-core` is a path dependency on `../oxideav-core`; dev-dependencies and bench target removed.
 - Encoder side pruned (Play decodes only): `encoder.rs` and `encoder/` (1.1 MB) removed with their `lib.rs` declarations, the `H265Encoder` re-export, and the registry encoder registration; `src/` drops from 4.0 MB to 2.9 MB. The only decoder-side encoder references were test fixtures: the `palette` tests module and the `sei::tests::hrd_sei` module (which built SEI payloads through the encoder's bit writer) were removed with it. Remaining vendored tests: 893 pass; Play's HEVC differential test passes.
+- Per-picture caller timestamps: `SequenceDecoder::push_annexb_with_pts` stamps each picture with the timestamp of the push delivering its first segment; `DecodedFrame` gains `pub timestamp: Option<i64>` (`None` for plain `push_annexb`). Play uses this instead of maintaining a separate sorted pts queue in its adapter, so missing or duplicate packet timestamps cannot shift other pictures' timing.
 
 `git log -- vendor/oxideav-h265` lists every local change.

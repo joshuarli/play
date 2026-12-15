@@ -721,7 +721,6 @@ struct HevcState {
     params: Vec<u8>,
     nal_len: usize,
     buffer: std::collections::BTreeMap<(u32, i32), oxideav_h265::sequence::DecodedFrame>,
-    pts: Vec<i64>,
     ready: std::collections::VecDeque<VideoFrame>,
 }
 
@@ -1055,7 +1054,7 @@ impl VideoSession {
                     stream_index,
                     context: ptr::null_mut(),
                     wanted: ptr::null_mut(),
-                    decoder: Decoder::Hevc(HevcState { decoder, params, nal_len, buffer: std::collections::BTreeMap::new(), pts: Vec::new(), ready: std::collections::VecDeque::new() }),
+                    decoder: Decoder::Hevc(HevcState { decoder, params, nal_len, buffer: std::collections::BTreeMap::new(), ready: std::collections::VecDeque::new() }),
                     native_colorspace: info.color_space,
                     native_color_range: info.color_range,
                     time_base: info.time_base,
@@ -1344,17 +1343,17 @@ impl VideoSession {
     fn hevc_emit_ready(&mut self) -> Result<(), String> {
         let (colorspace, color_range, geometry) = (self.native_colorspace, self.native_color_range, self.geometry);
         loop {
-            let (frame, pts) = {
+            let frame = {
                 let Decoder::Hevc(state) = &mut self.decoder else { return Ok(()) };
                 let Some((&key, _)) = state.buffer.iter().next() else { break };
                 let depth = state.decoder.max_num_reorder_pics().map_or(0, |depth| depth as usize);
-                if state.buffer.len() <= depth && !state.pts.is_empty() {
+                if state.buffer.len() <= depth {
                     break;
                 }
                 let Some(frame) = state.buffer.remove(&key) else { break };
-                let pts = if state.pts.is_empty() { None } else { Some(state.pts.remove(0)) };
-                (frame, pts)
+                frame
             };
+            let pts = frame.timestamp;
             let converted = Self::hevc_frame(frame, pts, colorspace, color_range, geometry)?;
             if let Decoder::Hevc(state) = &mut self.decoder {
                 state.ready.push_back(converted);
@@ -1545,14 +1544,10 @@ impl VideoSession {
                 let Decoder::Hevc(state) = &mut self.decoder else {
                     return Err("hevc session missing decoder".to_string());
                 };
-                if let Some(pts) = pts_ticks {
-                    let at = state.pts.partition_point(|&value| value < pts);
-                    state.pts.insert(at, pts);
-                }
                 let annexb = hevc_annexb(data, state.nal_len);
                 state
                     .decoder
-                    .push_annexb(&annexb)
+                    .push_annexb_with_pts(&annexb, pts_ticks)
                     .map_err(|error| format!("hevc decode failed: {error}"))?;
                 state.decoder.take_decoded()
             };
@@ -2027,7 +2022,7 @@ impl VideoSession {
                 }
                 while let Some((&key, _)) = state.buffer.iter().next() {
                     let Some(frame) = state.buffer.remove(&key) else { break };
-                    let pts = if state.pts.is_empty() { None } else { Some(state.pts.remove(0)) };
+                    let pts = frame.timestamp;
                     let converted = Self::hevc_frame(frame, pts, colorspace, color_range, geometry)?;
                     state.ready.push_back(converted);
                 }
@@ -2119,7 +2114,6 @@ impl VideoSession {
                 if let Decoder::Hevc(state) = &mut self.decoder {
                     state.decoder = decoder;
                     state.buffer.clear();
-                    state.pts.clear();
                     state.ready.clear();
                 }
                 return Ok(());
@@ -2732,6 +2726,59 @@ mod tests {
                 decode_all(false),
                 "{name}: decode after reset matches fresh decode"
             );
+        }
+    }
+
+    #[test]
+    fn hevc_missing_first_pts_does_not_shift_other_timestamps() {
+        let reference = decode_forced("hevc.mkv", true);
+        assert!(!reference.is_empty(), "reference frames");
+        let path = fixture("hevc.mkv");
+        let mut media = MediaSession::open(&path).expect("fixture opens");
+        let info = media
+            .streams()
+            .into_iter()
+            .find(|stream| stream.kind == StreamKind::Video)
+            .expect("video stream");
+        let index = info.index;
+        let geometry = media.video_geometry(index);
+        let mut session = VideoSession::open_decoder_choice(None, index, &info, HwRequest::None, geometry, true)
+            .expect("decoder opens");
+        let mut frames = Vec::new();
+        let mut dropped = false;
+        loop {
+            match media.read_packet() {
+                Ok(packet) => {
+                    if packet.stream_index != index {
+                        continue;
+                    }
+                    let pts = if dropped { packet.pts_ticks } else { dropped = true; None };
+                    let mut sent = session.send_ticks(&packet.data, pts).expect("send");
+                    while !sent {
+                        match session.receive().expect("receive") {
+                            Some(frame) => frames.push(frame),
+                            None => panic!("decoder stalled"),
+                        }
+                        sent = session.send_ticks(&packet.data, pts).expect("resend");
+                    }
+                }
+                Err(crate::MediaError::Eof) => {
+                    session.drain().expect("drain");
+                    break;
+                }
+                Err(error) => panic!("read packet: {error}"),
+            }
+            while let Some(frame) = session.receive().expect("harvest") {
+                frames.push(frame);
+            }
+        }
+        while let Some(frame) = session.receive().expect("final harvest") {
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), reference.len(), "frame count");
+        assert_eq!(frames[0].best_effort_ticks(), AV_NOPTS_VALUE, "first picture fed without pts stays untimestamped");
+        for (got, want) in frames.iter().skip(1).zip(reference.iter().skip(1)) {
+            assert_eq!(got.best_effort_ticks(), want.best_effort_ticks(), "later timestamps unshifted");
         }
     }
 

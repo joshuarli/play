@@ -186,6 +186,10 @@ pub struct DecodedFrame {
     pub view_id: u16,
     /// Index of the access unit the picture belongs to (decode order).
     pub au_index: u64,
+    /// Caller-supplied timestamp (via `SequenceDecoder::push_annexb_with_pts`)
+    /// of the access unit this picture was coded in, in whatever units the
+    /// caller uses; `None` when the caller supplied none.
+    pub timestamp: Option<i64>,
 }
 
 /// A §7.4.3.2.1 output cropping rectangle in luma samples: the
@@ -280,6 +284,7 @@ struct SegmentData {
     /// expressed in this byte space.
     escaped: Vec<u8>,
     header: SliceSegmentHeader,
+    timestamp: Option<i64>,
 }
 
 /// Which layers of an Annex F multi-layer bitstream to decode and
@@ -454,6 +459,7 @@ pub struct SequenceDecoder {
     plan: Option<LayerPlan>,
     layers: BTreeMap<u8, LayerState>,
     au: AccessUnit,
+    push_timestamp: Option<i64>,
     /// Worker budget for the per-picture wavefront / row-parallel
     /// filters (0 or 1 = serial).
     threads: usize,
@@ -729,10 +735,40 @@ impl SequenceDecoder {
     /// Any demux / parse / decode error; the decoder state is
     /// unspecified after an error.
     pub fn push_annexb(&mut self, data: &[u8]) -> Result<(), SequenceError> {
+        self.push_annexb_with_pts(data, None)
+    }
+
+    /// Feed Annex B bytes like [`SequenceDecoder::push_annexb`], stamping
+    /// every picture whose first slice segment arrives in this call with
+    /// `timestamp` (in the caller's units). Pictures assembled across
+    /// several calls keep the timestamp of the call that delivered their
+    /// first segment.
+    ///
+    /// # Errors
+    /// Any parse / decode error.
+    pub fn push_annexb_with_pts(
+        &mut self,
+        data: &[u8],
+        timestamp: Option<i64>,
+    ) -> Result<(), SequenceError> {
+        let previous = std::mem::replace(&mut self.push_timestamp, timestamp);
+        let mut result = Ok(());
         for unit in NalIter::new(data) {
-            self.push_nal_unit(unit?)?;
+            match unit {
+                Ok(unit) => {
+                    if let Err(error) = self.push_nal_unit(unit) {
+                        result = Err(error);
+                        break;
+                    }
+                }
+                Err(error) => {
+                    result = Err(error.into());
+                    break;
+                }
+            }
         }
-        Ok(())
+        self.push_timestamp = previous;
+        result
     }
 
     /// Feed one demuxed NAL unit.
@@ -821,6 +857,7 @@ impl SequenceDecoder {
                 rbsp,
                 escaped,
                 header: parsed,
+                timestamp: self.push_timestamp,
             });
             return Ok(());
         }
@@ -1732,6 +1769,7 @@ impl SequenceDecoder {
             layer_id,
             view_id,
             au_index: self.au.index,
+            timestamp: segs.first().and_then(|segment| segment.timestamp),
         });
         // A one-picture DPB (`sps_max_dec_pic_buffering_minus1 == 0`:
         // every still, and any intra-only sequence signalling it) must
@@ -1985,6 +2023,7 @@ pub fn decode_annexb_sequence_debug(
                 rbsp: unit.rbsp,
                 escaped: unit.escaped,
                 header: parsed,
+                timestamp: None,
             });
         } else {
             dec.push_nal_unit(unit)?;
@@ -2049,6 +2088,7 @@ pub fn decode_annexb_first_picture_tolerant(data: &[u8]) -> Result<Picture, Sequ
                 rbsp: unit.rbsp,
                 escaped: unit.escaped,
                 header: parsed,
+                timestamp: None,
             });
         } else {
             dec.push_nal_unit(unit)?;
