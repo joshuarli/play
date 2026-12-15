@@ -675,6 +675,16 @@ pub struct VideoSession {
     vt_extradata: Vec<u8>,
     #[cfg(target_os = "macos")]
     vt_ten_bit: bool,
+    #[cfg(target_os = "macos")]
+    vt_hevc: bool,
+    #[cfg(target_os = "macos")]
+    vt_reorder: std::collections::BTreeMap<(i64, u64), crate::vt::VtOutput>,
+    #[cfg(target_os = "macos")]
+    vt_ready: std::collections::VecDeque<VideoFrame>,
+    #[cfg(target_os = "macos")]
+    vt_drained: bool,
+    #[cfg(target_os = "macos")]
+    vt_seq: u64,
     vp9_ready: std::collections::VecDeque<(oxideav_vp9::Vp9DecodedFrame, Option<i64>)>,
     native_colorspace: c_int,
     native_color_range: c_int,
@@ -911,6 +921,16 @@ impl VideoSession {
                 vt_extradata: Vec::new(),
                 #[cfg(target_os = "macos")]
                 vt_ten_bit: false,
+                        #[cfg(target_os = "macos")]
+                        vt_hevc: false,
+                        #[cfg(target_os = "macos")]
+                        vt_reorder: std::collections::BTreeMap::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_ready: std::collections::VecDeque::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_drained: false,
+                        #[cfg(target_os = "macos")]
+                        vt_seq: 0,
                 geometry,
                 });
             }
@@ -944,6 +964,16 @@ impl VideoSession {
                 vt_extradata: Vec::new(),
                 #[cfg(target_os = "macos")]
                 vt_ten_bit: false,
+                        #[cfg(target_os = "macos")]
+                        vt_hevc: false,
+                        #[cfg(target_os = "macos")]
+                        vt_reorder: std::collections::BTreeMap::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_ready: std::collections::VecDeque::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_drained: false,
+                        #[cfg(target_os = "macos")]
+                        vt_seq: 0,
                 geometry,
             });
         }
@@ -974,6 +1004,16 @@ impl VideoSession {
                 vt_extradata: Vec::new(),
                 #[cfg(target_os = "macos")]
                 vt_ten_bit: false,
+                        #[cfg(target_os = "macos")]
+                        vt_hevc: false,
+                        #[cfg(target_os = "macos")]
+                        vt_reorder: std::collections::BTreeMap::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_ready: std::collections::VecDeque::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_drained: false,
+                        #[cfg(target_os = "macos")]
+                        vt_seq: 0,
                 geometry,
             });
         }
@@ -1004,14 +1044,35 @@ impl VideoSession {
                 vt_extradata: Vec::new(),
                 #[cfg(target_os = "macos")]
                 vt_ten_bit: false,
+                        #[cfg(target_os = "macos")]
+                        vt_hevc: false,
+                        #[cfg(target_os = "macos")]
+                        vt_reorder: std::collections::BTreeMap::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_ready: std::collections::VecDeque::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_drained: false,
+                        #[cfg(target_os = "macos")]
+                        vt_seq: 0,
                 geometry,
             });
         }
         #[cfg(target_os = "macos")]
-        if hw == HwRequest::VideoToolbox && info.codec_name == "h264" && !info.attached {
-            if let Some((_, _, _, profile)) = crate::vt::parse_avcc_extradata(&info.extradata) {
-                let ten_bit = profile == 110;
-                if let Ok(decoder) = crate::vt::VtDecoder::new(&info.extradata, ten_bit) {
+        if hw == HwRequest::VideoToolbox && !info.attached {
+            let created = match info.codec_name.as_str() {
+                "h264" => crate::vt::parse_avcc_extradata(&info.extradata).and_then(|(_, _, _, profile)| {
+                    let ten_bit = profile == 110;
+                    crate::vt::VtDecoder::new(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, false))
+                }),
+                "hevc" => crate::vt::parse_hvcc_extradata(&info.extradata).and_then(|(_, _, profile)| match profile {
+                    1 => crate::vt::VtDecoder::new_hevc(&info.extradata, false).ok().map(|decoder| (decoder, false, true)),
+                    2 => crate::vt::VtDecoder::new_hevc(&info.extradata, true).ok().map(|decoder| (decoder, true, true)),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            {
+                if let Some((decoder, ten_bit, is_hevc)) = created {
                     return Ok(VideoSession {
                         session,
                         stream_index,
@@ -1031,6 +1092,15 @@ impl VideoSession {
                         vt: Some(decoder),
                         vt_extradata: info.extradata.clone(),
                         vt_ten_bit: ten_bit,
+                        vt_hevc: is_hevc,
+                        #[cfg(target_os = "macos")]
+                        vt_reorder: std::collections::BTreeMap::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_ready: std::collections::VecDeque::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_drained: false,
+                        #[cfg(target_os = "macos")]
+                        vt_seq: 0,
                         vp9_ready: std::collections::VecDeque::new(),
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
@@ -1095,6 +1165,16 @@ impl VideoSession {
             vt_extradata: Vec::new(),
             #[cfg(target_os = "macos")]
             vt_ten_bit: false,
+                        #[cfg(target_os = "macos")]
+                        vt_hevc: false,
+                        #[cfg(target_os = "macos")]
+                        vt_reorder: std::collections::BTreeMap::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_ready: std::collections::VecDeque::new(),
+                        #[cfg(target_os = "macos")]
+                        vt_drained: false,
+                        #[cfg(target_os = "macos")]
+                        vt_seq: 0,
             geometry,
         })
     }
@@ -1279,6 +1359,8 @@ impl VideoSession {
                 return Err("vt session missing decoder".to_string());
             };
             decoder.send(data, seconds)?;
+            drop(decoder);
+            self.vt_pull()?;
             return Ok(true);
         }
         if self.hevc.is_some() {
@@ -1518,6 +1600,41 @@ impl VideoSession {
     }
 
     #[cfg(target_os = "macos")]
+    fn vt_pull(&mut self) -> Result<(), String> {
+        loop {
+            let output = {
+                let Some(decoder) = self.vt.as_mut() else {
+                    return Err("vt session missing decoder".to_string());
+                };
+                decoder.receive()?
+            };
+            let Some(output) = output else { break };
+            let ticks = output.pts_seconds.map_or(AV_NOPTS_VALUE, |seconds| {
+                if self.time_base.0 == 0 {
+                    AV_NOPTS_VALUE
+                } else {
+                    (seconds * self.time_base.1 as f64 / self.time_base.0 as f64).round() as i64
+                }
+            });
+            let seq = self.vt_seq;
+            self.vt_seq += 1;
+            self.vt_reorder.insert((ticks, seq), output);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn vt_emit_ready(&mut self, flush_all: bool) -> Result<(), String> {
+        while !self.vt_reorder.is_empty() && (flush_all || self.vt_drained || self.vt_reorder.len() > 16) {
+            let Some((&key, _)) = self.vt_reorder.iter().next() else { break };
+            let Some(output) = self.vt_reorder.remove(&key) else { break };
+            let frame = self.vt_frame(output)?;
+            self.vt_ready.push_back(frame);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     fn vt_frame(&self, output: crate::vt::VtOutput) -> Result<VideoFrame, String> {
         let buffer = output.buffer;
         let format = match crate::vt::pixel_format_type(buffer) {
@@ -1553,13 +1670,9 @@ impl VideoSession {
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
         #[cfg(target_os = "macos")]
         if self.vt.is_some() {
-            let Some(decoder) = self.vt.as_mut() else {
-                return Err("vt session missing decoder".to_string());
-            };
-            return match decoder.receive()? {
-                Some(output) => Ok(Some(self.vt_frame(output)?)),
-                None => Ok(None),
-            };
+            self.vt_pull()?;
+            self.vt_emit_ready(false)?;
+            return Ok(self.vt_ready.pop_front());
         }
         if self.hevc.is_some() {
             return Ok(self.hevc_ready.pop_front());
@@ -1636,10 +1749,16 @@ impl VideoSession {
     pub fn drain(&mut self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         if self.vt.is_some() {
-            let Some(decoder) = self.vt.as_mut() else {
-                return Err("vt session missing decoder".to_string());
-            };
-            return decoder.drain();
+            {
+                let Some(decoder) = self.vt.as_mut() else {
+                    return Err("vt session missing decoder".to_string());
+                };
+                decoder.drain()?;
+            }
+            self.vt_drained = true;
+            self.vt_pull()?;
+            self.vt_emit_ready(true)?;
+            return Ok(());
         }
         if self.hevc.is_some() {
             let taken = {
@@ -1687,11 +1806,20 @@ impl VideoSession {
     pub fn reset(&mut self) {
         #[cfg(target_os = "macos")]
         if self.vt.is_some() {
+            let recreated = if self.vt_hevc {
+                crate::vt::VtDecoder::new_hevc(&self.vt_extradata.clone(), self.vt_ten_bit)
+            } else {
+                crate::vt::VtDecoder::new(&self.vt_extradata.clone(), self.vt_ten_bit)
+            };
             if !self.vt_extradata.is_empty()
-                && let Ok(fresh) = crate::vt::VtDecoder::new(&self.vt_extradata.clone(), self.vt_ten_bit)
+                && let Ok(fresh) = recreated
             {
                 self.vt = Some(fresh);
             }
+            self.vt_reorder.clear();
+            self.vt_ready.clear();
+            self.vt_drained = false;
+            self.vt_seq = 0;
             return;
         }
         if self.hevc.is_some() {
@@ -2185,6 +2313,38 @@ mod tests {
             assert_eq!(soft.format(), AV_PIX_FMT_YUV420P);
             assert_eq!(soft.width(), want.width());
             assert_eq!(soft.height(), want.height());
+            assert!(
+                (i128::from(soft.best_effort_ticks()) - i128::from(want.best_effort_ticks())).abs() <= 1,
+                "ticks {} vs {}",
+                soft.best_effort_ticks(),
+                want.best_effort_ticks()
+            );
+            let (got_planes, want_planes) = (trimmed_planes(&soft), trimmed_planes(want));
+            let mut max_delta = 0u8;
+            for (a, b) in got_planes.iter().zip(want_planes.iter()) {
+                assert_eq!(a.len(), b.len(), "plane size");
+                for (x, y) in a.iter().zip(b.iter()) {
+                    max_delta = max_delta.max(x.abs_diff(*y));
+                }
+            }
+            assert!(max_delta <= 2, "VT planes within 2 LSB of software decode (got {max_delta})");
+        }
+    }
+
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_decodes_hevc_like_software() {
+        let reference = decode_loop("hevc.mkv", HwRequest::None, false);
+        let frames = decode_loop("hevc.mkv", HwRequest::VideoToolbox, true);
+        assert!(!reference.is_empty(), "reference frames");
+        assert_eq!(frames.len(), reference.len(), "frame count");
+        for (got, want) in frames.iter().zip(reference.iter()) {
+            assert!(got.is_hardware(), "VT frame is hardware");
+            assert!(got.iosurface().is_some(), "VT frame exposes an IOSurface");
+            assert_eq!((got.width(), got.height()), (want.width(), want.height()));
+            let soft = got.transfer_to_software().expect("transfer");
+            assert_eq!(soft.format(), AV_PIX_FMT_YUV420P);
             assert!(
                 (i128::from(soft.best_effort_ticks()) - i128::from(want.best_effort_ticks())).abs() <= 1,
                 "ticks {} vs {}",

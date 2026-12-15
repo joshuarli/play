@@ -70,6 +70,15 @@ unsafe extern "C" {
         value_callbacks: *const c_void,
     ) -> *mut c_void;
     fn CFDictionarySetValue(dict: *mut c_void, key: CFTypeRef, value: CFTypeRef);
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: CFAllocatorRef,
+        parameter_set_count: usize,
+        parameter_set_pointers: *const *const u8,
+        parameter_set_sizes: *const usize,
+        nal_unit_header_length: usize,
+        extensions: CFDictionaryRef,
+        format_description_out: *mut CMFormatDescriptionRef,
+    ) -> OSStatus;
     fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
         allocator: CFAllocatorRef,
         parameter_set_count: usize,
@@ -281,7 +290,68 @@ pub(crate) fn parse_avcc_extradata(extradata: &[u8]) -> Option<(Vec<u8>, Vec<u8>
     Some((sps?, pps?, nal_len, profile_idc))
 }
 
+pub(crate) fn parse_hvcc_extradata(extradata: &[u8]) -> Option<(Vec<Vec<u8>>, usize, u8)> {
+    if extradata.len() < 23 {
+        return None;
+    }
+    let profile_idc = extradata[1];
+    let nal_len = (usize::from(extradata[21] & 0x03)) + 1;
+    let arrays = usize::from(extradata[22]);
+    let mut pos = 23usize;
+    let mut arrays_by_type: Vec<(u8, Vec<u8>)> = Vec::new();
+    for _ in 0..arrays {
+        if pos + 3 > extradata.len() {
+            return None;
+        }
+        let nal_type = extradata[pos] & 0x3f;
+        let count = usize::from(u16::from_be_bytes([extradata[pos + 1], extradata[pos + 2]]));
+        pos += 3;
+        for _ in 0..count {
+            if pos + 2 > extradata.len() {
+                return None;
+            }
+            let len = usize::from(u16::from_be_bytes([extradata[pos], extradata[pos + 1]]));
+            pos += 2;
+            if pos + len > extradata.len() {
+                return None;
+            }
+            arrays_by_type.push((nal_type, extradata[pos..pos + len].to_vec()));
+            pos += len;
+        }
+    }
+    let take = |ty: u8| arrays_by_type.iter().find(|(t, _)| *t == ty).map(|(_, data)| data.clone());
+    let vps = take(32)?;
+    let sps = take(33)?;
+    let pps = take(34)?;
+    Some((vec![vps, sps, pps], nal_len, profile_idc))
+}
+
 impl VtDecoder {
+    pub(crate) fn new_hevc(extradata: &[u8], ten_bit: bool) -> Result<Self, String> {
+        let (params, nal_len, _profile) =
+            parse_hvcc_extradata(extradata).ok_or("malformed hvcc extradata")?;
+        let pointers: Vec<*const u8> = params.iter().map(|param| param.as_ptr()).collect();
+        let lengths: Vec<usize> = params.iter().map(|param| param.len()).collect();
+        let mut format_description: CMFormatDescriptionRef = ptr::null();
+        // SAFETY: parameter buffers outlive the create call; VideoToolbox
+        // copies the parameter sets into the format description.
+        let status = unsafe {
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                kCFAllocatorDefault,
+                params.len(),
+                pointers.as_ptr(),
+                lengths.as_ptr(),
+                nal_len,
+                ptr::null(),
+                &mut format_description,
+            )
+        };
+        if status != NO_ERROR || format_description.is_null() {
+            return Err(format!("CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: {status}"));
+        }
+        Self::create_session(format_description, ten_bit)
+    }
+
     pub(crate) fn new(extradata: &[u8], ten_bit: bool) -> Result<Self, String> {
         let (sps, pps, nal_header_length, _profile) =
             parse_avcc_extradata(extradata).ok_or("malformed avcC extradata")?;
@@ -304,6 +374,10 @@ impl VtDecoder {
         if status != NO_ERROR || format_description.is_null() {
             return Err(format!("CMVideoFormatDescriptionCreateFromH264ParameterSets failed: {status} sps={} pps={} nalhdr={nal_header_length}", sps.len(), pps.len()));
         }
+        Self::create_session(format_description, ten_bit)
+    }
+
+    fn create_session(format_description: CMFormatDescriptionRef, ten_bit: bool) -> Result<Self, String> {
         let inner = Arc::new(VtInner {
             queue: Mutex::new(VecDeque::new()),
         });
