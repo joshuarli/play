@@ -51,6 +51,8 @@ unsafe extern "C" {
     static kCFAllocatorDefault: CFAllocatorRef;
     static kCFBooleanTrue: CFTypeRef;
     static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFStringCreateWithCString(
@@ -224,13 +226,17 @@ fn cf_string(text: &std::ffi::CStr) -> CFStringRef {
 
 fn pixel_format_attributes(pixel_format: u32) -> *mut c_void {
     // SAFETY: dictionary keys/values below are CF objects created with the
-    // default allocator; the mutable dictionary outlives the session create
-    // call and is released by the caller. Null key/value callbacks mean the
-    // dictionary adopts no retain semantics beyond what CFDictionaryCreate
-    // with NULL callbacks provides (raw pointers), matching the documented
-    // pattern for attribute dictionaries passed to VT session creation.
+    // default allocator; the type callbacks make the dictionary retain its
+    // key and value, so releasing our own number reference after insertion
+    // leaves the dictionary holding a valid retained value. The dictionary
+    // outlives the session create call and is released by the caller.
     unsafe {
-        let dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, ptr::null(), ptr::null());
+        let dict = CFDictionaryCreateMutable(
+            kCFAllocatorDefault,
+            0,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
         if dict.is_null() {
             return dict;
         }
