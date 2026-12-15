@@ -126,6 +126,102 @@ pub struct MediaSession {
     _no_send: PhantomData<*mut ()>,
 }
 
+fn aac_profile_from_extradata(extradata: &[u8]) -> Option<i32> {
+    struct Bits<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+    impl Bits<'_> {
+        fn left(&self) -> usize {
+            self.bytes.len() * 8 - self.at
+        }
+        fn peek(&self, count: u32) -> Option<u32> {
+            let mut value = 0u32;
+            for already in 0..count {
+                let at = self.at + already as usize;
+                value = (value << 1) | u32::from((self.bytes.get(at / 8)? >> (7 - at % 8)) & 1);
+            }
+            Some(value)
+        }
+        fn take(&mut self, count: u32) -> Option<u32> {
+            let value = self.peek(count)?;
+            self.at += count as usize;
+            Some(value)
+        }
+        fn object_type(&mut self) -> Option<u32> {
+            let first = self.take(5)?;
+            Some(if first == 31 { 32 + self.take(6)? } else { first })
+        }
+        fn sample_rate(&mut self) -> Option<u32> {
+            const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+            let index = self.take(4)?;
+            if index == 15 {
+                self.take(24)
+            } else {
+                RATES.get(index as usize).copied()
+            }
+        }
+    }
+    const CHANNELS: [u32; 15] = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 24, 8];
+    let mut bits = Bits { bytes: extradata, at: 0 };
+    let mut object_type = bits.object_type()?;
+    let sample_rate = bits.sample_rate()?;
+    let channels = *CHANNELS.get(bits.take(4)? as usize)?;
+    let (mut sbr, mut ps, mut ext_object_type) = (-1i32, -1i32, 0u32);
+    if object_type == 5 || object_type == 29 {
+        if object_type == 29 {
+            ps = 1;
+        }
+        ext_object_type = 5;
+        sbr = 1;
+        bits.sample_rate()?;
+        object_type = bits.object_type()?;
+        if object_type == 23 {
+            bits.take(4)?;
+        }
+    }
+    if object_type == 42 {
+        return i32::try_from(object_type).ok().map(|object_type| object_type - 1);
+    }
+    if matches!(object_type, 1..=4 | 20..=22) {
+        bits.take(1)?;
+    }
+    if ext_object_type != 5 {
+        while bits.left() > 15 {
+            if bits.peek(11)? != 0x2b7 {
+                bits.take(1)?;
+                continue;
+            }
+            bits.take(11)?;
+            ext_object_type = bits.object_type()?;
+            if ext_object_type == 5 {
+                sbr = bits.take(1)? as i32;
+                if sbr == 1 && bits.sample_rate()? == sample_rate {
+                    sbr = -1;
+                }
+            }
+            if bits.left() > 11 && bits.peek(11) == Some(0x548) {
+                bits.take(11)?;
+                ps = bits.take(1)? as i32;
+            }
+            break;
+        }
+    }
+    if sbr == 0 {
+        ps = 0;
+    }
+    if (ps == -1 && object_type != 2) || channels & !1 != 0 {
+        ps = 0;
+    }
+    if ps == 1 {
+        Some(28)
+    } else if sbr == 1 {
+        Some(4)
+    } else {
+        i32::try_from(object_type).ok().map(|object_type| object_type - 1)
+    }
+}
+
 impl MediaSession {
     pub fn open(path: &str) -> Result<Self, MediaError> {
         static QUIET_PROBE_WARNINGS: std::sync::Once = std::sync::Once::new();
@@ -311,6 +407,39 @@ impl MediaSession {
                     CStr::from_ptr((*descriptor).name).to_string_lossy().into_owned()
                 }
             };
+            // SAFETY: extradata is plain data set by the probe.
+            let extradata: Vec<u8> = unsafe {
+                if (*codecpar).extradata.is_null() || (*codecpar).extradata_size <= 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(
+                        (*codecpar).extradata as *const u8,
+                        (*codecpar).extradata_size as usize,
+                    )
+                    .to_vec()
+                }
+            };
+            let profile = unsafe { (*codecpar).profile };
+            let derived_profile = profile == AV_PROFILE_UNKNOWN && codec_name == "aac";
+            let profile = if derived_profile {
+                aac_profile_from_extradata(&extradata).unwrap_or(profile)
+            } else {
+                profile
+            };
+            // SAFETY: ch_layout is plain data set by the probe.
+            let mut channels = unsafe { (*codecpar).ch_layout.nb_channels };
+            // SAFETY: the mask is valid when the layout order is native.
+            let mut channel_mask = unsafe {
+                if (*codecpar).ch_layout.order == 1 {
+                    (*codecpar).ch_layout.u.mask
+                } else {
+                    0
+                }
+            };
+            if derived_profile && profile == 28 {
+                channels = 2;
+                channel_mask = 0x3;
+            }
             let time_base = self.time_bases.get(index).copied().unwrap_or((0, 0));
             // SAFETY: metadata reads only the stream dictionary.
             let language = unsafe { dict_value((*stream).metadata, "language") };
@@ -319,21 +448,13 @@ impl MediaSession {
                 index,
                 kind,
                 codec_name,
-                // SAFETY: codecpar is live for this stream during the probe.
-                profile: unsafe { (*codecpar).profile },
+                profile,
                 width: params.width,
                 height: params.height,
                 sample_rate: params.sample_rate,
                 // SAFETY: ch_layout is plain data set by the probe.
-                channels: unsafe { (*codecpar).ch_layout.nb_channels },
-                // SAFETY: the mask is valid when the layout order is native.
-                channel_mask: unsafe {
-                    if (*codecpar).ch_layout.order == 1 {
-                        (*codecpar).ch_layout.u.mask
-                    } else {
-                        0
-                    }
-                },
+                channels,
+                channel_mask,
                 time_base,
                 // SAFETY: duration is plain data set by the probe.
                 duration_seconds: unsafe {
@@ -344,18 +465,7 @@ impl MediaSession {
                         Some(duration as f64 * time_base.0 as f64 / time_base.1 as f64)
                     }
                 },
-                // SAFETY: extradata is plain data set by the probe.
-                extradata: unsafe {
-                    if (*codecpar).extradata.is_null() || (*codecpar).extradata_size <= 0 {
-                        Vec::new()
-                    } else {
-                        std::slice::from_raw_parts(
-                            (*codecpar).extradata as *const u8,
-                            (*codecpar).extradata_size as usize,
-                        )
-                        .to_vec()
-                    }
-                },
+                extradata,
                 // SAFETY: disposition is plain data set by the probe.
                 attached: unsafe { (*stream).disposition } & AV_DISPOSITION_ATTACHED_PIC != 0,
                 // SAFETY: disposition is plain data set by the probe.
@@ -686,6 +796,40 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::path::PathBuf;
+
+    #[test]
+    fn aac_profile_comes_from_audio_specific_config_when_unknown() {
+        fn pack(bits: &[u8]) -> Vec<u8> {
+            let mut bits = bits.to_vec();
+            bits.resize(bits.len().div_ceil(8) * 8, 0);
+            bits.as_chunks::<8>().0.iter().map(|byte| byte.iter().fold(0u8, |v, b| (v << 1) | b)).collect()
+        }
+        fn fields(specs: &[(u32, u32)]) -> Vec<u8> {
+            let mut bits = Vec::new();
+            for &(value, count) in specs {
+                for shift in (0..count).rev() {
+                    bits.push(((value >> shift) & 1) as u8);
+                }
+            }
+            pack(&bits)
+        }
+        assert_eq!(aac_profile_from_extradata(&fields(&[(2, 5), (3, 4), (2, 4), (0, 1)])), Some(1));
+        assert_eq!(aac_profile_from_extradata(&fields(&[(5, 5), (3, 4), (2, 4), (6, 4), (2, 5)])), Some(4));
+        assert_eq!(aac_profile_from_extradata(&fields(&[(29, 5), (3, 4), (1, 4), (6, 4), (2, 5)])), Some(28));
+        assert_eq!(
+            aac_profile_from_extradata(&fields(&[(2, 5), (6, 4), (2, 4), (0, 1), (0x2b7, 11), (5, 5), (1, 1), (3, 4)])),
+            Some(4)
+        );
+        assert_eq!(
+            aac_profile_from_extradata(&fields(&[
+                (2, 5), (6, 4), (1, 4), (0, 1), (0x2b7, 11), (5, 5), (1, 1), (3, 4), (0x548, 11), (1, 1)
+            ])),
+            Some(28)
+        );
+        assert_eq!(aac_profile_from_extradata(&fields(&[(31, 5), (7, 6), (3, 4), (2, 4)])), Some(38));
+        assert_eq!(aac_profile_from_extradata(&[]), None);
+        assert_eq!(aac_profile_from_extradata(&[0xff]), None);
+    }
 
     fn fixtures() -> PathBuf {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

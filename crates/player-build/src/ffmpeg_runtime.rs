@@ -9,6 +9,8 @@ pub const PREFIX_ENV: &str = "FFMPEG_PREFIX";
 pub const RPATH_ENV: &str = "PLAYER_FFMPEG_RPATH";
 pub const LINUX_DEFAULT_RPATH: &str = "$ORIGIN/../lib";
 pub const MACOS_DEFAULT_RPATH: &str = "@executable_path/../../../lib";
+pub const VENDORED_FFMPEG_VERSION: &str = "9.1";
+pub const VENDORED_DECKARD_COMMIT: &str = "31a051237911982f3ae045b5d26941ce8b323791";
 const CONTRACT: &str = "2";
 const RELEASE_PREFIX: &str = "release-";
 const MANIFEST: &str = "share/ffmpeg-build/manifest.json";
@@ -335,7 +337,6 @@ impl Pin {
     }
 
     pub fn check_manifest(&self, manifest: &Json, target: &str) -> Result<Vec<RuntimeLibrary>, String> {
-        let platform = Platform::of_target(target)?;
         let archive = self.archive(target);
         let checks = [
             (&["profile"][..], PROFILE),
@@ -354,35 +355,40 @@ impl Pin {
                 ));
             }
         }
-        let libraries = manifest.get("libraries").ok_or("runtime manifest lacks libraries")?;
-        self.libraries
-            .iter()
-            .map(|name| {
-                let entry = libraries
-                    .get(name)
-                    .ok_or_else(|| format!("runtime manifest has no library {name}"))?;
-                let file = entry
-                    .get("file")
-                    .and_then(Json::str)
-                    .ok_or_else(|| format!("runtime manifest library {name} lacks file"))?;
-                let links = strings(entry.get("links"))
-                    .ok_or_else(|| format!("runtime manifest library {name} lacks links"))?;
-                let identity = entry
-                    .get(platform.identity_key())
-                    .and_then(Json::str)
-                    .filter(|identity| platform.identity_matches(name, identity))
-                    .ok_or_else(|| {
-                        format!("runtime manifest library {name} lacks a {} for {target}", platform.identity_key())
-                    })?;
-                Ok(RuntimeLibrary {
-                    name: name.clone(),
-                    file: file.to_owned(),
-                    links,
-                    identity: identity.to_owned(),
-                })
-            })
-            .collect()
+        check_library_entries(manifest, target, &self.libraries)
     }
+}
+
+fn check_library_entries(manifest: &Json, target: &str, names: &[String]) -> Result<Vec<RuntimeLibrary>, String> {
+    let platform = Platform::of_target(target)?;
+    let libraries = manifest.get("libraries").ok_or("runtime manifest lacks libraries")?;
+    names
+        .iter()
+        .map(|name| {
+            let entry = libraries
+                .get(name)
+                .ok_or_else(|| format!("runtime manifest has no library {name}"))?;
+            let file = entry
+                .get("file")
+                .and_then(Json::str)
+                .ok_or_else(|| format!("runtime manifest library {name} lacks file"))?;
+            let links = strings(entry.get("links"))
+                .ok_or_else(|| format!("runtime manifest library {name} lacks links"))?;
+            let identity = entry
+                .get(platform.identity_key())
+                .and_then(Json::str)
+                .filter(|identity| platform.identity_matches(name, identity))
+                .ok_or_else(|| {
+                    format!("runtime manifest library {name} lacks a {} for {target}", platform.identity_key())
+                })?;
+            Ok(RuntimeLibrary {
+                name: name.clone(),
+                file: file.to_owned(),
+                links,
+                identity: identity.to_owned(),
+            })
+        })
+        .collect()
 }
 
 pub fn prefix(workspace: &Path, target: &str) -> PathBuf {
@@ -401,11 +407,19 @@ pub fn check_prefix(prefix: &Path, pin: &Pin, target: &str) -> Result<Vec<Runtim
         )
     })?;
     let manifest = Json::parse(&text).map_err(|error| format!("{}: {error}", manifest_path.display()))?;
-    let libraries = pin
-        .check_manifest(&manifest, target)
-        .map_err(|error| format!("{}: {error}", prefix.display()))?;
+    let libraries = if manifest.get("profile").and_then(Json::str) == Some("vendored") {
+        check_vendored_manifest(&manifest, target, &pin.libraries)
+    } else {
+        pin.check_manifest(&manifest, target)
+    }
+    .map_err(|error| format!("{}: {error}", prefix.display()))?;
+    check_prefix_files(prefix, &libraries)?;
+    Ok(libraries)
+}
+
+fn check_prefix_files(prefix: &Path, libraries: &[RuntimeLibrary]) -> Result<(), String> {
     let mut required = vec![HEADER.to_owned()];
-    for library in &libraries {
+    for library in libraries {
         required.push(format!("lib/pkgconfig/{}.pc", library.name));
         required.push(library.file.clone());
         required.extend(library.links.iter().cloned());
@@ -427,7 +441,33 @@ pub fn check_prefix(prefix: &Path, pin: &Pin, target: &str) -> Result<Vec<Runtim
             ));
         }
     }
-    Ok(libraries)
+    Ok(())
+}
+
+pub fn check_vendored_manifest(
+    manifest: &Json,
+    target: &str,
+    names: &[String],
+) -> Result<Vec<RuntimeLibrary>, String> {
+    let archive = format!("ffmpeg-vendored-{VENDORED_FFMPEG_VERSION}-{target}.tar.xz");
+    let checks = [
+        (&["profile"][..], "vendored"),
+        (&["target"][..], target),
+        (&["sources", "ffmpeg", "version"][..], VENDORED_FFMPEG_VERSION),
+        (&["producer", "commit"][..], VENDORED_DECKARD_COMMIT),
+        (&["release", "archive"][..], archive.as_str()),
+    ];
+    for (keys, want) in checks {
+        let found = manifest.path_str(keys);
+        if found != Some(want) {
+            return Err(format!(
+                "vendored manifest {} is {:?}, want {want:?}",
+                keys.join("."),
+                found.unwrap_or("missing")
+            ));
+        }
+    }
+    check_library_entries(manifest, target, names)
 }
 
 pub fn split_pkg_config(text: &str) -> Vec<String> {
@@ -681,6 +721,32 @@ mod tests {
             assert!(shared_libraries(&bad, &prefix, &pin).is_err(), "{bad:?}");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vendored_manifest_names_the_deckard_revision() {
+        let names = vec!["libavformat".to_owned(), "libavutil".to_owned()];
+        let text = format!(
+            r#"{{"profile": "vendored", "target": "{MACOS}",
+               "sources": {{"ffmpeg": {{"version": "{VENDORED_FFMPEG_VERSION}"}}}},
+               "producer": {{"commit": "{VENDORED_DECKARD_COMMIT}"}},
+               "release": {{"archive": "ffmpeg-vendored-{VENDORED_FFMPEG_VERSION}-{MACOS}.tar.xz"}},
+               "libraries": {{
+                 "libavformat": {{"file": "lib/libavformat.63.dylib", "links": ["lib/libavformat.dylib"], "install_name": "@rpath/libavformat.63.dylib"}},
+                 "libavutil": {{"file": "lib/libavutil.61.dylib", "links": ["lib/libavutil.dylib"], "install_name": "@rpath/libavutil.61.dylib"}}
+               }}}}"#
+        );
+        let manifest = Json::parse(&text).unwrap();
+        let libraries = check_vendored_manifest(&manifest, MACOS, &names).unwrap();
+        assert_eq!(libraries.len(), 2);
+        for bad in [
+            text.replace("\"vendored\"", "\"runtime\""),
+            text.replace(VENDORED_DECKARD_COMMIT, COMMIT),
+            text.replace(&format!("\"{VENDORED_FFMPEG_VERSION}\""), "\"9.0.2\""),
+        ] {
+            let bad_manifest = Json::parse(&bad).unwrap();
+            assert!(check_vendored_manifest(&bad_manifest, MACOS, &names).is_err(), "{bad}");
+        }
     }
 
     #[test]

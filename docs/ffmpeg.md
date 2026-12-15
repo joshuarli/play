@@ -93,6 +93,17 @@ Move to a new runtime release only after it is published with its `SHA256SUMS`:
 2. Run `scripts/fetch-ffmpeg-runtime.sh aarch64-apple-darwin`, `tests/run.sh ffmpeg-audit`, `scripts/audit.sh`, and `tests/run.sh suite`, and run the Linux half in the container.
 3. Publish a Player patch release; its installers then install the new runtime release beside the old one.
 
+## Vendored Deckard experiment
+
+`vendor/ffmpeg` is a stripped Deckard FFmpeg 9.1 (see its `UPSTREAM.md` for provenance, the Deckard patch audit, and what Play deleted). It is experimental and is not the production runtime: the pinned producer runtime above stays the default and the control. To build and select the vendored runtime on macOS:
+
+```sh
+scripts/build-ffmpeg-vendored.sh aarch64-apple-darwin
+FFMPEG_PREFIX="$PWD/.work/deps/ffmpeg-vendored/aarch64-apple-darwin" scripts/build.sh
+```
+
+`player-media`'s build script selects validation by the prefix manifest's `profile` (`vendored` manifests must name FFmpeg 9.1 at the Deckard commit in `crates/player-build/src/ffmpeg_runtime.rs`). The Linux path (`x86_64-unknown-linux-musl` in the container) is written but unverified: no container was available when it was added, so it must not be promoted until the Linux build, gates, and VA-API checks pass there. Other promotion blockers are tracked as PLAY-73: an ASan/UBSan pass over the stripped tree, hardware-decode and Play-level CPU/RSS benchmarks (the recorded comparison is a software-decode probe on aarch64 showing bit-identical frames and a large MP4 open-latency win, at decode parity), bundling zlib and libva the way the producer runtime does, and replacing the pin/fetch machinery rather than running both paths.
+
 ## Fixtures
 
 `tests/fixtures/gen.sh` needs FFmpeg 9.0.2 with the corpus's encoders: Homebrew `ffmpeg` on macOS (`scripts/dev-deps.sh` pins it), or the checksum-pinned ffmpeg-build fixtures archive installed at `/opt/ffmpeg-fixtures` by `docker/linux/Dockerfile`. The container puts that archive's `bin/` first on `PATH`. This is a test-only dependency; the app never runs the fixture generator's FFmpeg. The generator currently checks the version before generation but does not preflight all required encoders (PLAY-41).
