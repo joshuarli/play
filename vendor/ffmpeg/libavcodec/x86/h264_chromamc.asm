@@ -374,7 +374,7 @@ cglobal %1_%2_chroma_mc4, 6, 7+UNIX64, 8
 %endmacro
 
 %macro rv40_chroma_mc8_func 1 ; put vs avg
-%if CONFIG_RV40_DECODER
+%if 0
     cglobal rv40_%1_chroma_mc8, 6, 7+UNIX64, 8
     mov          r6d, r5d
     or           r6d, r4d
@@ -392,7 +392,7 @@ cglobal %1_%2_chroma_mc4, 6, 7+UNIX64, 8
 %endmacro
 
 %macro rv40_chroma_mc4_func 1 ; put vs avg
-%if CONFIG_RV40_DECODER
+%if 0
     cglobal rv40_%1_chroma_mc4, 6, 7+UNIX64, 8
     rv40_get_bias m5
     jmp           ..@%1_h264_chroma_mc4_after_init_ %+ cpuname

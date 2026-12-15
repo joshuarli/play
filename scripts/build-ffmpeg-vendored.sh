@@ -136,21 +136,37 @@ for line in lines:
     if "--capture include/vcs_version.h" in line:
         out.append("  COMMAND = printf '%s" + chr(92) + "n' '#define DAV1D_VERSION \"1.5.5\"' > include/vcs_version.h")
     else:
-        out.append(line)
+        out.append(line.replace("@EXTRA_ARGS@ ", ""))
 p.write_text("\n".join(out) + "\n")
+asm = p.parent / "config.asm"
+if asm.exists():
+    converted = []
+    for line in asm.read_text().splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#define "):
+            converted.append("%define " + stripped[len("#define "):])
+    asm.write_text("\n".join(converted) + "\n")
 PY
 "$NINJA" -C "$DAV1D_BUILD" src/libdav1d.a src/libdav1d_bitdepth_8.a src/libdav1d_bitdepth_16.a
+"$NINJA" -C "$DAV1D_BUILD"
 "$MESON" install -C "$DAV1D_BUILD" --no-rebuild
-# The pinned meson installs only the core objects; merge the per-bitdepth
-# archives it leaves behind into the installed library.
+# The pinned meson installs only the core objects and leaves the NASM
+# objects out of every archive; merge the per-bitdepth archives and any
+# assembly objects it leaves behind into the installed library.
 if [ "$HOST_OS" = darwin ]; then
-    libtool -static -o "$DAV1D_PREFIX/lib/libdav1d.a" \
-        "$DAV1D_BUILD/src/libdav1d.a" \
+    set -- "$DAV1D_BUILD/src/libdav1d.a" \
         "$DAV1D_BUILD/src/libdav1d_bitdepth_8.a" \
         "$DAV1D_BUILD/src/libdav1d_bitdepth_16.a"
+    for obj in "$DAV1D_BUILD"/src/*.obj; do
+        [ -e "$obj" ] && set -- "$@" "$obj"
+    done
+    libtool -static -o "$DAV1D_PREFIX/lib/libdav1d.a" "$@"
 else
     printf 'CREATE %s/lib/libdav1d.a\nADDLIB %s/src/libdav1d.a\nADDLIB %s/src/libdav1d_bitdepth_8.a\nADDLIB %s/src/libdav1d_bitdepth_16.a\nSAVE\nEND\n' \
         "$DAV1D_PREFIX" "$DAV1D_BUILD" "$DAV1D_BUILD" "$DAV1D_BUILD" | ar -M
+    for obj in "$DAV1D_BUILD"/src/*.obj; do
+        [ -e "$obj" ] && ar q "$DAV1D_PREFIX/lib/libdav1d.a" "$obj"
+    done
 fi
 
 fetch_archive() {
