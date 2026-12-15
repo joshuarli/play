@@ -115,6 +115,32 @@ impl<'a> BitReader<'a> {
         Ok(value)
     }
 
+    /// Peek up to `bits` bits without consuming: the value reads
+    /// exactly as `u(bits)` would return it, zero-padded past the end
+    /// of the stream, with the number of bits actually present. The
+    /// padding never lies about presence: callers validate codeword
+    /// lengths against the returned count.
+    pub fn peek_upto(&self, bits: u32) -> (u32, u32) {
+        debug_assert!(bits <= 32);
+        let avail = core::cmp::min(self.bits_remaining() as u32, bits);
+        if avail == 0 {
+            return (0, 0);
+        }
+        let mut word = 0u64;
+        for k in 0..5 {
+            word = (word << 8) | *self.data.get(self.byte_pos + k).unwrap_or(&0) as u64;
+        }
+        let value = ((word << self.bit_pos) >> (40 - bits)) as u32 & (u32::MAX >> (32 - bits));
+        (value, avail)
+    }
+
+    /// Consume `bits` bits known to be present.
+    pub fn advance(&mut self, bits: u32) {
+        let pos = self.bit_pos as u32 + bits;
+        self.byte_pos += (pos / 8) as usize;
+        self.bit_pos = (pos % 8) as u8;
+    }
+
     /// §7.2 `i(n)`. Two's complement, `n` ≤ 32.
     pub fn i(&mut self, bits: u32) -> BitResult<i32> {
         let raw = self.u(bits)?;

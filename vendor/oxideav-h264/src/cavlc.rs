@@ -85,21 +85,21 @@ pub enum CoeffTokenContext {
 
 impl CoeffTokenContext {
     /// Map the context to the coeff_token table to use. See Table 9-5.
-    pub(crate) fn select_table(self) -> &'static [CoeffTokenRow] {
+    pub(crate) fn select_table(self) -> &'static VlcTab<(u32, u32)> {
         match self {
             CoeffTokenContext::Numeric(nc) => {
                 if nc < 2 {
-                    &TABLE_9_5_COL0
+                    &LUT_TABLE_9_5_COL0
                 } else if nc < 4 {
-                    &TABLE_9_5_COL1
+                    &LUT_TABLE_9_5_COL1
                 } else if nc < 8 {
-                    &TABLE_9_5_COL2
+                    &LUT_TABLE_9_5_COL2
                 } else {
-                    &TABLE_9_5_COL3
+                    &LUT_TABLE_9_5_COL3
                 }
             }
-            CoeffTokenContext::ChromaDc420 => &TABLE_9_5_COL_NC_M1,
-            CoeffTokenContext::ChromaDc422 => &TABLE_9_5_COL_NC_M2,
+            CoeffTokenContext::ChromaDc420 => &LUT_TABLE_9_5_COL_NC_M1,
+            CoeffTokenContext::ChromaDc422 => &LUT_TABLE_9_5_COL_NC_M2,
         }
     }
 
@@ -117,17 +117,72 @@ impl CoeffTokenContext {
 // Common VLC decoder
 // ------------------------------------------------------------------
 
-/// Generic VLC lookup: reads bits one at a time and returns the value
-/// associated with the first matching codeword. `rows` must be sorted
+/// A VLC table plus its once-built lookup acceleration. The lookup is
+/// indexed by the next `width` stream bits (first bit read = most
+/// significant bit of the index) and holds `(codeword_len, value)` —
+/// a zero length marks positions no short codeword covers, which fall
+/// back to the bit-by-bit scan (long codewords and malformed input,
+/// both rare).
+pub(crate) struct VlcTab<T: Copy + Send + Sync + 'static> {
+    rows: &'static [(u32, u8, T)],
+    lut: std::sync::OnceLock<(u8, Vec<(u8, T)>)>,
+}
+
+impl<T: Copy + Send + Sync + 'static> VlcTab<T> {
+    const fn new(rows: &'static [(u32, u8, T)]) -> Self {
+        Self {
+            rows,
+            lut: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn lut(&self) -> &(u8, Vec<(u8, T)>) {
+        self.lut.get_or_init(|| build_lut(self.rows))
+    }
+}
+
+fn build_lut<T: Copy>(rows: &[(u32, u8, T)]) -> (u8, Vec<(u8, T)>) {
+    let max_len = rows.iter().map(|(_, l, _)| *l).max().unwrap_or(0);
+    let width = max_len.min(10);
+    let Some(&(_, _, dummy)) = rows.first() else {
+        return (0, Vec::new());
+    };
+    let mut entries = vec![(0u8, dummy); 1usize << width];
+    for &(bits, len, value) in rows {
+        if len == 0 || len > width {
+            continue;
+        }
+        let shift = width - len;
+        let base = (bits as usize) << shift;
+        for i in base..base + (1usize << shift) {
+            entries[i] = (len, value);
+        }
+    }
+    (width, entries)
+}
+
+/// Generic VLC lookup: the lookup table resolves codewords of up to
+/// ten bits in one peek; anything else falls back to reading bits one
+/// at a time until the first matching codeword. `rows` must be sorted
 /// by `length` ascending (codewords of equal length may appear in any
 /// order since they are mutually exclusive).
-fn decode_vlc<T: Copy>(
+fn decode_vlc<T: Copy + Send + Sync + 'static>(
     r: &mut BitReader<'_>,
-    rows: &[(u32, u8, T)],
+    tab: &VlcTab<T>,
 ) -> Result<Option<T>, BitError> {
+    let rows = tab.rows;
     let max_len = rows.iter().map(|(_, l, _)| *l).max().unwrap_or(0);
     if max_len == 0 {
         return Ok(None);
+    }
+    let (width, entries) = tab.lut();
+    if *width > 0 {
+        let (bits, avail) = r.peek_upto(*width as u32);
+        let (len, value) = entries[bits as usize];
+        if len != 0 && len as u32 <= avail {
+            r.advance(len as u32);
+            return Ok(Some(value));
+        }
     }
     let mut acc: u32 = 0;
     let mut len: u8 = 0;
@@ -135,7 +190,7 @@ fn decode_vlc<T: Copy>(
         acc = (acc << 1) | r.u(1)?;
         len += 1;
         for (bits, rlen, value) in rows {
-            if *rlen == len && *bits == acc {
+            if *rlen == len && *rlen > *width && *bits == acc {
                 return Ok(Some(*value));
             }
         }
@@ -1068,45 +1123,45 @@ static TZ_CHROMA_422_TZVLC_7: [(u32, u8, u32); 2] = [
     (0b1, 1, 1),
 ];
 
-pub(crate) fn tz_luma_table(tzvlc_index: u32) -> Option<&'static [(u32, u8, u32)]> {
+pub(crate) fn tz_luma_table(tzvlc_index: u32) -> Option<&'static VlcTab<u32>> {
     Some(match tzvlc_index {
-        1 => &TZ_LUMA_TZVLC_1,
-        2 => &TZ_LUMA_TZVLC_2,
-        3 => &TZ_LUMA_TZVLC_3,
-        4 => &TZ_LUMA_TZVLC_4,
-        5 => &TZ_LUMA_TZVLC_5,
-        6 => &TZ_LUMA_TZVLC_6,
-        7 => &TZ_LUMA_TZVLC_7,
-        8 => &TZ_LUMA_TZVLC_8,
-        9 => &TZ_LUMA_TZVLC_9,
-        10 => &TZ_LUMA_TZVLC_10,
-        11 => &TZ_LUMA_TZVLC_11,
-        12 => &TZ_LUMA_TZVLC_12,
-        13 => &TZ_LUMA_TZVLC_13,
-        14 => &TZ_LUMA_TZVLC_14,
-        15 => &TZ_LUMA_TZVLC_15,
+        1 => &LUT_TZ_LUMA_TZVLC_1,
+        2 => &LUT_TZ_LUMA_TZVLC_2,
+        3 => &LUT_TZ_LUMA_TZVLC_3,
+        4 => &LUT_TZ_LUMA_TZVLC_4,
+        5 => &LUT_TZ_LUMA_TZVLC_5,
+        6 => &LUT_TZ_LUMA_TZVLC_6,
+        7 => &LUT_TZ_LUMA_TZVLC_7,
+        8 => &LUT_TZ_LUMA_TZVLC_8,
+        9 => &LUT_TZ_LUMA_TZVLC_9,
+        10 => &LUT_TZ_LUMA_TZVLC_10,
+        11 => &LUT_TZ_LUMA_TZVLC_11,
+        12 => &LUT_TZ_LUMA_TZVLC_12,
+        13 => &LUT_TZ_LUMA_TZVLC_13,
+        14 => &LUT_TZ_LUMA_TZVLC_14,
+        15 => &LUT_TZ_LUMA_TZVLC_15,
         _ => return None,
     })
 }
 
-pub(crate) fn tz_chroma_420_table(tzvlc_index: u32) -> Option<&'static [(u32, u8, u32)]> {
+pub(crate) fn tz_chroma_420_table(tzvlc_index: u32) -> Option<&'static VlcTab<u32>> {
     Some(match tzvlc_index {
-        1 => &TZ_CHROMA_420_TZVLC_1,
-        2 => &TZ_CHROMA_420_TZVLC_2,
-        3 => &TZ_CHROMA_420_TZVLC_3,
+        1 => &LUT_TZ_CHROMA_420_TZVLC_1,
+        2 => &LUT_TZ_CHROMA_420_TZVLC_2,
+        3 => &LUT_TZ_CHROMA_420_TZVLC_3,
         _ => return None,
     })
 }
 
-pub(crate) fn tz_chroma_422_table(tzvlc_index: u32) -> Option<&'static [(u32, u8, u32)]> {
+pub(crate) fn tz_chroma_422_table(tzvlc_index: u32) -> Option<&'static VlcTab<u32>> {
     Some(match tzvlc_index {
-        1 => &TZ_CHROMA_422_TZVLC_1,
-        2 => &TZ_CHROMA_422_TZVLC_2,
-        3 => &TZ_CHROMA_422_TZVLC_3,
-        4 => &TZ_CHROMA_422_TZVLC_4,
-        5 => &TZ_CHROMA_422_TZVLC_5,
-        6 => &TZ_CHROMA_422_TZVLC_6,
-        7 => &TZ_CHROMA_422_TZVLC_7,
+        1 => &LUT_TZ_CHROMA_422_TZVLC_1,
+        2 => &LUT_TZ_CHROMA_422_TZVLC_2,
+        3 => &LUT_TZ_CHROMA_422_TZVLC_3,
+        4 => &LUT_TZ_CHROMA_422_TZVLC_4,
+        5 => &LUT_TZ_CHROMA_422_TZVLC_5,
+        6 => &LUT_TZ_CHROMA_422_TZVLC_6,
+        7 => &LUT_TZ_CHROMA_422_TZVLC_7,
         _ => return None,
     })
 }
@@ -1219,17 +1274,59 @@ static RB_ZL_GT_6: [(u32, u8, u32); 15] = [
     (0b00000000001,     11, 14),  // §9.2.3 Table 9-10(>6): run_before=14 → "0000 0000 001"
 ];
 
-pub(crate) fn rb_table(zeros_left: u32) -> &'static [(u32, u8, u32)] {
+pub(crate) fn rb_table(zeros_left: u32) -> &'static VlcTab<u32> {
     match zeros_left {
-        1 => &RB_ZL_1,
-        2 => &RB_ZL_2,
-        3 => &RB_ZL_3,
-        4 => &RB_ZL_4,
-        5 => &RB_ZL_5,
-        6 => &RB_ZL_6,
-        _ => &RB_ZL_GT_6, // zeros_left >= 7 uses the long-code column
+        1 => &LUT_RB_ZL_1,
+        2 => &LUT_RB_ZL_2,
+        3 => &LUT_RB_ZL_3,
+        4 => &LUT_RB_ZL_4,
+        5 => &LUT_RB_ZL_5,
+        6 => &LUT_RB_ZL_6,
+        _ => &LUT_RB_ZL_GT_6, // zeros_left >= 7 uses the long-code column
     }
 }
+
+
+// Lookup-accelerated handles over the tables above.
+
+static LUT_TABLE_9_5_COL0: VlcTab<(u32, u32)> = VlcTab::new(&TABLE_9_5_COL0);
+static LUT_TABLE_9_5_COL1: VlcTab<(u32, u32)> = VlcTab::new(&TABLE_9_5_COL1);
+static LUT_TABLE_9_5_COL2: VlcTab<(u32, u32)> = VlcTab::new(&TABLE_9_5_COL2);
+static LUT_TABLE_9_5_COL3: VlcTab<(u32, u32)> = VlcTab::new(&TABLE_9_5_COL3);
+static LUT_TABLE_9_5_COL_NC_M1: VlcTab<(u32, u32)> = VlcTab::new(&TABLE_9_5_COL_NC_M1);
+static LUT_TABLE_9_5_COL_NC_M2: VlcTab<(u32, u32)> = VlcTab::new(&TABLE_9_5_COL_NC_M2);
+static LUT_TZ_LUMA_TZVLC_1: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_1);
+static LUT_TZ_LUMA_TZVLC_2: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_2);
+static LUT_TZ_LUMA_TZVLC_3: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_3);
+static LUT_TZ_LUMA_TZVLC_4: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_4);
+static LUT_TZ_LUMA_TZVLC_5: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_5);
+static LUT_TZ_LUMA_TZVLC_6: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_6);
+static LUT_TZ_LUMA_TZVLC_7: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_7);
+static LUT_TZ_LUMA_TZVLC_8: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_8);
+static LUT_TZ_LUMA_TZVLC_9: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_9);
+static LUT_TZ_LUMA_TZVLC_10: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_10);
+static LUT_TZ_LUMA_TZVLC_11: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_11);
+static LUT_TZ_LUMA_TZVLC_12: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_12);
+static LUT_TZ_LUMA_TZVLC_13: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_13);
+static LUT_TZ_LUMA_TZVLC_14: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_14);
+static LUT_TZ_LUMA_TZVLC_15: VlcTab<u32> = VlcTab::new(&TZ_LUMA_TZVLC_15);
+static LUT_TZ_CHROMA_420_TZVLC_1: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_420_TZVLC_1);
+static LUT_TZ_CHROMA_420_TZVLC_2: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_420_TZVLC_2);
+static LUT_TZ_CHROMA_420_TZVLC_3: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_420_TZVLC_3);
+static LUT_TZ_CHROMA_422_TZVLC_1: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_422_TZVLC_1);
+static LUT_TZ_CHROMA_422_TZVLC_2: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_422_TZVLC_2);
+static LUT_TZ_CHROMA_422_TZVLC_3: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_422_TZVLC_3);
+static LUT_TZ_CHROMA_422_TZVLC_4: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_422_TZVLC_4);
+static LUT_TZ_CHROMA_422_TZVLC_5: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_422_TZVLC_5);
+static LUT_TZ_CHROMA_422_TZVLC_6: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_422_TZVLC_6);
+static LUT_TZ_CHROMA_422_TZVLC_7: VlcTab<u32> = VlcTab::new(&TZ_CHROMA_422_TZVLC_7);
+static LUT_RB_ZL_1: VlcTab<u32> = VlcTab::new(&RB_ZL_1);
+static LUT_RB_ZL_2: VlcTab<u32> = VlcTab::new(&RB_ZL_2);
+static LUT_RB_ZL_3: VlcTab<u32> = VlcTab::new(&RB_ZL_3);
+static LUT_RB_ZL_4: VlcTab<u32> = VlcTab::new(&RB_ZL_4);
+static LUT_RB_ZL_5: VlcTab<u32> = VlcTab::new(&RB_ZL_5);
+static LUT_RB_ZL_6: VlcTab<u32> = VlcTab::new(&RB_ZL_6);
+static LUT_RB_ZL_GT_6: VlcTab<u32> = VlcTab::new(&RB_ZL_GT_6);
 
 // ------------------------------------------------------------------
 // Public API
