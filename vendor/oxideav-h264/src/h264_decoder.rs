@@ -3649,7 +3649,7 @@ impl H264CodecDecoder {
                 ) {
                     drop(ftp);
                     drop(grid);
-                    let vf = picture_to_video_frame(&samples, pts, crop);
+                    let vf = picture_to_video_frame_owned(samples, pts, crop);
                     planes.finish(Some(vf));
                 } else {
                     planes.abort();
@@ -3972,6 +3972,39 @@ fn picture_to_video_frame(pic: &Picture, pts: Option<i64>, crop: FrameCropMargin
         }
     }
 
+    VideoFrame { pts, planes }
+}
+
+fn picture_to_video_frame_owned(pic: Picture, pts: Option<i64>, crop: FrameCropMargins) -> VideoFrame {
+    let w = pic.width_in_samples as usize;
+    let h = pic.height_in_samples as usize;
+    let cw = pic.chroma_width() as usize;
+    let ch = pic.chroma_height() as usize;
+    let full_crop = crop.left == 0 && crop.top == 0 && crop.right == 0 && crop.bottom == 0;
+    let movable = full_crop
+        && pic.bit_depth_luma <= 8
+        && pic.bit_depth_chroma <= 8
+        && matches!(pic.luma, Samples::U8(_))
+        && pic.luma.len() == w * h
+        && (pic.chroma_array_type == 0
+            || (matches!(pic.cb, Samples::U8(_))
+                && matches!(pic.cr, Samples::U8(_))
+                && pic.cb.len() == cw * ch
+                && pic.cr.len() == cw * ch));
+    if !movable {
+        return picture_to_video_frame(&pic, pts, crop);
+    }
+    let Picture { luma, cb, cr, chroma_array_type, .. } = pic;
+    let take = |s: Samples| match s {
+        Samples::U8(v) => v,
+        Samples::U16(_) => Vec::new(),
+    };
+    let mut planes = vec![VideoPlane { stride: w, data: take(luma) }];
+    if chroma_array_type != 0 {
+        for src in [cb, cr] {
+            planes.push(VideoPlane { stride: cw, data: take(src) });
+        }
+    }
     VideoFrame { pts, planes }
 }
 

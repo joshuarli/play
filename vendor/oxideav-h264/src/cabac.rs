@@ -299,6 +299,7 @@ pub struct CabacDecoder<'a> {
     /// Running count of bins decoded (decision + bypass + terminate).
     /// Used only for debug instrumentation, never affects decoding.
     bin_count: u64,
+    trace: bool,
 }
 
 /// Lookahead bits each engine operation may take into `codIOffset`
@@ -332,6 +333,7 @@ impl<'a> CabacDecoder<'a> {
             padding: 0,
             reader,
             bin_count: 0,
+            trace: bin_trace_enabled(),
         };
         dec.refill();
         Ok(dec)
@@ -446,7 +448,7 @@ impl<'a> CabacDecoder<'a> {
         if self.pending < MIN_LOOKAHEAD {
             self.refill();
         }
-        let trace = bin_trace_enabled();
+        let trace = self.trace;
         let pre = if trace {
             (ctx.state_idx, ctx.val_mps, self.cod_i_range, self.offset())
         } else {
@@ -528,7 +530,7 @@ impl<'a> CabacDecoder<'a> {
             0
         };
         self.bin_count = self.bin_count.wrapping_add(1);
-        if bin_trace_enabled() {
+        if self.trace {
             eprintln!(
                 "[BIN {:>8}] BP pre_range={:>4} pre_offset={:>4} bin={} post_range={:>4} post_offset={:>4}",
                 self.bin_count,
@@ -568,7 +570,7 @@ impl<'a> CabacDecoder<'a> {
             0
         };
         self.bin_count = self.bin_count.wrapping_add(1);
-        if bin_trace_enabled() {
+        if self.trace {
             eprintln!(
                 "[BIN {:>8}] TT pre_range={:>4} pre_offset={:>4} bin={} post_range={:>4} post_offset={:>4}",
                 self.bin_count,
