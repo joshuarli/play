@@ -67,7 +67,6 @@ SHLIBOBJS = float_scalarproduct.o                                       \
 # subsystems
 include $(SRC_PATH)/libavcodec/hevc/Makefile
 include $(SRC_PATH)/libavcodec/opus/Makefile
-include $(SRC_PATH)/libavcodec/neon/Makefile
 include $(SRC_PATH)/libavcodec/bsf/Makefile
 -include $(SRC_PATH)/libavcodec/$(ARCH)/hevc/Makefile
 OBJS-$(CONFIG_AANDCTTABLES)            += aandcttab.o

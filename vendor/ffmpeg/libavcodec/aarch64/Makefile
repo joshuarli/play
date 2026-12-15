@@ -1,3 +1,4 @@
+include $(SRC_PATH)/libavcodec/neon/Makefile
 # subsystems
 OBJS-$(CONFIG_AC3DSP)                   += aarch64/ac3dsp_init_aarch64.o
 OBJS-$(CONFIG_FDCTDSP)                  += aarch64/fdctdsp_init_aarch64.o
