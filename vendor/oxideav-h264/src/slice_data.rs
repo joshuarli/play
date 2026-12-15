@@ -150,7 +150,13 @@ pub fn parse_slice_data(
     sps: &Sps,
     pps: &Pps,
 ) -> SliceDataResult<SliceData> {
-    parse_slice_data_impl(
+    let mut sink = CollectMbs::default();
+    let pic_mbs = (sps.pic_width_in_mbs_minus1 + 1)
+        .saturating_mul(sps.pic_height_in_mbs(slice_header.field_pic_flag));
+    sink.macroblocks.reserve(
+        (pic_mbs.saturating_sub(slice_header.first_mb_in_slice) as usize).min(1 << 14),
+    );
+    let last_mb_addr = walk_slice_data(
         rbsp,
         bit_cursor_bytes,
         bit_cursor_bits,
@@ -159,7 +165,13 @@ pub fn parse_slice_data(
         slice_header,
         sps,
         pps,
-    )
+        &mut sink,
+    )?;
+    Ok(SliceData {
+        macroblocks: sink.macroblocks,
+        mb_field_decoding_flags: sink.mb_field_decoding_flags,
+        last_mb_addr,
+    })
 }
 
 /// §7.3.2.9 — parse the slice data of a DATA-PARTITIONED slice: the
@@ -187,7 +199,8 @@ pub fn parse_slice_data_partitioned(
     if pps.entropy_coding_mode_flag {
         return Err(SliceDataError::DataPartitioningCabacUnsupported);
     }
-    parse_slice_data_impl(
+    let mut sink = CollectMbs::default();
+    let last_mb_addr = walk_slice_data(
         rbsp_a,
         bit_cursor_bytes,
         bit_cursor_bits,
@@ -196,7 +209,13 @@ pub fn parse_slice_data_partitioned(
         slice_header,
         sps,
         pps,
-    )
+        &mut sink,
+    )?;
+    Ok(SliceData {
+        macroblocks: sink.macroblocks,
+        mb_field_decoding_flags: sink.mb_field_decoding_flags,
+        last_mb_addr,
+    })
 }
 
 // The trace switches are read once and cached: these checks run per
@@ -223,8 +242,43 @@ fn skip_trace_enabled() -> bool {
     env_flag(&CACHED, "OXIDEAV_H264_SKIP_TRACE")
 }
 
+/// The destination of a [`walk_slice_data`] macroblock stream: one
+/// callback per parsed (or inferred-skip) macroblock in the slice's
+/// walk order, carrying the §7.4.4 `mb_field_decoding_flag` parallel
+/// value. Returning `false` ends the walk early, as if the slice had
+/// terminated; the entropy state is per-slice, so nothing downstream
+/// observes the truncation.
+pub(crate) trait MbWalkSink {
+    fn macroblock(&mut self, mb: Macroblock, mb_field_decoding_flag: bool) -> bool;
+    /// §7.4.4 NOTE — a pair's bottom MB decoding the real
+    /// `mb_field_decoding_flag` retroactively restamps the skipped top
+    /// MB's value. Non-MBAFF walks never call this.
+    fn restamp_last_field_flag(&mut self, flag: bool);
+}
+
+/// The slice-data walk collecting into a [`SliceData`].
+#[derive(Default)]
+pub(crate) struct CollectMbs {
+    pub(crate) macroblocks: Vec<Macroblock>,
+    pub(crate) mb_field_decoding_flags: Vec<bool>,
+}
+
+impl MbWalkSink for CollectMbs {
+    fn macroblock(&mut self, mb: Macroblock, mb_field_decoding_flag: bool) -> bool {
+        self.macroblocks.push(mb);
+        self.mb_field_decoding_flags.push(mb_field_decoding_flag);
+        true
+    }
+
+    fn restamp_last_field_flag(&mut self, flag: bool) {
+        if let Some(last) = self.mb_field_decoding_flags.last_mut() {
+            *last = flag;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn parse_slice_data_impl(
+pub(crate) fn walk_slice_data<S: MbWalkSink>(
     rbsp: &[u8],
     bit_cursor_bytes: usize,
     bit_cursor_bits: u8,
@@ -233,7 +287,8 @@ fn parse_slice_data_impl(
     slice_header: &SliceHeader,
     sps: &Sps,
     pps: &Pps,
-) -> SliceDataResult<SliceData> {
+    sink: &mut S,
+) -> SliceDataResult<u32> {
     // §7.3.4 — MbaffFrameFlag = mb_adaptive_frame_field_flag &&
     // !field_pic_flag. Phase 1: the walker steps in MB pairs and
     // reads mb_field_decoding_flag per pair, but downstream
@@ -258,8 +313,6 @@ fn parse_slice_data_impl(
         return Err(SliceDataError::SliceQpOutOfRange(slice_qp_y));
     }
 
-    let mut macroblocks: Vec<Macroblock> = Vec::new();
-    let mut mb_field_decoding_flags: Vec<bool> = Vec::new();
     let mut curr_mb_addr: u32 = slice_header.first_mb_in_slice * (1 + u32::from(mbaff_frame_flag));
     // §8.2.2 / §7.3.4 — FMO slice group map (round-453): NextMbAddress
     // walks the current slice group instead of the raster successor.
@@ -283,12 +336,6 @@ fn parse_slice_data_impl(
     // bound `mb_skip_run` and to detect MB-address overflow.
     let pic_size_in_mbs = pic_w_mbs.saturating_mul(pic_h_mbs);
     let mut cavlc_nc = CavlcNcGrid::new_mbaff(pic_w_mbs, pic_h_mbs, mbaff_frame_flag);
-    // Room for the rest of the picture's macroblocks (bounded: a
-    // malformed header must not reserve unbounded memory), so the walk
-    // does not re-allocate and move the macroblocks it collected.
-    macroblocks.reserve(
-        (pic_size_in_mbs.saturating_sub(slice_header.first_mb_in_slice) as usize).min(1 << 14),
-    );
 
     if pps.entropy_coding_mode_flag {
         // ---------------------------------------------------------
@@ -437,8 +484,9 @@ fn parse_slice_data_impl(
                             false
                         }
                     });
-                    macroblocks.push(Macroblock::new_skip(slice_header.slice_type));
-                    mb_field_decoding_flags.push(flag);
+                    if !sink.macroblock(Macroblock::new_skip(slice_header.slice_type), flag) {
+                        return Ok(curr_mb_addr);
+                    }
                     // §9.2.1.1 step 6 — a P_Skip / B_Skip neighbour
                     // contributes nN = 0. Mark available + is_skip.
                     if let Some(slot) = cavlc_nc.mbs.get_mut(curr_mb_addr as usize) {
@@ -543,9 +591,7 @@ fn parse_slice_data_impl(
                     // bottom MB's decoded flag, both in the output
                     // flag vector and in the CABAC neighbour grid.
                     if curr_mb_addr % 2 == 1 {
-                        if let Some(last) = mb_field_decoding_flags.last_mut() {
-                            *last = flag;
-                        }
+                        sink.restamp_last_field_flag(flag);
                         if let Some(slot) = cabac_nb.mbs.get_mut((curr_mb_addr - 1) as usize) {
                             slot.mb_field_decoding_flag = flag;
                         }
@@ -816,8 +862,9 @@ fn parse_slice_data_impl(
                     }
                 };
                 prev_mb_qp_delta_nonzero_slice = next_qp_delta_flag;
-                macroblocks.push(mb);
-                mb_field_decoding_flags.push(flag);
+                if !sink.macroblock(mb, flag) {
+                    return Ok(curr_mb_addr);
+                }
                 // §9.3.3.1.1.2 — record mb_field_decoding_flag in the
                 // CABAC neighbour grid so the next pair's ctxIdxInc
                 // derivation can read it. parse_macroblock already set
@@ -923,8 +970,9 @@ fn parse_slice_data_impl(
                             false
                         }
                     });
-                    macroblocks.push(Macroblock::new_skip(slice_header.slice_type));
-                    mb_field_decoding_flags.push(flag);
+                    if !sink.macroblock(Macroblock::new_skip(slice_header.slice_type), flag) {
+                        return Ok(curr_mb_addr);
+                    }
                     // §9.2.1.1 step 6 — skipped MB contributes nN = 0.
                     if let Some(slot) = cavlc_nc.mbs.get_mut(curr_mb_addr as usize) {
                         slot.is_available = true;
@@ -969,9 +1017,7 @@ fn parse_slice_data_impl(
                 // pair if we're at the bottom — output vector AND the
                 // nC grid slot (§7.4.4 NOTE).
                 if curr_mb_addr % 2 == 1 {
-                    if let Some(last) = mb_field_decoding_flags.last_mut() {
-                        *last = flag;
-                    }
+                    sink.restamp_last_field_flag(flag);
                     if let Some(slot) = cavlc_nc.mbs.get_mut((curr_mb_addr - 1) as usize) {
                         slot.mb_field_decoding_flag = flag;
                     }
@@ -1020,8 +1066,9 @@ fn parse_slice_data_impl(
                 bit,
                 source,
             })?;
-            macroblocks.push(mb);
-            mb_field_decoding_flags.push(flag);
+            if !sink.macroblock(mb, flag) {
+                return Ok(curr_mb_addr);
+            }
             // CAVLC: the per-iteration mb_skip_run update is what
             // drives prev_mb_skipped; a coded-MB iteration does not
             // observe a new skip run so prev_mb_skipped remains as
@@ -1056,16 +1103,7 @@ fn parse_slice_data_impl(
         }
     }
 
-    debug_assert_eq!(
-        macroblocks.len(),
-        mb_field_decoding_flags.len(),
-        "mb_field_decoding_flags must be parallel to macroblocks"
-    );
-    Ok(SliceData {
-        macroblocks,
-        mb_field_decoding_flags,
-        last_mb_addr: curr_mb_addr,
-    })
+    Ok(curr_mb_addr)
 }
 
 /// §7.3.4 + §9.3.3.1.1.2 — decode `mb_field_decoding_flag` as ae(v) in
