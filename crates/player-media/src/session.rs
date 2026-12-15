@@ -895,6 +895,12 @@ impl MediaSession {
                 _no_send: PhantomData,
             });
         }
+        if pilot_enabled {
+            let _ = LocalFile::open_read(&local).map_err(|error| MediaError::Open(error.to_string()))?;
+            return Err(MediaError::Unsupported(
+                "unsupported container: no Rust demuxer accepts this file".to_string(),
+            ));
+        }
         let file = LocalFile::open_read(&local).map_err(|error| MediaError::Open(error.to_string()))?;
         // SAFETY: avformat_alloc_context returns a live context or null.
         let context = unsafe { avformat_alloc_context() };
@@ -1837,7 +1843,7 @@ mod tests {
     fn refuses_containers_outside_the_playback_demuxers() {
         for name in ["external.srt", "external.vtt"] {
             let result = MediaSession::open(&fixture(name));
-            assert!(matches!(result, Err(MediaError::Format(_))), "{name} opened");
+            assert!(matches!(result, Err(MediaError::Unsupported(_))), "{name} opened");
         }
     }
 
@@ -2006,7 +2012,7 @@ mod tests {
                     Err(error) => panic!("corrupt ends cleanly, got {error}"),
                 }
             },
-            Err(MediaError::Format(_)) => {}
+            Err(MediaError::Format(_)) | Err(MediaError::Unsupported(_)) => {}
             Err(error) => panic!("corrupt opens or fails cleanly, got {error}"),
         }
     }
