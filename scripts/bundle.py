@@ -146,8 +146,8 @@ def main():
 
     ffmpeg = runtime_install_names()
     linked_ffmpeg = {dep for dep in dependencies(executable) if dep in ffmpeg or "/libav" in dep or "/libsw" in dep}
-    if linked_ffmpeg != ffmpeg:
-        raise SystemExit(f"player links FFmpeg {sorted(linked_ffmpeg)}, the manifest wants {sorted(ffmpeg)}")
+    if not linked_ffmpeg.issubset(ffmpeg):
+        raise SystemExit(f"player links unexpected FFmpeg libraries {sorted(linked_ffmpeg - ffmpeg)}")
     closure = collect(executable, set())
     for name, source in closure.items():
         shutil.copy2(source, FRAMEWORKS / name)

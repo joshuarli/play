@@ -1,6 +1,8 @@
 use crate::session::{MediaSession, StreamKind, StreamInfo};
 use crate::sys::*;
-use std::ffi::{c_int, c_void, CString};
+use std::ffi::{c_int, c_void};
+#[cfg(any(feature = "test-oracle", target_os = "linux", test))]
+use std::ffi::CString;
 use std::ptr;
 
 pub const AVCOL_SPC_UNSPECIFIED: c_int = 2;
@@ -19,12 +21,19 @@ pub use crate::sys::{
     AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_P010LE,
 };
 
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 const AV_CODEC_ID_MPEG4: c_int = 12;
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 const AV_CODEC_ID_H264: c_int = 27;
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 const AV_CODEC_ID_HEVC: c_int = 172;
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 const AV_CODEC_ID_VP9: c_int = 166;
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 const AV_CODEC_ID_AV1: c_int = 222;
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 const AV_CODEC_ID_MJPEG: c_int = 7;
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 const AV_CODEC_ID_PNG: c_int = 61;
 
 const AV_NOPTS_VALUE: i64 = i64::MIN;
@@ -37,6 +46,7 @@ pub enum HwRequest {
 }
 
 impl HwRequest {
+    #[cfg(any(feature = "test-oracle", target_os = "linux"))]
     fn device_type(self) -> c_int {
         match self {
             HwRequest::None => AV_HWDEVICE_TYPE_NONE,
@@ -45,6 +55,7 @@ impl HwRequest {
         }
     }
 
+    #[cfg(any(feature = "test-oracle", target_os = "linux"))]
     fn pixel_format(self) -> c_int {
         match self {
             HwRequest::None => AV_PIX_FMT_NONE,
@@ -53,6 +64,7 @@ impl HwRequest {
         }
     }
 
+    #[cfg(any(feature = "test-oracle", target_os = "linux"))]
     fn type_name(self) -> &'static str {
         match self {
             HwRequest::None => "none",
@@ -62,6 +74,7 @@ impl HwRequest {
     }
 }
 
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 unsafe extern "C" fn pick_format(ctx: *mut AvCodecContext, formats: *const c_int) -> c_int {
     if ctx.is_null() || formats.is_null() {
         return AV_PIX_FMT_NONE;
@@ -104,10 +117,12 @@ fn thread_count() -> i64 {
     (parallelism + 1).clamp(1, FRAME_THREADS_MAX) as i64
 }
 
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 fn option_string(text: &str) -> Result<CString, String> {
     CString::new(text).map_err(|_| format!("codec option {text:?} contains a NUL byte"))
 }
 
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 fn set_option(context: *mut AvCodecContext, name: &str, value: i64) -> Result<(), String> {
     let name = option_string(name)?;
     // SAFETY: the context is live and the name is valid.
@@ -118,6 +133,7 @@ fn set_option(context: *mut AvCodecContext, name: &str, value: i64) -> Result<()
     Ok(())
 }
 
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 fn set_option_text(context: *mut AvCodecContext, name: &str, value: &str) -> Result<(), String> {
     let name = option_string(name)?;
     let value = option_string(value)?;
@@ -136,6 +152,7 @@ fn set_option_text(context: *mut AvCodecContext, name: &str, value: &str) -> Res
     Ok(())
 }
 
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 fn codec_id_for_name(name: &str) -> Result<c_int, String> {
     match name {
         "mpeg4" => Ok(AV_CODEC_ID_MPEG4),
@@ -161,10 +178,12 @@ impl Default for VideoGeometry {
     }
 }
 
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 pub(crate) fn aspect(ratio: AvRational) -> Option<f64> {
     (ratio.num > 0 && ratio.den > 0).then_some(ratio.num as f64 / ratio.den as f64)
 }
 
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
 pub(crate) unsafe fn matrix_rotation(data: *const u8, size: usize) -> Option<u16> {
     if data.is_null() || size < 9 * std::mem::size_of::<i32>() {
         return None;
@@ -243,6 +262,7 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
     fn from_av(frame: *mut AvFrame, geometry: VideoGeometry) -> Self {
         Self {
             frame,
@@ -621,6 +641,8 @@ impl VideoFrame {
         if !self.vt_buffer.is_null() {
             return self.vt_transfer_to_software();
         }
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))]
+        {
         // SAFETY: a fresh frame receives the transfer.
         let dst = unsafe { av_frame_alloc() };
         if dst.is_null() {
@@ -643,6 +665,9 @@ impl VideoFrame {
             return Err(format!("hardware frame transfer or metadata copy failed: {status}"));
         }
         Ok(VideoFrame::from_av(dst, self.geometry))
+        }
+        #[cfg(not(any(feature = "test-oracle", target_os = "linux")))]
+        Err("hardware frame transfer unavailable".to_string())
     }
 }
 
@@ -667,7 +692,7 @@ impl Drop for VideoFrame {
         if self.rav1d.is_some() || self.owned_planes.is_some() {
             return;
         }
-        // SAFETY: the frame is owned here.
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))]
         unsafe {
             av_frame_unref(self.frame);
             let mut frame = self.frame;
@@ -814,6 +839,8 @@ fn rav1d_decoder() -> Result<rav1d::rust_api::Decoder, String> {
 
 impl VideoSession {
     pub fn open(path: &str, stream_index: usize, hw: HwRequest) -> Result<Self, String> {
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))]
+        {
         // SAFETY: avcodec_version reads a constant and has no preconditions.
         let version = unsafe { avcodec_version() };
         if (version >> 16) & 0xff != AVCODEC_VERSION_MAJOR {
@@ -822,6 +849,7 @@ impl VideoSession {
                 (version >> 16) & 0xff,
                 AVCODEC_VERSION_MAJOR
             ));
+        }
         }
         let session = MediaSession::open(path).map_err(|err| err.to_string())?;
         Self::open_impl(Some(session), stream_index, hw)
@@ -857,6 +885,7 @@ impl VideoSession {
         Self::open_decoder(session, stream_index, &info, hw, geometry)
     }
 
+#[cfg(any(feature = "test-oracle", target_os = "linux"))]
     fn owned_parameters(info: &StreamInfo, codec_id: c_int) -> Result<*mut AvCodecParameters, String> {
         // SAFETY: alloc returns a zeroed, live parameters block or null.
         let mut parameters = unsafe { avcodec_parameters_alloc() };
@@ -1010,7 +1039,35 @@ impl VideoSession {
                 geometry,
             });
         }
-        if allow_rav1d && hw == HwRequest::None && info.codec_name == "hevc" && !info.attached
+        #[cfg(target_os = "macos")]
+        let vt_created = if hw == HwRequest::VideoToolbox && !info.attached {
+            match info.codec_name.as_str() {
+                "h264" => crate::vt::parse_avcc_extradata(&info.extradata).and_then(|(_, _, _, profile)| {
+                    let candidates: &[bool] = if profile == 110 || profile == 244 {
+                        &[true, false]
+                    } else {
+                        &[false]
+                    };
+                    candidates.iter().find_map(|&ten_bit| {
+                        crate::vt::VtDecoder::new(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, false))
+                    })
+                }),
+                "hevc" => crate::vt::parse_hvcc_extradata(&info.extradata).and_then(|(_, _, profile)| {
+                    let candidates: &[bool] = if profile == 1 { &[false, true] } else { &[true, false] };
+                    candidates.iter().find_map(|&ten_bit| {
+                        crate::vt::VtDecoder::new_hevc(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, true))
+                    })
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let vt_failed = hw == HwRequest::VideoToolbox && vt_created.is_none();
+        #[cfg(not(target_os = "macos"))]
+        let vt_failed = false;
+        if allow_rav1d && (hw == HwRequest::None || vt_failed) && info.codec_name == "hevc"
             && let Some((params, nal_len)) = hevc_hvcc_params(&info.extradata)
         {
             let mut decoder = oxideav_h265::sequence::SequenceDecoder::new();
@@ -1062,7 +1119,7 @@ impl VideoSession {
                 });
             }
         }
-        if allow_rav1d && hw == HwRequest::None && info.codec_name == "h264" && !info.attached
+        if allow_rav1d && (hw == HwRequest::None || vt_failed) && info.codec_name == "h264"
             && let Ok(decoder) = h264_decoder(&info.extradata)
         {
             return Ok(VideoSession {
@@ -1110,7 +1167,7 @@ impl VideoSession {
                 geometry,
             });
         }
-        if allow_rav1d && hw == HwRequest::None && info.codec_name == "vp9" && !info.attached {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "vp9" {
             return Ok(VideoSession {
                 session,
                 stream_index,
@@ -1156,7 +1213,7 @@ impl VideoSession {
                 geometry,
             });
         }
-        if allow_rav1d && hw == HwRequest::None && info.codec_name == "av1" && !info.attached {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "av1" {
             return Ok(VideoSession {
                 session,
                 stream_index,
@@ -1202,7 +1259,7 @@ impl VideoSession {
                 geometry,
             });
         }
-        if allow_rav1d && hw == HwRequest::None && info.codec_name == "mpeg4" && !info.attached {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "mpeg4" {
             let mut decoder = oxideav_mpeg4video::decoder::Mpeg4VideoDecoder::with_options(
                 oxideav_mpeg4video::DecodeOptions::ecosystem(),
             );
@@ -1257,27 +1314,8 @@ impl VideoSession {
         }
         #[cfg(target_os = "macos")]
         if hw == HwRequest::VideoToolbox && !info.attached {
-            let created = match info.codec_name.as_str() {
-                "h264" => crate::vt::parse_avcc_extradata(&info.extradata).and_then(|(_, _, _, profile)| {
-                    let candidates: &[bool] = if profile == 110 || profile == 244 {
-                        &[true, false]
-                    } else {
-                        &[false]
-                    };
-                    candidates.iter().find_map(|&ten_bit| {
-                        crate::vt::VtDecoder::new(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, false))
-                    })
-                }),
-                "hevc" => crate::vt::parse_hvcc_extradata(&info.extradata).and_then(|(_, _, profile)| {
-                    let candidates: &[bool] = if profile == 1 { &[false, true] } else { &[true, false] };
-                    candidates.iter().find_map(|&ten_bit| {
-                        crate::vt::VtDecoder::new_hevc(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, true))
-                    })
-                }),
-                _ => None,
-            };
             {
-                if let Some((decoder, ten_bit, is_hevc)) = created {
+                if let Some((decoder, ten_bit, is_hevc)) = vt_created {
                     return Ok(VideoSession {
                         session,
                         stream_index,
@@ -1321,6 +1359,8 @@ impl VideoSession {
                 }
             }
         }
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))]
+        {
         let codec_id = codec_id_for_name(&info.codec_name)?;
         // SAFETY: codec_id names a decoder in the pinned closure.
         let codec = unsafe { avcodec_find_decoder(codec_id) };
@@ -1394,8 +1434,12 @@ impl VideoSession {
                         vt_seq: 0,
             geometry,
         })
+        }
+        #[cfg(not(any(feature = "test-oracle", target_os = "linux")))]
+        Err(format!("unsupported video codec '{}'", info.codec_name))
     }
 
+    #[cfg(any(feature = "test-oracle", target_os = "linux"))]
     fn configure(
         context: *mut AvCodecContext,
         parameters: *const AvCodecParameters,
@@ -1463,8 +1507,8 @@ impl VideoSession {
         if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() || self.mjpeg || self.png || self.mpeg4.is_some() {
             return AV_PIX_FMT_NONE;
         }
-        // SAFETY: the context is live.
-        unsafe { (*self.context).pix_fmt }
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))] unsafe { (*self.context).pix_fmt }
+        #[cfg(not(any(feature = "test-oracle", target_os = "linux")))] AV_PIX_FMT_NONE
     }
 
     pub fn active_hardware(&self) -> HwRequest {
@@ -1549,13 +1593,7 @@ impl VideoSession {
                 break;
             }
             let Some(frame) = self.hevc_buffer.remove(&key) else { break };
-            let pts = match self.hevc_pts.iter().min().copied() {
-                Some(smallest) => {
-                    self.hevc_pts.retain(|&value| value != smallest);
-                    Some(smallest)
-                }
-                None => None,
-            };
+            let pts = if self.hevc_pts.is_empty() { None } else { Some(self.hevc_pts.remove(0)) };
             let converted = self.hevc_frame(frame, pts)?;
             self.hevc_ready.push_back(converted);
         }
@@ -1706,7 +1744,6 @@ impl VideoSession {
                 return Err("vt session missing decoder".to_string());
             };
             decoder.send(data, seconds)?;
-            drop(decoder);
             self.vt_pull()?;
             return Ok(true);
         }
@@ -1788,6 +1825,11 @@ impl VideoSession {
                 Err(error) => Err(format!("rav1d send failed: {error}")),
             };
         }
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))]
+        {
+        if self.context.is_null() {
+            return Err("no decoder configured".to_string());
+        }
         // SAFETY: a packet carries one compressed frame.
         let packet = unsafe { av_packet_alloc() };
         if packet.is_null() {
@@ -1823,6 +1865,9 @@ impl VideoSession {
             }
             Ok(true)
         }
+        }
+        #[cfg(not(any(feature = "test-oracle", target_os = "linux")))]
+        Err("no decoder configured".to_string())
     }
 
     fn rav1d_frame(&self, picture: rav1d::rust_api::Picture) -> Result<VideoFrame, String> {
@@ -2060,6 +2105,11 @@ impl VideoSession {
                 Err(error) => Err(format!("rav1d receive failed: {error}")),
             };
         }
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))]
+        {
+        if self.context.is_null() {
+            return Err("no decoder configured".to_string());
+        }
         // SAFETY: a fresh frame receives the decoded output.
         let frame = unsafe { av_frame_alloc() };
         if frame.is_null() {
@@ -2097,6 +2147,9 @@ impl VideoSession {
             }
         }
         Ok(Some(VideoFrame::from_av(frame, geometry)))
+        }
+        #[cfg(not(any(feature = "test-oracle", target_os = "linux")))]
+        Err("no decoder configured".to_string())
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
@@ -2142,13 +2195,7 @@ impl VideoSession {
             }
             while let Some((&key, _)) = self.hevc_buffer.iter().next() {
                 let Some(frame) = self.hevc_buffer.remove(&key) else { break };
-                let pts = match self.hevc_pts.iter().min().copied() {
-                    Some(smallest) => {
-                        self.hevc_pts.retain(|&value| value != smallest);
-                        Some(smallest)
-                    }
-                    None => None,
-                };
+                let pts = if self.hevc_pts.is_empty() { None } else { Some(self.hevc_pts.remove(0)) };
                 let converted = self.hevc_frame(frame, pts)?;
                 self.hevc_ready.push_back(converted);
             }
@@ -2164,15 +2211,21 @@ impl VideoSession {
         if self.rav1d.is_some() {
             return Ok(());
         }
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))]
+        {
+        if self.context.is_null() {
+            return Err("no decoder configured".to_string());
+        }
         // SAFETY: a NULL packet drains the decoder.
         let status = unsafe { avcodec_send_packet(self.context, ptr::null()) };
         if status < 0 && status != AVERROR_EOF {
             return Err(format!("drain send failed: {status}"));
         }
+        }
         Ok(())
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self) -> Result<(), String> {
         if self.mpeg4.is_some() {
             let mut decoder = oxideav_mpeg4video::decoder::Mpeg4VideoDecoder::with_options(
                 oxideav_mpeg4video::DecodeOptions::ecosystem(),
@@ -2183,11 +2236,11 @@ impl VideoSession {
             }
             self.mpeg4 = Some(decoder);
             self.mpeg4_ready.clear();
-            return;
+            return Ok(());
         }
         if self.mjpeg || self.png {
             self.mjpeg_ready.clear();
-            return;
+            return Ok(());
         }
         #[cfg(target_os = "macos")]
         if self.vt.is_some() {
@@ -2196,48 +2249,72 @@ impl VideoSession {
             } else {
                 crate::vt::VtDecoder::new(&self.vt_extradata.clone(), self.vt_ten_bit)
             };
-            if !self.vt_extradata.is_empty()
-                && let Ok(fresh) = recreated
-            {
-                self.vt = Some(fresh);
+            match recreated {
+                Ok(fresh) if !self.vt_extradata.is_empty() => self.vt = Some(fresh),
+                result => {
+                    self.vt = None;
+                    self.vt_reorder.clear();
+                    self.vt_ready.clear();
+                    self.vt_drained = false;
+                    self.vt_seq = 0;
+                    return Err(format!("videotoolbox reset failed: {:?}", result.err()));
+                }
             }
             self.vt_reorder.clear();
             self.vt_ready.clear();
             self.vt_drained = false;
             self.vt_seq = 0;
-            return;
+            return Ok(());
         }
         if self.hevc.is_some() {
             let mut decoder = oxideav_h265::sequence::SequenceDecoder::new();
             decoder.set_threads(thread_count() as usize);
             if decoder.push_annexb(&self.hevc_params.clone()).is_ok() {
                 self.hevc = Some(decoder);
+            } else {
+                self.hevc = None;
+                self.hevc_buffer.clear();
+                self.hevc_pts.clear();
+                self.hevc_ready.clear();
+                return Err("hevc reset failed: parameter sets rejected".to_string());
             }
             self.hevc_buffer.clear();
             self.hevc_pts.clear();
             self.hevc_ready.clear();
-            return;
+            return Ok(());
         }
         if self.h264.is_some() {
-            if let Ok(fresh) = h264_decoder(&self.h264_extradata.clone()) {
-                self.h264 = Some(fresh);
+            match h264_decoder(&self.h264_extradata.clone()) {
+                Ok(fresh) => self.h264 = Some(fresh),
+                Err(error) => {
+                    self.h264 = None;
+                    return Err(format!("h264 reset failed: {error}"));
+                }
             }
-            return;
+            return Ok(());
         }
         if self.vp9.is_some() {
             self.vp9 = Some(oxideav_vp9::Vp9SequenceDecoder::new());
             self.vp9_ready.clear();
-            return;
+            return Ok(());
         }
-        if let Some(decoder) = &mut self.rav1d {
-            if let Ok(fresh) = rav1d_decoder() {
-                *decoder = fresh;
+        if self.rav1d.is_some() {
+            match rav1d_decoder() {
+                Ok(fresh) => self.rav1d = Some(fresh),
+                Err(error) => {
+                    self.rav1d = None;
+                    self.rav1d_pending = None;
+                    return Err(format!("rav1d reset failed: {error}"));
+                }
             }
             self.rav1d_pending = None;
-            return;
+            return Ok(());
         }
-        // SAFETY: the context is live.
-        unsafe { avcodec_flush_buffers(self.context) };
+        if self.context.is_null() {
+            return Err("no decoder configured".to_string());
+        }
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))] unsafe { avcodec_flush_buffers(self.context) };
+        Ok(())
     }
 
     pub fn seek_seconds(&mut self, seconds: f64) -> Result<(), String> {
@@ -2246,7 +2323,7 @@ impl VideoSession {
             .ok_or_else(|| "no owned session".to_string())?
             .seek_seconds(seconds)
             .map_err(|err| err.to_string())?;
-        self.reset();
+        self.reset()?;
         Ok(())
     }
 
@@ -2304,6 +2381,7 @@ pub enum PumpResult {
 
 impl Drop for VideoSession {
     fn drop(&mut self) {
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))]
         if !self.context.is_null() {
             // SAFETY: the context was opened here; free_context releases the
             // hardware device reference lavc owns.
@@ -2674,6 +2752,67 @@ mod tests {
 
 
     #[test]
+    fn hevc_output_is_complete_for_duplicate_and_missing_timestamps() {
+        let collect = |mode: &str| -> Vec<VideoFrame> {
+            let path = fixture("hevc.mkv");
+            let mut session = MediaSession::open(&path).expect("fixture opens");
+            let info = session
+                .streams()
+                .into_iter()
+                .find(|stream| stream.kind == StreamKind::Video)
+                .expect("video stream");
+            let geometry = session.video_geometry(info.index);
+            let mut packets = Vec::new();
+            loop {
+                match session.read_packet() {
+                    Ok(packet) => {
+                        if packet.stream_index == info.index {
+                            packets.push(packet);
+                        }
+                    }
+                    Err(crate::MediaError::Eof) => break,
+                    Err(error) => panic!("read packet: {error}"),
+                }
+            }
+            let mut decoder = VideoSession::open_decoder_choice(
+                None,
+                info.index,
+                &info,
+                HwRequest::None,
+                geometry,
+                true,
+            )
+            .expect("decoder opens");
+            let mut frames = Vec::new();
+            for packet in &packets {
+                let pts = match mode {
+                    "duplicate" => Some(7),
+                    "missing" => None,
+                    _ => packet.pts_ticks,
+                };
+                assert!(decoder.send_ticks(&packet.data, pts).expect("send"));
+                while let Some(frame) = decoder.receive().expect("receive") {
+                    frames.push(frame);
+                }
+            }
+            decoder.drain().expect("drain");
+            while let Some(frame) = decoder.receive().expect("receive") {
+                frames.push(frame);
+            }
+            frames
+        };
+        let reference_count = collect("real").len();
+        assert!(reference_count > 0, "reference frames emitted");
+        let duplicates = collect("duplicate");
+        assert_eq!(duplicates.len(), reference_count, "duplicate timestamps keep every frame");
+        assert!(
+            duplicates.iter().all(|frame| frame.best_effort_ticks() == 7),
+            "every frame consumes exactly one duplicate timestamp"
+        );
+        assert_eq!(collect("missing").len(), reference_count, "missing timestamps keep every frame");
+    }
+
+    #[test]
     fn hevc_matches_libavcodec_on_hevc_fixture() {
         let reference = decode_forced("hevc.mkv", false);
         let candidate = decode_forced("hevc.mkv", true);
@@ -2709,6 +2848,54 @@ mod tests {
                 }
             }
             assert!(max_delta <= 2, "MPEG-4 planes within Annex A IDCT tolerance (got {max_delta}) at ticks {}", want.best_effort_ticks());
+        }
+    }
+
+    #[test]
+    fn attached_pic_matches_libavcodec_via_rust_backends() {
+        for name in ["h264.mp4", "hevc.mkv"] {
+            let decode_attached = |allow_native: bool| -> VideoFrame {
+                let path = fixture(name);
+                let mut session = MediaSession::open(&path).expect("fixture opens");
+                let mut info = session
+                    .streams()
+                    .into_iter()
+                    .find(|stream| stream.kind == StreamKind::Video)
+                    .expect("video stream");
+                let geometry = session.video_geometry(info.index);
+                let mut packet_data = None;
+                loop {
+                    match session.read_packet() {
+                        Ok(packet) if packet.stream_index == info.index => {
+                            packet_data = Some(packet.data.clone());
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(crate::MediaError::Eof) => break,
+                        Err(error) => panic!("read packet: {error}"),
+                    }
+                }
+                let packet_data = packet_data.expect("first video packet");
+                info.attached = true;
+                let mut decoder = VideoSession::open_decoder_choice(
+                    None,
+                    info.index,
+                    &info,
+                    HwRequest::None,
+                    geometry,
+                    allow_native,
+                )
+                .expect("decoder opens");
+                assert!(decoder.send_ticks(&packet_data, Some(0)).expect("send"));
+                decoder.drain().expect("drain");
+                decoder.receive().expect("receive").expect("frame")
+            };
+            let reference = decode_attached(false);
+            let candidate = decode_attached(true);
+            assert_eq!(candidate.width(), reference.width(), "{name} width");
+            assert_eq!(candidate.height(), reference.height(), "{name} height");
+            assert_eq!(candidate.format(), reference.format(), "{name} format");
+            assert_eq!(trimmed_planes(&candidate), trimmed_planes(&reference), "{name} planes");
         }
     }
 

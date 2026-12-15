@@ -6,6 +6,12 @@ edition = "2024"
 [lib]
 crate-type = ["rlib"]
 
+[features]
+test-oracle = []
+
+[dev-dependencies]
+player-media = { path = ".", features = ["test-oracle"] }
+
 [dependencies]
 player-core = { path = "../player-core" }
 symphonia = { path = "../../vendor/symphonia/symphonia", default-features = false, features = ["flac", "id3v1", "id3v2", "isomp4", "mkv", "mp3", "ogg", "wav"] }

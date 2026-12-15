@@ -2106,8 +2106,10 @@ def gate_build(results, args):
     version = subprocess.run(
         [str(MPV), "--version"], capture_output=True, text=True, timeout=30,
     ).stdout.splitlines()
+    app_version = re.search(r'^version\s*=\s*"([^"]+)"',
+                            (ROOT / "crates/player-app/Cargo.toml").read_text(), re.M).group(1)
     results.check("build: version",
-                  bool(version) and "0.43.2" in version[0],
+                  bool(version) and version[0] == f"player mpv-compatible {app_version}",
                   version[0] if version else "no output")
     protocols = subprocess.run(
         [str(MPV), "--no-config", "--list-protocols"],
@@ -2353,25 +2355,21 @@ def gate_release(results, args):
                    or ROOT / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin")
     manifest = json.loads((runtime / "share/ffmpeg-build/manifest.json").read_text())
     bundled_ffmpeg = sorted(name for name in present if re.match(r"lib(av|sw)", name))
-    wanted_ffmpeg = sorted(Path(manifest["libraries"][name]["install_name"]).name
-                             for name in ("libavformat", "libavcodec", "libavutil"))
-    results.check("release: FFmpeg bundled in Frameworks", bundled_ffmpeg == wanted_ffmpeg,
-                  f"bundled {bundled_ffmpeg}, manifest wants {wanted_ffmpeg}")
+    results.check("release: no FFmpeg bundled in Frameworks", not bundled_ffmpeg,
+                  f"bundled {bundled_ffmpeg}")
     licenses = app / "Contents/Resources/licenses"
     results.check("release: licenses bundled",
                   (licenses / "FFmpeg-COPYING.LGPLv2.1").is_file()
                   and (licenses / "dav1d-COPYING").is_file()
                   and (licenses / "zlib-LICENSE").is_file(),
                   str(licenses))
-    wanted = sorted(manifest["libraries"][name]["install_name"]
-                    for name in ("libavformat", "libavcodec", "libavutil"))
     linked_ffmpeg = sorted(
         line.strip().split(" (compatibility")[0]
         for line in subprocess.check_output(["otool", "-L", str(binary)], text=True).splitlines()[1:]
         if re.search(r"/lib(av|sw)", line)
     )
-    results.check("release: links the vendored FFmpeg runtime", linked_ffmpeg == wanted,
-                  f"links {linked_ffmpeg}, manifest wants {wanted}")
+    results.check("release: links no FFmpeg runtime", not linked_ffmpeg,
+                  f"links {linked_ffmpeg}")
     runtime_release = (f"{manifest['sources']['ffmpeg']['version']}"
                        f"+vendored-{manifest['sources']['ffmpeg']['commit']}")
     results.check("release: runtime release recorded",

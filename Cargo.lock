@@ -548,6 +548,7 @@ dependencies = [
  "oxideav-vp9",
  "player-build",
  "player-core",
+ "player-media",
  "rav1d",
  "symphonia",
 ]

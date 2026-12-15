@@ -289,7 +289,7 @@ impl VideoDecoder for EngineVideo {
         if let Ok(mut guard) = self.shared.try_borrow_mut()
             && let Some(shared) = guard.as_mut()
         {
-            shared.session.reset();
+            let _ = shared.session.reset();
             shared.queue.clear();
             shared.drained = shared.next_id;
         }

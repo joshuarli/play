@@ -1,7 +1,10 @@
+#[cfg(feature = "test-oracle")]
 use std::ffi::{c_int, c_void, CStr, CString};
 use std::marker::PhantomData;
+#[cfg(feature = "test-oracle")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+#[cfg(feature = "test-oracle")]
 use std::slice;
 
 use player_core::input::classify_input;
@@ -10,14 +13,19 @@ use player_core::local_file::{LocalFile, LocalFileError, SeekWhence};
 use crate::error::MediaError;
 use crate::sys::*;
 
+#[cfg(feature = "test-oracle")]
 const AVIO_BUFFER_BYTES: usize = 32 * 1024;
+#[cfg(feature = "test-oracle")]
 const AV_NOPTS_VALUE: i64 = i64::MIN;
+#[cfg(feature = "test-oracle")]
 const PLAYBACK_DEMUXERS: &CStr = c"mov,matroska,avi,mp3,flac,wav,ogg";
 
+#[allow(dead_code)]
 struct ReaderState {
     file: LocalFile,
 }
 
+#[cfg(feature = "test-oracle")]
 unsafe extern "C" fn io_read(
     opaque: *mut c_void,
     buf: *mut u8,
@@ -37,6 +45,7 @@ unsafe extern "C" fn io_read(
     result.unwrap_or(-5)
 }
 
+#[cfg(feature = "test-oracle")]
 unsafe extern "C" fn io_seek(
     opaque: *mut c_void,
     offset: i64,
@@ -178,8 +187,11 @@ pub struct Packet {
 }
 
 pub struct MediaSession {
+    #[allow(dead_code)]
     context: *mut AvFormatContext,
+    #[allow(dead_code)]
     io_context: *mut AvIoContext,
+    #[allow(dead_code)]
     reader: *mut ReaderState,
     time_bases: Vec<(i32, i32)>,
     symphonia: Option<std::cell::RefCell<Box<dyn symphonia::core::formats::FormatReader>>>,
@@ -402,7 +414,6 @@ fn pilot_track_supported(params: &Option<symphonia::core::codecs::CodecParameter
 }
 
 fn symphonia_pilot_open(path: &std::path::Path) -> Option<Box<dyn symphonia::core::formats::FormatReader>> {
-    use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::FormatOptions;
     use symphonia::core::io::MediaSourceStream;
@@ -849,6 +860,8 @@ impl MediaSession {
     }
 
     fn open_inner(path: &str, pilot_enabled: bool) -> Result<Self, MediaError> {
+        #[cfg(feature = "test-oracle")]
+        {
         static QUIET_PROBE_WARNINGS: std::sync::Once = std::sync::Once::new();
         QUIET_PROBE_WARNINGS.call_once(|| {
             // SAFETY: av_log_set_level only stores the global log threshold.
@@ -861,6 +874,7 @@ impl MediaSession {
                 (version >> 16) & 0xff,
                 AVFORMAT_VERSION_MAJOR
             )));
+        }
         }
         let local = match classify_input(path, false) {
             Ok(player_core::input::InputPath::Local(resolved)) => resolved,
@@ -901,6 +915,8 @@ impl MediaSession {
                 "unsupported container: no Rust demuxer accepts this file".to_string(),
             ));
         }
+        #[cfg(feature = "test-oracle")]
+        {
         let file = LocalFile::open_read(&local).map_err(|error| MediaError::Open(error.to_string()))?;
         // SAFETY: avformat_alloc_context returns a live context or null.
         let context = unsafe { avformat_alloc_context() };
@@ -1014,12 +1030,16 @@ impl MediaSession {
             avi: None,
             _no_send: PhantomData,
         })
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        return Err(MediaError::Unsupported("unsupported container: no Rust demuxer accepts this file".to_string()))
     }
 
     /// Frees a custom IO context and its current buffer. The buffer pointer
     /// is always read back from the live context because probing may have
     /// reallocated it; freeing the original allocation instead would corrupt
     /// the heap.
+    #[cfg(feature = "test-oracle")]
     fn free_io(io_context: *mut AvIoContext) {
         // SAFETY: the buffer pointer is read from the live IO context.
         unsafe { av_free((*io_context).buffer as *mut c_void) };
@@ -1027,6 +1047,7 @@ impl MediaSession {
         unsafe { av_free(io_context as *mut c_void) };
     }
 
+    #[cfg(feature = "test-oracle")]
     fn close(
         context: *mut AvFormatContext,
         io_context: *mut AvIoContext,
@@ -1050,6 +1071,8 @@ impl MediaSession {
             let visuals = pilot_visuals(&mut reader);
             return pilot_streams(&reader, &visuals);
         }
+        #[cfg(feature = "test-oracle")]
+        {
         let mut out = Vec::new();
         // SAFETY: streams/nb_streams are valid for the open session.
         let count = unsafe { (*self.context).nb_streams as usize }.min(MAX_STREAMS);
@@ -1164,6 +1187,9 @@ impl MediaSession {
             });
         }
         out
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        Vec::new()
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
@@ -1190,8 +1216,13 @@ impl MediaSession {
             }
             return out;
         }
+        #[cfg(feature = "test-oracle")]
+        {
         // SAFETY: the format dictionary is valid for the open session.
         unsafe { dict_entries((*self.context).metadata) }
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        Vec::new()
     }
 
     pub fn stream_metadata(&self, index: usize) -> Vec<(String, String)> {
@@ -1210,6 +1241,8 @@ impl MediaSession {
                 None => Vec::new(),
             };
         }
+        #[cfg(feature = "test-oracle")]
+        {
         // SAFETY: streams/nb_streams are valid for the open session.
         let count = unsafe { (*self.context).nb_streams as usize };
         if index >= count {
@@ -1222,6 +1255,9 @@ impl MediaSession {
         }
         // SAFETY: the stream dictionary is valid for the open session.
         unsafe { dict_entries((*stream).metadata) }
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        Vec::new()
     }
 
     pub fn duration_seconds(&self) -> Option<f64> {
@@ -1252,6 +1288,8 @@ impl MediaSession {
             }
             return best;
         }
+        #[cfg(feature = "test-oracle")]
+        {
         // SAFETY: duration is plain data set by the probe.
         let duration = unsafe { (*self.context).duration };
         if duration < 0 {
@@ -1259,6 +1297,9 @@ impl MediaSession {
         } else {
             Some(duration as f64 / 1_000_000.0)
         }
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        None
     }
 
     /// Frame rate of the first video stream that is not cover art. Uses the
@@ -1302,6 +1343,8 @@ impl MediaSession {
             }
             return None;
         }
+        #[cfg(feature = "test-oracle")]
+        {
         // SAFETY: streams/nb_streams are valid for the open session.
         let count = unsafe { (*self.context).nb_streams as usize }.min(MAX_STREAMS);
         for index in 0..count {
@@ -1336,6 +1379,9 @@ impl MediaSession {
             return Some(rate.num as f64 / rate.den as f64);
         }
         None
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        None
     }
 
     pub fn chapters(&self) -> Vec<ChapterInfo> {
@@ -1350,6 +1396,8 @@ impl MediaSession {
             }
             return out;
         }
+        #[cfg(feature = "test-oracle")]
+        {
         let mut out = Vec::new();
         // SAFETY: chapters/nb_chapters are valid for the open session.
         let count = unsafe { (*self.context).nb_chapters as usize }.min(MAX_CHAPTERS);
@@ -1386,6 +1434,9 @@ impl MediaSession {
             });
         }
         out
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        Vec::new()
     }
 
     pub fn attachments(&self) -> Result<Vec<Attachment>, MediaError> {
@@ -1418,6 +1469,8 @@ impl MediaSession {
             }
             return Ok(out);
         }
+        #[cfg(feature = "test-oracle")]
+        {
         let mut out = Vec::new();
         for stream in self.streams() {
             if !stream.attached {
@@ -1443,6 +1496,9 @@ impl MediaSession {
             });
         }
         Ok(out)
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        Ok(Vec::new())
     }
 
     fn read_packet_symphonia(&mut self) -> Result<Packet, MediaError> {
@@ -1537,6 +1593,8 @@ impl MediaSession {
         if self.symphonia.is_some() {
             return self.read_packet_symphonia();
         }
+        #[cfg(feature = "test-oracle")]
+        {
         // SAFETY: av_packet_alloc returns a live packet or null.
         let mut packet = unsafe { av_packet_alloc() };
         if packet.is_null() {
@@ -1622,6 +1680,9 @@ impl MediaSession {
         // SAFETY: packet is live and owned here.
         unsafe { av_packet_free(&mut packet) };
         Ok(result)
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        Err(MediaError::Format("no demuxer".to_string()))
     }
 
     pub fn seek_seconds(&mut self, seconds: f64) -> Result<(), MediaError> {
@@ -1681,6 +1742,8 @@ impl MediaSession {
                 .map_err(|error| MediaError::Seek(error.to_string()))?;
             return Ok(());
         }
+        #[cfg(feature = "test-oracle")]
+        {
         let target = (seconds * 1_000_000.0) as i64;
         // SAFETY: the context is live; stream -1 seeks by presentation time.
         let status = unsafe {
@@ -1690,6 +1753,9 @@ impl MediaSession {
             return Err(MediaError::Seek(format!("avformat_seek_file: {status}")));
         }
         Ok(())
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        Err(MediaError::Seek("no demuxer".to_string()))
     }
 
     pub fn video_geometry(&self, stream_index: usize) -> crate::VideoGeometry {
@@ -1706,6 +1772,8 @@ impl MediaSession {
             }
             return geometry;
         }
+        #[cfg(feature = "test-oracle")]
+        {
         let mut geometry = crate::VideoGeometry::default();
         // SAFETY: the format context owns the stream array and codec parameters during this call.
         unsafe {
@@ -1723,6 +1791,9 @@ impl MediaSession {
             }
         }
         geometry
+        }
+        #[cfg(not(feature = "test-oracle"))]
+        crate::VideoGeometry::default()
     }
 
 }
@@ -1732,12 +1803,13 @@ impl Drop for MediaSession {
         if self.symphonia.is_some() || self.avi.is_some() {
             return;
         }
-        Self::close(self.context, self.io_context, self.reader);
+        #[cfg(feature = "test-oracle")] Self::close(self.context, self.io_context, self.reader);
     }
 }
 
 /// Reads one dictionary value. The caller guarantees `dict` is valid; a null
 /// dictionary reads as absent.
+#[cfg(feature = "test-oracle")]
 unsafe fn dict_value(dict: *mut AvDictionary, key: &str) -> Option<String> {
     let key = CString::new(key).ok()?;
     // SAFETY: dict is a valid dictionary; key is NUL-terminated.
@@ -1755,6 +1827,7 @@ unsafe fn dict_value(dict: *mut AvDictionary, key: &str) -> Option<String> {
 
 /// Drains a dictionary in order, capped at MAX_METADATA_ENTRIES. The caller
 /// guarantees `dict` is valid; a null dictionary reads as empty.
+#[cfg(feature = "test-oracle")]
 unsafe fn dict_entries(dict: *mut AvDictionary) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut prev: *const AvDictionaryEntry = ptr::null();

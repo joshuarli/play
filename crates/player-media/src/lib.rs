@@ -1,5 +1,6 @@
 mod error;
 mod session;
+#[allow(dead_code)]
 mod sys;
 pub mod video;
 #[cfg(target_os = "macos")]
