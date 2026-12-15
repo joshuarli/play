@@ -1229,6 +1229,23 @@ impl MotionField {
         MotionCell::compose(self.flags[idx], m)
     }
 
+    #[inline(always)]
+    fn cell_index_unchecked(&self, idx: usize) -> MotionCell {
+        // SAFETY: the caller validated idx < cols_4 * rows_4. Every
+        // constructor allocates flags at exactly that size, and motion
+        // is either empty or allocated at the same size (motion_mut /
+        // storage_mut), so both unchecked reads are in bounds.
+        unsafe {
+            let flag = *self.flags.get_unchecked(idx);
+            let m = if self.motion.is_empty() {
+                NO_MOTION
+            } else {
+                *self.motion.get_unchecked(idx)
+            };
+            MotionCell::compose(flag, m)
+        }
+    }
+
     /// The motion cell covering luma sample `(x, y)`.
     ///
     /// # Panics
@@ -1250,7 +1267,7 @@ impl MotionField {
         {
             return MotionCell::compose(FLAG_INTRA, NO_MOTION);
         }
-        self.cell_index((by - self.origin_4) * self.cols_4 + (bx - self.origin_4x))
+        self.cell_index_unchecked((by - self.origin_4) * self.cols_4 + (bx - self.origin_4x))
     }
 
     /// Whether any cell is inter-coded (the field carries motion).
