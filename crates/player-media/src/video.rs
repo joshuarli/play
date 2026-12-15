@@ -701,45 +701,74 @@ impl Drop for VideoFrame {
     }
 }
 
+struct Rav1dState {
+    decoder: rav1d::rust_api::Decoder,
+    pending: Option<(Vec<u8>, Option<i64>)>,
+}
+
+struct Vp9State {
+    decoder: oxideav_vp9::Vp9SequenceDecoder,
+    ready: std::collections::VecDeque<(oxideav_vp9::Vp9DecodedFrame, Option<i64>)>,
+}
+
+struct H264State {
+    decoder: oxideav_h264::h264_decoder::H264CodecDecoder,
+    extradata: Vec<u8>,
+}
+
+struct HevcState {
+    decoder: oxideav_h265::sequence::SequenceDecoder,
+    params: Vec<u8>,
+    nal_len: usize,
+    buffer: std::collections::BTreeMap<(u32, i32), oxideav_h265::sequence::DecodedFrame>,
+    pts: Vec<i64>,
+    ready: std::collections::VecDeque<VideoFrame>,
+}
+
+struct Mpeg4State {
+    decoder: oxideav_mpeg4video::decoder::Mpeg4VideoDecoder,
+    ready: std::collections::VecDeque<VideoFrame>,
+    extradata: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+struct VtState {
+    decoder: Option<crate::vt::VtDecoder>,
+    extradata: Vec<u8>,
+    ten_bit: bool,
+    hevc: bool,
+    reorder: std::collections::BTreeMap<(i64, u64), crate::vt::VtOutput>,
+    ready: std::collections::VecDeque<VideoFrame>,
+    drained: bool,
+    seq: u64,
+}
+
+enum Decoder {
+    None,
+    #[cfg(any(feature = "test-oracle", target_os = "linux"))]
+    Lavc,
+    Rav1d(Rav1dState),
+    Vp9(Vp9State),
+    H264(H264State),
+    Hevc(HevcState),
+    Mpeg4(Mpeg4State),
+    Mjpeg {
+        ready: std::collections::VecDeque<VideoFrame>,
+    },
+    Png {
+        ready: std::collections::VecDeque<VideoFrame>,
+    },
+    #[cfg(target_os = "macos")]
+    Vt(VtState),
+}
+
 pub struct VideoSession {
     session: Option<MediaSession>,
     stream_index: usize,
+    #[allow(dead_code)]
     context: *mut AvCodecContext,
     wanted: *mut c_int,
-    rav1d: Option<rav1d::rust_api::Decoder>,
-    rav1d_pending: Option<(Vec<u8>, Option<i64>)>,
-    vp9: Option<oxideav_vp9::Vp9SequenceDecoder>,
-    h264: Option<oxideav_h264::h264_decoder::H264CodecDecoder>,
-    h264_extradata: Vec<u8>,
-    hevc: Option<oxideav_h265::sequence::SequenceDecoder>,
-    hevc_params: Vec<u8>,
-    hevc_nal_len: usize,
-    hevc_buffer: std::collections::BTreeMap<(u32, i32), oxideav_h265::sequence::DecodedFrame>,
-    hevc_pts: Vec<i64>,
-    hevc_ready: std::collections::VecDeque<VideoFrame>,
-    mjpeg_ready: std::collections::VecDeque<VideoFrame>,
-    mjpeg: bool,
-    mpeg4: Option<oxideav_mpeg4video::decoder::Mpeg4VideoDecoder>,
-    mpeg4_ready: std::collections::VecDeque<VideoFrame>,
-    mpeg4_extradata: Vec<u8>,
-    png: bool,
-    #[cfg(target_os = "macos")]
-    vt: Option<crate::vt::VtDecoder>,
-    #[cfg(target_os = "macos")]
-    vt_extradata: Vec<u8>,
-    #[cfg(target_os = "macos")]
-    vt_ten_bit: bool,
-    #[cfg(target_os = "macos")]
-    vt_hevc: bool,
-    #[cfg(target_os = "macos")]
-    vt_reorder: std::collections::BTreeMap<(i64, u64), crate::vt::VtOutput>,
-    #[cfg(target_os = "macos")]
-    vt_ready: std::collections::VecDeque<VideoFrame>,
-    #[cfg(target_os = "macos")]
-    vt_drained: bool,
-    #[cfg(target_os = "macos")]
-    vt_seq: u64,
-    vp9_ready: std::collections::VecDeque<(oxideav_vp9::Vp9DecodedFrame, Option<i64>)>,
+    decoder: Decoder,
     native_colorspace: c_int,
     native_color_range: c_int,
     time_base: (i32, i32),
@@ -953,40 +982,7 @@ impl VideoSession {
                 stream_index,
                 context: ptr::null_mut(),
                 wanted: ptr::null_mut(),
-                rav1d: None,
-                rav1d_pending: None,
-                vp9: None,
-                h264: None,
-                h264_extradata: Vec::new(),
-                hevc: None,
-                hevc_params: Vec::new(),
-                hevc_nal_len: 4,
-                hevc_buffer: std::collections::BTreeMap::new(),
-                hevc_pts: Vec::new(),
-                hevc_ready: std::collections::VecDeque::new(),
-                mjpeg_ready: std::collections::VecDeque::new(),
-                mpeg4: None,
-                mpeg4_ready: std::collections::VecDeque::new(),
-                mpeg4_extradata: Vec::new(),
-                mjpeg: false,
-                png: true,
-                #[cfg(target_os = "macos")]
-                vt: None,
-                #[cfg(target_os = "macos")]
-                vt_extradata: Vec::new(),
-                #[cfg(target_os = "macos")]
-                vt_ten_bit: false,
-                #[cfg(target_os = "macos")]
-                vt_hevc: false,
-                #[cfg(target_os = "macos")]
-                vt_reorder: std::collections::BTreeMap::new(),
-                #[cfg(target_os = "macos")]
-                vt_ready: std::collections::VecDeque::new(),
-                #[cfg(target_os = "macos")]
-                vt_drained: false,
-                #[cfg(target_os = "macos")]
-                vt_seq: 0,
-                vp9_ready: std::collections::VecDeque::new(),
+                decoder: Decoder::Png { ready: std::collections::VecDeque::new() },
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
@@ -999,40 +995,7 @@ impl VideoSession {
                 stream_index,
                 context: ptr::null_mut(),
                 wanted: ptr::null_mut(),
-                rav1d: None,
-                rav1d_pending: None,
-                vp9: None,
-                h264: None,
-                h264_extradata: Vec::new(),
-                hevc: None,
-                hevc_params: Vec::new(),
-                hevc_nal_len: 4,
-                hevc_buffer: std::collections::BTreeMap::new(),
-                hevc_pts: Vec::new(),
-                hevc_ready: std::collections::VecDeque::new(),
-                mjpeg_ready: std::collections::VecDeque::new(),
-                mpeg4: None,
-                mpeg4_ready: std::collections::VecDeque::new(),
-                mpeg4_extradata: Vec::new(),
-                mjpeg: true,
-                png: false,
-                #[cfg(target_os = "macos")]
-                vt: None,
-                #[cfg(target_os = "macos")]
-                vt_extradata: Vec::new(),
-                #[cfg(target_os = "macos")]
-                vt_ten_bit: false,
-                #[cfg(target_os = "macos")]
-                vt_hevc: false,
-                #[cfg(target_os = "macos")]
-                vt_reorder: std::collections::BTreeMap::new(),
-                #[cfg(target_os = "macos")]
-                vt_ready: std::collections::VecDeque::new(),
-                #[cfg(target_os = "macos")]
-                vt_drained: false,
-                #[cfg(target_os = "macos")]
-                vt_seq: 0,
-                vp9_ready: std::collections::VecDeque::new(),
+                decoder: Decoder::Mjpeg { ready: std::collections::VecDeque::new() },
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
@@ -1078,43 +1041,10 @@ impl VideoSession {
                     stream_index,
                     context: ptr::null_mut(),
                     wanted: ptr::null_mut(),
-                    rav1d: None,
-                    rav1d_pending: None,
-                    vp9: None,
-                    h264: None,
-                    h264_extradata: Vec::new(),
-                    hevc: Some(decoder),
-                    hevc_params: params,
-                    hevc_nal_len: nal_len,
-                    hevc_buffer: std::collections::BTreeMap::new(),
-                    hevc_pts: Vec::new(),
-                    hevc_ready: std::collections::VecDeque::new(),
-                    mjpeg_ready: std::collections::VecDeque::new(),
-                    mpeg4: None,
-                    mpeg4_ready: std::collections::VecDeque::new(),
-                    mpeg4_extradata: Vec::new(),
-                    mjpeg: false,
-                    png: false,
-                    vp9_ready: std::collections::VecDeque::new(),
+                    decoder: Decoder::Hevc(HevcState { decoder, params, nal_len, buffer: std::collections::BTreeMap::new(), pts: Vec::new(), ready: std::collections::VecDeque::new() }),
                     native_colorspace: info.color_space,
                     native_color_range: info.color_range,
                     time_base: info.time_base,
-                #[cfg(target_os = "macos")]
-                vt: None,
-                #[cfg(target_os = "macos")]
-                vt_extradata: Vec::new(),
-                #[cfg(target_os = "macos")]
-                vt_ten_bit: false,
-                        #[cfg(target_os = "macos")]
-                        vt_hevc: false,
-                        #[cfg(target_os = "macos")]
-                        vt_reorder: std::collections::BTreeMap::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_ready: std::collections::VecDeque::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_drained: false,
-                        #[cfg(target_os = "macos")]
-                        vt_seq: 0,
                 geometry,
                 });
             }
@@ -1127,43 +1057,10 @@ impl VideoSession {
                 stream_index,
                 context: ptr::null_mut(),
                 wanted: ptr::null_mut(),
-                rav1d: None,
-                rav1d_pending: None,
-                vp9: None,
-                h264: Some(decoder),
-                h264_extradata: info.extradata.clone(),
-                hevc: None,
-                hevc_params: Vec::new(),
-                hevc_nal_len: 4,
-                hevc_buffer: std::collections::BTreeMap::new(),
-                hevc_pts: Vec::new(),
-                hevc_ready: std::collections::VecDeque::new(),
-                mjpeg_ready: std::collections::VecDeque::new(),
-                mpeg4: None,
-                mpeg4_ready: std::collections::VecDeque::new(),
-                mpeg4_extradata: Vec::new(),
-                mjpeg: false,
-                png: false,
-                vp9_ready: std::collections::VecDeque::new(),
+                decoder: Decoder::H264(H264State { decoder, extradata: info.extradata.clone() }),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
-                #[cfg(target_os = "macos")]
-                vt: None,
-                #[cfg(target_os = "macos")]
-                vt_extradata: Vec::new(),
-                #[cfg(target_os = "macos")]
-                vt_ten_bit: false,
-                        #[cfg(target_os = "macos")]
-                        vt_hevc: false,
-                        #[cfg(target_os = "macos")]
-                        vt_reorder: std::collections::BTreeMap::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_ready: std::collections::VecDeque::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_drained: false,
-                        #[cfg(target_os = "macos")]
-                        vt_seq: 0,
                 geometry,
             });
         }
@@ -1173,43 +1070,10 @@ impl VideoSession {
                 stream_index,
                 context: ptr::null_mut(),
                 wanted: ptr::null_mut(),
-                rav1d: None,
-                rav1d_pending: None,
-                vp9: Some(oxideav_vp9::Vp9SequenceDecoder::new()),
-                h264: None,
-                h264_extradata: Vec::new(),
-                hevc: None,
-                hevc_params: Vec::new(),
-                hevc_nal_len: 4,
-                hevc_buffer: std::collections::BTreeMap::new(),
-                hevc_pts: Vec::new(),
-                hevc_ready: std::collections::VecDeque::new(),
-                mjpeg_ready: std::collections::VecDeque::new(),
-                mpeg4: None,
-                mpeg4_ready: std::collections::VecDeque::new(),
-                mpeg4_extradata: Vec::new(),
-                mjpeg: false,
-                png: false,
-                vp9_ready: std::collections::VecDeque::new(),
+                decoder: Decoder::Vp9(Vp9State { decoder: oxideav_vp9::Vp9SequenceDecoder::new(), ready: std::collections::VecDeque::new() }),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
-                #[cfg(target_os = "macos")]
-                vt: None,
-                #[cfg(target_os = "macos")]
-                vt_extradata: Vec::new(),
-                #[cfg(target_os = "macos")]
-                vt_ten_bit: false,
-                        #[cfg(target_os = "macos")]
-                        vt_hevc: false,
-                        #[cfg(target_os = "macos")]
-                        vt_reorder: std::collections::BTreeMap::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_ready: std::collections::VecDeque::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_drained: false,
-                        #[cfg(target_os = "macos")]
-                        vt_seq: 0,
                 geometry,
             });
         }
@@ -1219,43 +1083,10 @@ impl VideoSession {
                 stream_index,
                 context: ptr::null_mut(),
                 wanted: ptr::null_mut(),
-                rav1d: Some(rav1d_decoder()?),
-                rav1d_pending: None,
-                vp9: None,
-                h264: None,
-                h264_extradata: Vec::new(),
-                hevc: None,
-                hevc_params: Vec::new(),
-                hevc_nal_len: 4,
-                hevc_buffer: std::collections::BTreeMap::new(),
-                hevc_pts: Vec::new(),
-                hevc_ready: std::collections::VecDeque::new(),
-                mjpeg_ready: std::collections::VecDeque::new(),
-                mpeg4: None,
-                mpeg4_ready: std::collections::VecDeque::new(),
-                mpeg4_extradata: Vec::new(),
-                mjpeg: false,
-                png: false,
-                vp9_ready: std::collections::VecDeque::new(),
+                decoder: Decoder::Rav1d(Rav1dState { decoder: rav1d_decoder()?, pending: None }),
                 native_colorspace: 0,
                 native_color_range: 0,
                 time_base: info.time_base,
-                #[cfg(target_os = "macos")]
-                vt: None,
-                #[cfg(target_os = "macos")]
-                vt_extradata: Vec::new(),
-                #[cfg(target_os = "macos")]
-                vt_ten_bit: false,
-                        #[cfg(target_os = "macos")]
-                        vt_hevc: false,
-                        #[cfg(target_os = "macos")]
-                        vt_reorder: std::collections::BTreeMap::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_ready: std::collections::VecDeque::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_drained: false,
-                        #[cfg(target_os = "macos")]
-                        vt_seq: 0,
                 geometry,
             });
         }
@@ -1272,40 +1103,7 @@ impl VideoSession {
                 stream_index,
                 context: ptr::null_mut(),
                 wanted: ptr::null_mut(),
-                rav1d: None,
-                rav1d_pending: None,
-                vp9: None,
-                h264: None,
-                h264_extradata: Vec::new(),
-                hevc: None,
-                hevc_params: Vec::new(),
-                hevc_nal_len: 4,
-                hevc_buffer: std::collections::BTreeMap::new(),
-                hevc_pts: Vec::new(),
-                hevc_ready: std::collections::VecDeque::new(),
-                mjpeg_ready: std::collections::VecDeque::new(),
-                mjpeg: false,
-                mpeg4: Some(decoder),
-                mpeg4_ready: std::collections::VecDeque::new(),
-                mpeg4_extradata: info.extradata.clone(),
-                png: false,
-                #[cfg(target_os = "macos")]
-                vt: None,
-                #[cfg(target_os = "macos")]
-                vt_extradata: Vec::new(),
-                #[cfg(target_os = "macos")]
-                vt_ten_bit: false,
-                #[cfg(target_os = "macos")]
-                vt_hevc: false,
-                #[cfg(target_os = "macos")]
-                vt_reorder: std::collections::BTreeMap::new(),
-                #[cfg(target_os = "macos")]
-                vt_ready: std::collections::VecDeque::new(),
-                #[cfg(target_os = "macos")]
-                vt_drained: false,
-                #[cfg(target_os = "macos")]
-                vt_seq: 0,
-                vp9_ready: std::collections::VecDeque::new(),
+                decoder: Decoder::Mpeg4(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone() }),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
@@ -1321,36 +1119,7 @@ impl VideoSession {
                         stream_index,
                         context: ptr::null_mut(),
                         wanted: ptr::null_mut(),
-                        rav1d: None,
-                        rav1d_pending: None,
-                        vp9: None,
-                        h264: None,
-                        h264_extradata: Vec::new(),
-                        hevc: None,
-                        hevc_params: Vec::new(),
-                        hevc_nal_len: 4,
-                        hevc_buffer: std::collections::BTreeMap::new(),
-                        hevc_pts: Vec::new(),
-                        hevc_ready: std::collections::VecDeque::new(),
-                        mjpeg_ready: std::collections::VecDeque::new(),
-                        mpeg4: None,
-                        mpeg4_ready: std::collections::VecDeque::new(),
-                        mpeg4_extradata: Vec::new(),
-                        mjpeg: false,
-                        png: false,
-                        vt: Some(decoder),
-                        vt_extradata: info.extradata.clone(),
-                        vt_ten_bit: ten_bit,
-                        vt_hevc: is_hevc,
-                        #[cfg(target_os = "macos")]
-                        vt_reorder: std::collections::BTreeMap::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_ready: std::collections::VecDeque::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_drained: false,
-                        #[cfg(target_os = "macos")]
-                        vt_seq: 0,
-                        vp9_ready: std::collections::VecDeque::new(),
+                        decoder: Decoder::Vt(VtState { decoder: Some(decoder), extradata: info.extradata.clone(), ten_bit, hevc: is_hevc, reorder: std::collections::BTreeMap::new(), ready: std::collections::VecDeque::new(), drained: false, seq: 0 }),
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
                         time_base: info.time_base,
@@ -1395,43 +1164,10 @@ impl VideoSession {
             stream_index,
             context,
             wanted,
-            rav1d: None,
-            rav1d_pending: None,
-            vp9: None,
-            h264: None,
-            h264_extradata: Vec::new(),
-            hevc: None,
-            hevc_params: Vec::new(),
-            hevc_nal_len: 4,
-            hevc_buffer: std::collections::BTreeMap::new(),
-            hevc_pts: Vec::new(),
-            hevc_ready: std::collections::VecDeque::new(),
-            mjpeg_ready: std::collections::VecDeque::new(),
-            mpeg4: None,
-            mpeg4_ready: std::collections::VecDeque::new(),
-            mpeg4_extradata: Vec::new(),
-            mjpeg: false,
-            png: false,
-            vp9_ready: std::collections::VecDeque::new(),
+            decoder: Decoder::Lavc,
             native_colorspace: 0,
             native_color_range: 0,
             time_base: info.time_base,
-            #[cfg(target_os = "macos")]
-            vt: None,
-            #[cfg(target_os = "macos")]
-            vt_extradata: Vec::new(),
-            #[cfg(target_os = "macos")]
-            vt_ten_bit: false,
-                        #[cfg(target_os = "macos")]
-                        vt_hevc: false,
-                        #[cfg(target_os = "macos")]
-                        vt_reorder: std::collections::BTreeMap::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_ready: std::collections::VecDeque::new(),
-                        #[cfg(target_os = "macos")]
-                        vt_drained: false,
-                        #[cfg(target_os = "macos")]
-                        vt_seq: 0,
             geometry,
         })
         }
@@ -1500,15 +1236,13 @@ impl VideoSession {
     }
 
     pub fn negotiated_format(&self) -> c_int {
-        #[cfg(target_os = "macos")]
-        if self.vt.is_some() {
-            return AV_PIX_FMT_VIDEOTOOLBOX;
+        match &self.decoder {
+            #[cfg(target_os = "macos")]
+            Decoder::Vt(state) if state.decoder.is_some() => AV_PIX_FMT_VIDEOTOOLBOX,
+            #[cfg(any(feature = "test-oracle", target_os = "linux"))]
+            Decoder::Lavc => unsafe { (*self.context).pix_fmt },
+            _ => AV_PIX_FMT_NONE,
         }
-        if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() || self.mjpeg || self.png || self.mpeg4.is_some() {
-            return AV_PIX_FMT_NONE;
-        }
-        #[cfg(any(feature = "test-oracle", target_os = "linux"))] unsafe { (*self.context).pix_fmt }
-        #[cfg(not(any(feature = "test-oracle", target_os = "linux")))] AV_PIX_FMT_NONE
     }
 
     pub fn active_hardware(&self) -> HwRequest {
@@ -1533,7 +1267,7 @@ impl VideoSession {
         self.send_ticks(data, ticks)
     }
 
-    fn hevc_frame(&self, decoded: oxideav_h265::sequence::DecodedFrame, pts_ticks: Option<i64>) -> Result<VideoFrame, String> {
+    fn hevc_frame(decoded: oxideav_h265::sequence::DecodedFrame, pts_ticks: Option<i64>, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
         use oxideav_h265::picture::Plane;
         let picture = decoded.output_picture();
         let bit_depth = picture.bit_depth(Plane::Luma);
@@ -1574,33 +1308,35 @@ impl VideoSession {
             owned_height: i32::try_from(picture.height_luma()).unwrap_or(0),
             owned_format: format,
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
-            owned_colorspace: self.native_colorspace,
-            owned_color_range: self.native_color_range,
-            geometry: self.geometry,
+            owned_colorspace: colorspace,
+            owned_color_range: color_range,
+            geometry: geometry,
         })
     }
 
     fn hevc_emit_ready(&mut self) -> Result<(), String> {
-        while let Some((&key, _)) = self.hevc_buffer.iter().next() {
-            let depth = self
-                .hevc
-                .as_ref()
-                .and_then(|decoder| decoder.max_num_reorder_pics())
-                .map_or(0, |depth| depth as usize);
-            let drained_all = self.hevc_buffer.len() <= depth;
-            if drained_all && !self.hevc_pts.is_empty() {
-                // keep buffering until the reorder window is exceeded or drain
-                break;
+        let (colorspace, color_range, geometry) = (self.native_colorspace, self.native_color_range, self.geometry);
+        loop {
+            let (frame, pts) = {
+                let Decoder::Hevc(state) = &mut self.decoder else { return Ok(()) };
+                let Some((&key, _)) = state.buffer.iter().next() else { break };
+                let depth = state.decoder.max_num_reorder_pics().map_or(0, |depth| depth as usize);
+                if state.buffer.len() <= depth && !state.pts.is_empty() {
+                    break;
+                }
+                let Some(frame) = state.buffer.remove(&key) else { break };
+                let pts = if state.pts.is_empty() { None } else { Some(state.pts.remove(0)) };
+                (frame, pts)
+            };
+            let converted = Self::hevc_frame(frame, pts, colorspace, color_range, geometry)?;
+            if let Decoder::Hevc(state) = &mut self.decoder {
+                state.ready.push_back(converted);
             }
-            let Some(frame) = self.hevc_buffer.remove(&key) else { break };
-            let pts = if self.hevc_pts.is_empty() { None } else { Some(self.hevc_pts.remove(0)) };
-            let converted = self.hevc_frame(frame, pts)?;
-            self.hevc_ready.push_back(converted);
         }
         Ok(())
     }
 
-    fn mjpeg_frame(&self, image: oxideav_mjpeg::JpegImage, pts_ticks: Option<i64>) -> Result<VideoFrame, String> {
+    fn mjpeg_frame(image: oxideav_mjpeg::JpegImage, pts_ticks: Option<i64>, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
         use oxideav_mjpeg::MjpegPixelFormat;
         let format = match image.format {
             MjpegPixelFormat::YuvJ420P => AV_PIX_FMT_YUVJ420P,
@@ -1632,7 +1368,7 @@ impl VideoSession {
             MjpegPixelFormat::YuvJ420P | MjpegPixelFormat::YuvJ422P | MjpegPixelFormat::YuvJ444P => {
                 (i32::from(image.color.matrix), AVCOL_RANGE_JPEG)
             }
-            _ => (self.native_colorspace, self.native_color_range),
+            _ => (colorspace, color_range),
         };
         Ok(VideoFrame {
             frame: ptr::null_mut(),
@@ -1649,11 +1385,11 @@ impl VideoSession {
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
-            geometry: self.geometry,
+            geometry: geometry,
         })
     }
 
-    fn png_frame(&self, image: oxideav_png::RgbaImage, pts_ticks: Option<i64>) -> Result<VideoFrame, String> {
+    fn png_frame(image: oxideav_png::RgbaImage, pts_ticks: Option<i64>, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
         let width = i32::try_from(image.width).unwrap_or(0);
         let height = i32::try_from(image.height).unwrap_or(0);
         if image.data.len() != (width.max(0) as usize) * (height.max(0) as usize) * 4 {
@@ -1672,13 +1408,13 @@ impl VideoSession {
             owned_height: height,
             owned_format: AV_PIX_FMT_RGBA,
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
-            owned_colorspace: self.native_colorspace,
-            owned_color_range: self.native_color_range,
-            geometry: self.geometry,
+            owned_colorspace: colorspace,
+            owned_color_range: color_range,
+            geometry: geometry,
         })
     }
 
-    fn mpeg4_frame(&self, decoded: oxideav_mpeg4video::framestore::DecodedFrame) -> Result<VideoFrame, String> {
+    fn mpeg4_frame(decoded: oxideav_mpeg4video::framestore::DecodedFrame, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
         if decoded.bits_per_pixel() != 8 {
             return Err(format!("unsupported MPEG-4 bit depth {}", decoded.bits_per_pixel()));
         }
@@ -1697,42 +1433,67 @@ impl VideoSession {
             owned_height: height,
             owned_format: AV_PIX_FMT_YUV420P,
             owned_pts: decoded.pts().unwrap_or(AV_NOPTS_VALUE),
-            owned_colorspace: self.native_colorspace,
-            owned_color_range: self.native_color_range,
-            geometry: self.geometry,
+            owned_colorspace: colorspace,
+            owned_color_range: color_range,
+            geometry: geometry,
         })
     }
 
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
-        if self.mpeg4.is_some() {
+        if matches!(self.decoder, Decoder::Mpeg4(_)) {
             let frames = {
-                let Some(decoder) = self.mpeg4.as_mut() else {
+                let Decoder::Mpeg4(state) = &mut self.decoder else {
                     return Err("mpeg4 session missing decoder".to_string());
                 };
-                decoder
+                state
+                    .decoder
                     .decode_with_pts(data, pts_ticks)
                     .map_err(|error| format!("mpeg4 decode failed: {error}"))?
             };
+            let mut converted = Vec::new();
             for frame in frames {
-                let converted = self.mpeg4_frame(frame)?;
-                self.mpeg4_ready.push_back(converted);
+                converted.push(Self::mpeg4_frame(
+                    frame,
+                    self.native_colorspace,
+                    self.native_color_range,
+                    self.geometry,
+                )?);
+            }
+            if let Decoder::Mpeg4(state) = &mut self.decoder {
+                state.ready.extend(converted);
             }
             return Ok(true);
         }
-        if self.png {
+        if matches!(self.decoder, Decoder::Png { .. }) {
             let image = oxideav_png::decode_rgba8(data).map_err(|error| format!("png decode failed: {error}"))?;
-            let frame = self.png_frame(image, pts_ticks)?;
-            self.mjpeg_ready.push_back(frame);
+            let frame = Self::png_frame(
+                image,
+                pts_ticks,
+                self.native_colorspace,
+                self.native_color_range,
+                self.geometry,
+            )?;
+            if let Decoder::Png { ready } = &mut self.decoder {
+                ready.push_back(frame);
+            }
             return Ok(true);
         }
-        if self.mjpeg {
+        if matches!(self.decoder, Decoder::Mjpeg { .. }) {
             let image = oxideav_mjpeg::decode(data).map_err(|error| format!("mjpeg decode failed: {error}"))?;
-            let frame = self.mjpeg_frame(image, pts_ticks)?;
-            self.mjpeg_ready.push_back(frame);
+            let frame = Self::mjpeg_frame(
+                image,
+                pts_ticks,
+                self.native_colorspace,
+                self.native_color_range,
+                self.geometry,
+            )?;
+            if let Decoder::Mjpeg { ready } = &mut self.decoder {
+                ready.push_back(frame);
+            }
             return Ok(true);
         }
         #[cfg(target_os = "macos")]
-        if self.vt.is_some() {
+        if matches!(self.decoder, Decoder::Vt(_)) {
             let seconds = pts_ticks.map(|ticks| {
                 if self.time_base.1 == 0 {
                     0.0
@@ -1740,86 +1501,91 @@ impl VideoSession {
                     ticks as f64 * self.time_base.0 as f64 / self.time_base.1 as f64
                 }
             });
-            let Some(decoder) = self.vt.as_mut() else {
-                return Err("vt session missing decoder".to_string());
-            };
-            decoder.send(data, seconds)?;
+            {
+                let Decoder::Vt(state) = &mut self.decoder else {
+                    return Err("vt session missing decoder".to_string());
+                };
+                let Some(decoder) = state.decoder.as_mut() else {
+                    return Err("vt session missing decoder".to_string());
+                };
+                decoder.send(data, seconds)?;
+            }
             self.vt_pull()?;
             return Ok(true);
         }
-        if self.hevc.is_some() {
-            if let Some(pts) = pts_ticks {
-                let at = self.hevc_pts.partition_point(|&value| value < pts);
-                self.hevc_pts.insert(at, pts);
-            }
-            let annexb = hevc_annexb(data, self.hevc_nal_len);
+        if matches!(self.decoder, Decoder::Hevc(_)) {
             let taken = {
-                let Some(decoder) = self.hevc.as_mut() else {
+                let Decoder::Hevc(state) = &mut self.decoder else {
                     return Err("hevc session missing decoder".to_string());
                 };
-                decoder
+                if let Some(pts) = pts_ticks {
+                    let at = state.pts.partition_point(|&value| value < pts);
+                    state.pts.insert(at, pts);
+                }
+                let annexb = hevc_annexb(data, state.nal_len);
+                state
+                    .decoder
                     .push_annexb(&annexb)
                     .map_err(|error| format!("hevc decode failed: {error}"))?;
-                decoder.take_decoded()
+                state.decoder.take_decoded()
             };
-            for frame in taken.into_iter().filter(|frame| frame.output) {
-                self.hevc_buffer.insert((frame.cvs_index, frame.poc), frame);
+            if let Decoder::Hevc(state) = &mut self.decoder {
+                for frame in taken.into_iter().filter(|frame| frame.output) {
+                    state.buffer.insert((frame.cvs_index, frame.poc), frame);
+                }
             }
             self.hevc_emit_ready()?;
             return Ok(true);
         }
-        if self.h264.is_some() {
+        if matches!(self.decoder, Decoder::H264(_)) {
             use oxideav_h264::oxideav_core::{Decoder as _, Packet, TimeBase};
             let time_base = TimeBase::new(i64::from(self.time_base.0), i64::from(self.time_base.1));
             let mut packet = Packet::new(0, time_base, data.to_vec());
             packet.pts = pts_ticks;
             packet.dts = pts_ticks;
-            let Some(decoder) = self.h264.as_mut() else {
+            let Decoder::H264(state) = &mut self.decoder else {
                 return Err("h264 session missing decoder".to_string());
             };
-            return match decoder.send_packet(&packet) {
+            return match state.decoder.send_packet(&packet) {
                 Ok(()) => Ok(true),
                 Err(error) if error.is_starved() || error.is_need_more() => Ok(false),
                 Err(error) => Err(format!("h264 send failed: {error}")),
             };
         }
-        if self.vp9.is_some() {
+        if matches!(self.decoder, Decoder::Vp9(_)) {
             for part in oxideav_vp9::split_superframe(data) {
-                let Some(decoder) = self.vp9.as_mut() else {
+                let Decoder::Vp9(state) = &mut self.decoder else {
                     return Err("vp9 session missing decoder".to_string());
                 };
-                match decoder.push_frame(part) {
-                    Ok(Some(frame)) => self.vp9_ready.push_back((frame, pts_ticks)),
+                match state.decoder.push_frame(part) {
+                    Ok(Some(frame)) => state.ready.push_back((frame, pts_ticks)),
                     Ok(None) => {}
                     Err(error) => return Err(format!("vp9 decode failed: {error}")),
                 }
             }
             return Ok(true);
         }
-        if self.rav1d.is_some() {
-            if self.rav1d_pending.is_some() {
-                let Some(decoder) = self.rav1d.as_mut() else {
-                    return Err("rav1d session missing decoder".to_string());
-                };
-                match decoder.send_pending_data() {
+        if matches!(self.decoder, Decoder::Rav1d(_)) {
+            let Decoder::Rav1d(state) = &mut self.decoder else {
+                return Err("rav1d session missing decoder".to_string());
+            };
+            if state.pending.is_some() {
+                match state.decoder.send_pending_data() {
                     Ok(()) => {}
                     Err(rav1d::Rav1dError::TryAgain) => return Ok(false),
                     Err(error) => return Err(format!("rav1d send failed: {error}")),
                 }
-                let Some((pending_data, pending_pts)) = self.rav1d_pending.take() else {
+                let Some((pending_data, pending_pts)) = state.pending.take() else {
                     return Err("rav1d pending packet missing".to_string());
                 };
                 if pending_data == data && pending_pts == pts_ticks {
                     return Ok(true);
                 }
             }
-            let Some(decoder) = self.rav1d.as_mut() else {
-                return Err("rav1d session missing decoder".to_string());
-            };
-            return match decoder.send_data(Box::from(data), None, pts_ticks, None) {
+            return match state.decoder.send_data(Box::from(data), None, pts_ticks, None) {
                 Ok(()) => Ok(true),
                 Err(rav1d::Rav1dError::TryAgain) => {
-                    self.rav1d_pending = Some((data.to_vec(), pts_ticks));
+                    state.pending = Some((data.to_vec(), pts_ticks));
                     Ok(false)
                 }
                 Err(error) => Err(format!("rav1d send failed: {error}")),
@@ -1870,7 +1636,7 @@ impl VideoSession {
         Err("no decoder configured".to_string())
     }
 
-    fn rav1d_frame(&self, picture: rav1d::rust_api::Picture) -> Result<VideoFrame, String> {
+    fn rav1d_frame(picture: rav1d::rust_api::Picture, geometry: VideoGeometry) -> Result<VideoFrame, String> {
         use rav1d::rust_api::PixelLayout;
         let format = match (
             picture.pixel_layout(),
@@ -1903,11 +1669,11 @@ impl VideoSession {
             owned_colorspace: picture.matrix_coefficients() as c_int,
             owned_color_range: color_range,
             rav1d: Some(picture),
-            geometry: self.geometry,
+            geometry: geometry,
         })
     }
 
-    fn vp9_frame(&self, decoded: oxideav_vp9::Vp9DecodedFrame, pts_ticks: Option<i64>) -> Result<VideoFrame, String> {
+    fn vp9_frame(decoded: oxideav_vp9::Vp9DecodedFrame, pts_ticks: Option<i64>, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
         let format = vp9_format(&decoded)?;
         let pack = |samples: &[u16]| -> Vec<u8> {
             if decoded.bit_depth == 8 {
@@ -1933,16 +1699,13 @@ impl VideoSession {
             owned_height: i32::try_from(decoded.height).unwrap_or(0),
             owned_format: format,
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
-            owned_colorspace: self.native_colorspace,
-            owned_color_range: self.native_color_range,
-            geometry: self.geometry,
+            owned_colorspace: colorspace,
+            owned_color_range: color_range,
+            geometry: geometry,
         })
     }
 
-    fn h264_frame(&self, frame: oxideav_h264::oxideav_core::VideoFrame) -> Result<VideoFrame, String> {
-        let Some(decoder) = self.h264.as_ref() else {
-            return Err("h264 session missing decoder".to_string());
-        };
+    fn h264_frame(decoder: &oxideav_h264::h264_decoder::H264CodecDecoder, frame: oxideav_h264::oxideav_core::VideoFrame, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
         let sps = decoder.active_sps().ok_or("h264 frame without active SPS")?;
         let (width, height) = sps.cropped_dimensions();
         let bit_depth = sps.bit_depth_luma_minus8 + 8;
@@ -1985,49 +1748,62 @@ impl VideoSession {
             owned_height: height,
             owned_format: format,
             owned_pts: frame.pts.unwrap_or(AV_NOPTS_VALUE),
-            owned_colorspace: self.native_colorspace,
-            owned_color_range: self.native_color_range,
-            geometry: self.geometry,
+            owned_colorspace: colorspace,
+            owned_color_range: color_range,
+            geometry: geometry,
         })
     }
 
     #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")]
     fn vt_pull(&mut self) -> Result<(), String> {
+        let time_base = self.time_base;
         loop {
-            let output = {
-                let Some(decoder) = self.vt.as_mut() else {
-                    return Err("vt session missing decoder".to_string());
-                };
-                decoder.receive()?
+            let Decoder::Vt(state) = &mut self.decoder else {
+                return Err("vt session missing decoder".to_string());
             };
-            let Some(output) = output else { break };
+            let Some(decoder) = state.decoder.as_mut() else {
+                return Err("vt session missing decoder".to_string());
+            };
+            let Some(output) = decoder.receive()? else { break };
             let ticks = output.pts_seconds.map_or(AV_NOPTS_VALUE, |seconds| {
-                if self.time_base.0 == 0 {
+                if time_base.0 == 0 {
                     AV_NOPTS_VALUE
                 } else {
-                    (seconds * self.time_base.1 as f64 / self.time_base.0 as f64).round() as i64
+                    (seconds * time_base.1 as f64 / time_base.0 as f64).round() as i64
                 }
             });
-            let seq = self.vt_seq;
-            self.vt_seq += 1;
-            self.vt_reorder.insert((ticks, seq), output);
+            let seq = state.seq;
+            state.seq += 1;
+            state.reorder.insert((ticks, seq), output);
         }
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     fn vt_emit_ready(&mut self, flush_all: bool) -> Result<(), String> {
-        while !self.vt_reorder.is_empty() && (flush_all || self.vt_drained || self.vt_reorder.len() > 16) {
-            let Some((&key, _)) = self.vt_reorder.iter().next() else { break };
-            let Some(output) = self.vt_reorder.remove(&key) else { break };
-            let frame = self.vt_frame(output)?;
-            self.vt_ready.push_back(frame);
+        let (time_base, colorspace, color_range, geometry) =
+            (self.time_base, self.native_colorspace, self.native_color_range, self.geometry);
+        loop {
+            let output = {
+                let Decoder::Vt(state) = &mut self.decoder else { return Ok(()) };
+                if state.reorder.is_empty() || !(flush_all || state.drained || state.reorder.len() > 16) {
+                    break;
+                }
+                let Some((&key, _)) = state.reorder.iter().next() else { break };
+                let Some(output) = state.reorder.remove(&key) else { break };
+                output
+            };
+            let frame = Self::vt_frame(output, time_base, colorspace, color_range, geometry)?;
+            if let Decoder::Vt(state) = &mut self.decoder {
+                state.ready.push_back(frame);
+            }
         }
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn vt_frame(&self, output: crate::vt::VtOutput) -> Result<VideoFrame, String> {
+    fn vt_frame(output: crate::vt::VtOutput, time_base: (i32, i32), colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
         let buffer = output.buffer;
         let format = match crate::vt::pixel_format_type(buffer) {
             n if n == u32::from_be_bytes(*b"420v") || n == u32::from_be_bytes(*b"420f") => AV_PIX_FMT_NV12,
@@ -2038,10 +1814,10 @@ impl VideoSession {
             }
         };
         let pts = output.pts_seconds.map(|seconds| {
-            if self.time_base.0 == 0 {
+            if time_base.0 == 0 {
                 AV_NOPTS_VALUE
             } else {
-                (seconds * self.time_base.1 as f64 / self.time_base.0 as f64).round() as i64
+                (seconds * time_base.1 as f64 / time_base.0 as f64).round() as i64
             }
         });
         Ok(VideoFrame {
@@ -2053,54 +1829,62 @@ impl VideoSession {
             owned_height: i32::try_from(crate::vt::buffer_height(buffer)).unwrap_or(0),
             owned_format: format,
             owned_pts: pts.unwrap_or(AV_NOPTS_VALUE),
-            owned_colorspace: self.native_colorspace,
-            owned_color_range: self.native_color_range,
-            geometry: self.geometry,
+            owned_colorspace: colorspace,
+            owned_color_range: color_range,
+            geometry: geometry,
         })
     }
 
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
-        if self.mpeg4.is_some() {
-            return Ok(self.mpeg4_ready.pop_front());
+        if let Decoder::Mpeg4(state) = &mut self.decoder {
+            return Ok(state.ready.pop_front());
         }
-        if self.mjpeg || self.png {
-            return Ok(self.mjpeg_ready.pop_front());
+        if let Decoder::Mjpeg { ready } | Decoder::Png { ready } = &mut self.decoder {
+            return Ok(ready.pop_front());
         }
         #[cfg(target_os = "macos")]
-        if self.vt.is_some() {
+        if matches!(self.decoder, Decoder::Vt(_)) {
             self.vt_pull()?;
             self.vt_emit_ready(false)?;
-            return Ok(self.vt_ready.pop_front());
+            if let Decoder::Vt(state) = &mut self.decoder {
+                return Ok(state.ready.pop_front());
+            }
         }
-        if self.hevc.is_some() {
-            return Ok(self.hevc_ready.pop_front());
+        if let Decoder::Hevc(state) = &mut self.decoder {
+            return Ok(state.ready.pop_front());
         }
-        if self.h264.is_some() {
+        if let Decoder::H264(state) = &mut self.decoder {
             use oxideav_h264::oxideav_core::{Decoder as _, Frame};
             loop {
-                let Some(decoder) = self.h264.as_mut() else {
-                    return Err("h264 session missing decoder".to_string());
-                };
-                return match decoder.receive_frame() {
-                    Ok(Frame::Video(frame)) => Ok(Some(self.h264_frame(frame)?)),
+                return match state.decoder.receive_frame() {
+                    Ok(Frame::Video(frame)) => Ok(Some(Self::h264_frame(
+                        &state.decoder,
+                        frame,
+                        self.native_colorspace,
+                        self.native_color_range,
+                        self.geometry,
+                    )?)),
                     Ok(_) => continue,
                     Err(error) if error.is_eof() || error.is_starved() || error.is_need_more() => Ok(None),
                     Err(error) => Err(format!("h264 receive failed: {error}")),
                 };
             }
         }
-        if self.vp9.is_some() {
-            return match self.vp9_ready.pop_front() {
-                Some((decoded, pts_ticks)) => Ok(Some(self.vp9_frame(decoded, pts_ticks)?)),
+        if let Decoder::Vp9(state) = &mut self.decoder {
+            return match state.ready.pop_front() {
+                Some((decoded, pts_ticks)) => Ok(Some(Self::vp9_frame(
+                    decoded,
+                    pts_ticks,
+                    self.native_colorspace,
+                    self.native_color_range,
+                    self.geometry,
+                )?)),
                 None => Ok(None),
             };
         }
-        if self.rav1d.is_some() {
-            let Some(decoder) = self.rav1d.as_mut() else {
-                return Err("rav1d session missing decoder".to_string());
-            };
-            return match decoder.get_picture() {
-                Ok(picture) => Ok(Some(self.rav1d_frame(picture)?)),
+        if let Decoder::Rav1d(state) = &mut self.decoder {
+            return match state.decoder.get_picture() {
+                Ok(picture) => Ok(Some(Self::rav1d_frame(picture, self.geometry)?)),
                 Err(rav1d::Rav1dError::TryAgain) => Ok(None),
                 Err(error) => Err(format!("rav1d receive failed: {error}")),
             };
@@ -2153,62 +1937,74 @@ impl VideoSession {
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
-        if self.mpeg4.is_some() {
+        if matches!(self.decoder, Decoder::Mpeg4(_)) {
             let frames = {
-                let Some(decoder) = self.mpeg4.as_mut() else {
+                let Decoder::Mpeg4(state) = &mut self.decoder else {
                     return Err("mpeg4 session missing decoder".to_string());
                 };
-                decoder.flush()
+                state.decoder.flush()
             };
+            let mut converted = Vec::new();
             for frame in frames {
-                let converted = self.mpeg4_frame(frame)?;
-                self.mpeg4_ready.push_back(converted);
+                converted.push(Self::mpeg4_frame(
+                    frame,
+                    self.native_colorspace,
+                    self.native_color_range,
+                    self.geometry,
+                )?);
+            }
+            if let Decoder::Mpeg4(state) = &mut self.decoder {
+                state.ready.extend(converted);
             }
             return Ok(());
         }
-        if self.mjpeg || self.png {
+        if matches!(self.decoder, Decoder::Mjpeg { .. } | Decoder::Png { .. }) {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        if self.vt.is_some() {
+        if matches!(self.decoder, Decoder::Vt(_)) {
             {
-                let Some(decoder) = self.vt.as_mut() else {
+                let Decoder::Vt(state) = &mut self.decoder else {
+                    return Err("vt session missing decoder".to_string());
+                };
+                let Some(decoder) = state.decoder.as_mut() else {
                     return Err("vt session missing decoder".to_string());
                 };
                 decoder.drain()?;
+                state.drained = true;
             }
-            self.vt_drained = true;
             self.vt_pull()?;
             self.vt_emit_ready(true)?;
             return Ok(());
         }
-        if self.hevc.is_some() {
+        if matches!(self.decoder, Decoder::Hevc(_)) {
             let taken = {
-                let Some(decoder) = self.hevc.as_mut() else {
+                let Decoder::Hevc(state) = &mut self.decoder else {
                     return Err("hevc session missing decoder".to_string());
                 };
-                decoder.flush().map_err(|error| format!("hevc drain failed: {error}"))?;
-                decoder.take_decoded()
+                state.decoder.flush().map_err(|error| format!("hevc drain failed: {error}"))?;
+                state.decoder.take_decoded()
             };
-            for frame in taken.into_iter().filter(|frame| frame.output) {
-                self.hevc_buffer.insert((frame.cvs_index, frame.poc), frame);
-            }
-            while let Some((&key, _)) = self.hevc_buffer.iter().next() {
-                let Some(frame) = self.hevc_buffer.remove(&key) else { break };
-                let pts = if self.hevc_pts.is_empty() { None } else { Some(self.hevc_pts.remove(0)) };
-                let converted = self.hevc_frame(frame, pts)?;
-                self.hevc_ready.push_back(converted);
+            let (colorspace, color_range, geometry) =
+                (self.native_colorspace, self.native_color_range, self.geometry);
+            if let Decoder::Hevc(state) = &mut self.decoder {
+                for frame in taken.into_iter().filter(|frame| frame.output) {
+                    state.buffer.insert((frame.cvs_index, frame.poc), frame);
+                }
+                while let Some((&key, _)) = state.buffer.iter().next() {
+                    let Some(frame) = state.buffer.remove(&key) else { break };
+                    let pts = if state.pts.is_empty() { None } else { Some(state.pts.remove(0)) };
+                    let converted = Self::hevc_frame(frame, pts, colorspace, color_range, geometry)?;
+                    state.ready.push_back(converted);
+                }
             }
             return Ok(());
         }
-        if let Some(decoder) = &mut self.h264 {
+        if let Decoder::H264(state) = &mut self.decoder {
             use oxideav_h264::oxideav_core::Decoder as _;
-            return decoder.flush().map_err(|error| format!("h264 drain failed: {error}"));
+            return state.decoder.flush().map_err(|error| format!("h264 drain failed: {error}"));
         }
-        if self.vp9.is_some() {
-            return Ok(());
-        }
-        if self.rav1d.is_some() {
+        if matches!(self.decoder, Decoder::Vp9(_) | Decoder::Rav1d(_)) {
             return Ok(());
         }
         #[cfg(any(feature = "test-oracle", target_os = "linux"))]
@@ -2226,95 +2022,118 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
-        if self.mpeg4.is_some() {
+        if let Decoder::Mpeg4(state) = &mut self.decoder {
             let mut decoder = oxideav_mpeg4video::decoder::Mpeg4VideoDecoder::with_options(
                 oxideav_mpeg4video::DecodeOptions::ecosystem(),
             );
             decoder.set_threads(thread_count() as usize);
-            if !self.mpeg4_extradata.is_empty() {
-                let _ = decoder.decode(&self.mpeg4_extradata.clone());
+            if !state.extradata.is_empty() {
+                let _ = decoder.decode(&state.extradata.clone());
             }
-            self.mpeg4 = Some(decoder);
-            self.mpeg4_ready.clear();
+            state.decoder = decoder;
+            state.ready.clear();
             return Ok(());
         }
-        if self.mjpeg || self.png {
-            self.mjpeg_ready.clear();
+        if let Decoder::Mjpeg { ready } | Decoder::Png { ready } = &mut self.decoder {
+            ready.clear();
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        if self.vt.is_some() {
-            let recreated = if self.vt_hevc {
-                crate::vt::VtDecoder::new_hevc(&self.vt_extradata.clone(), self.vt_ten_bit)
-            } else {
-                crate::vt::VtDecoder::new(&self.vt_extradata.clone(), self.vt_ten_bit)
-            };
-            match recreated {
-                Ok(fresh) if !self.vt_extradata.is_empty() => self.vt = Some(fresh),
-                result => {
-                    self.vt = None;
-                    self.vt_reorder.clear();
-                    self.vt_ready.clear();
-                    self.vt_drained = false;
-                    self.vt_seq = 0;
-                    return Err(format!("videotoolbox reset failed: {:?}", result.err()));
+        if matches!(self.decoder, Decoder::Vt(_)) {
+            let recreated = {
+                let Decoder::Vt(state) = &self.decoder else {
+                    return Err("no decoder configured".to_string());
+                };
+                if state.hevc {
+                    crate::vt::VtDecoder::new_hevc(&state.extradata, state.ten_bit)
+                } else {
+                    crate::vt::VtDecoder::new(&state.extradata, state.ten_bit)
                 }
-            }
-            self.vt_reorder.clear();
-            self.vt_ready.clear();
-            self.vt_drained = false;
-            self.vt_seq = 0;
-            return Ok(());
+            };
+            return match recreated {
+                Ok(fresh) => {
+                    if let Decoder::Vt(state) = &mut self.decoder {
+                        state.decoder = Some(fresh);
+                        state.reorder.clear();
+                        state.ready.clear();
+                        state.drained = false;
+                        state.seq = 0;
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    self.decoder = Decoder::None;
+                    Err(format!("videotoolbox reset failed: {error}"))
+                }
+            };
         }
-        if self.hevc.is_some() {
+        if matches!(self.decoder, Decoder::Hevc(_)) {
+            let params = match &self.decoder {
+                Decoder::Hevc(state) => state.params.clone(),
+                _ => Vec::new(),
+            };
             let mut decoder = oxideav_h265::sequence::SequenceDecoder::new();
             decoder.set_threads(thread_count() as usize);
-            if decoder.push_annexb(&self.hevc_params.clone()).is_ok() {
-                self.hevc = Some(decoder);
-            } else {
-                self.hevc = None;
-                self.hevc_buffer.clear();
-                self.hevc_pts.clear();
-                self.hevc_ready.clear();
-                return Err("hevc reset failed: parameter sets rejected".to_string());
-            }
-            self.hevc_buffer.clear();
-            self.hevc_pts.clear();
-            self.hevc_ready.clear();
-            return Ok(());
-        }
-        if self.h264.is_some() {
-            match h264_decoder(&self.h264_extradata.clone()) {
-                Ok(fresh) => self.h264 = Some(fresh),
-                Err(error) => {
-                    self.h264 = None;
-                    return Err(format!("h264 reset failed: {error}"));
+            if decoder.push_annexb(&params).is_ok() {
+                if let Decoder::Hevc(state) = &mut self.decoder {
+                    state.decoder = decoder;
+                    state.buffer.clear();
+                    state.pts.clear();
+                    state.ready.clear();
                 }
+                return Ok(());
             }
-            return Ok(());
+            self.decoder = Decoder::None;
+            return Err("hevc reset failed: parameter sets rejected".to_string());
         }
-        if self.vp9.is_some() {
-            self.vp9 = Some(oxideav_vp9::Vp9SequenceDecoder::new());
-            self.vp9_ready.clear();
-            return Ok(());
-        }
-        if self.rav1d.is_some() {
-            match rav1d_decoder() {
-                Ok(fresh) => self.rav1d = Some(fresh),
-                Err(error) => {
-                    self.rav1d = None;
-                    self.rav1d_pending = None;
-                    return Err(format!("rav1d reset failed: {error}"));
+        if matches!(self.decoder, Decoder::H264(_)) {
+            let extradata = match &self.decoder {
+                Decoder::H264(state) => state.extradata.clone(),
+                _ => Vec::new(),
+            };
+            return match h264_decoder(&extradata) {
+                Ok(fresh) => {
+                    if let Decoder::H264(state) = &mut self.decoder {
+                        state.decoder = fresh;
+                    }
+                    Ok(())
                 }
-            }
-            self.rav1d_pending = None;
+                Err(error) => {
+                    self.decoder = Decoder::None;
+                    Err(format!("h264 reset failed: {error}"))
+                }
+            };
+        }
+        if let Decoder::Vp9(state) = &mut self.decoder {
+            state.decoder = oxideav_vp9::Vp9SequenceDecoder::new();
+            state.ready.clear();
             return Ok(());
         }
-        if self.context.is_null() {
-            return Err("no decoder configured".to_string());
+        if matches!(self.decoder, Decoder::Rav1d(_)) {
+            return match rav1d_decoder() {
+                Ok(fresh) => {
+                    if let Decoder::Rav1d(state) = &mut self.decoder {
+                        state.decoder = fresh;
+                        state.pending = None;
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    self.decoder = Decoder::None;
+                    Err(format!("rav1d reset failed: {error}"))
+                }
+            };
         }
-        #[cfg(any(feature = "test-oracle", target_os = "linux"))] unsafe { avcodec_flush_buffers(self.context) };
-        Ok(())
+        #[cfg(any(feature = "test-oracle", target_os = "linux"))]
+        if matches!(self.decoder, Decoder::Lavc) {
+            if self.context.is_null() {
+                return Err("no decoder configured".to_string());
+            }
+            // SAFETY: the context is live.
+            unsafe { avcodec_flush_buffers(self.context) };
+            return Ok(());
+        }
+        Err("no decoder configured".to_string())
     }
 
     pub fn seek_seconds(&mut self, seconds: f64) -> Result<(), String> {
