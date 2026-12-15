@@ -746,7 +746,10 @@ struct VtState {
 enum Decoder {
     None,
     #[cfg(any(feature = "test-oracle", target_os = "linux"))]
-    Lavc,
+    Lavc {
+        context: *mut AvCodecContext,
+        wanted: *mut c_int,
+    },
     Rav1d(Rav1dState),
     Vp9(Vp9State),
     H264(H264State),
@@ -765,9 +768,6 @@ enum Decoder {
 pub struct VideoSession {
     session: Option<MediaSession>,
     stream_index: usize,
-    #[allow(dead_code)]
-    context: *mut AvCodecContext,
-    wanted: *mut c_int,
     decoder: Decoder,
     native_colorspace: c_int,
     native_color_range: c_int,
@@ -993,8 +993,6 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                context: ptr::null_mut(),
-                wanted: ptr::null_mut(),
                 decoder: Decoder::Png { ready: std::collections::VecDeque::new() },
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
@@ -1006,8 +1004,6 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                context: ptr::null_mut(),
-                wanted: ptr::null_mut(),
                 decoder: Decoder::Mjpeg { ready: std::collections::VecDeque::new() },
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
@@ -1052,8 +1048,6 @@ impl VideoSession {
                 return Ok(VideoSession {
                     session,
                     stream_index,
-                    context: ptr::null_mut(),
-                    wanted: ptr::null_mut(),
                     decoder: Decoder::Hevc(HevcState { decoder, params, nal_len, buffer: std::collections::BTreeMap::new(), ready: std::collections::VecDeque::new() }),
                     native_colorspace: info.color_space,
                     native_color_range: info.color_range,
@@ -1068,8 +1062,6 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                context: ptr::null_mut(),
-                wanted: ptr::null_mut(),
                 decoder: Decoder::H264(H264State { decoder, extradata: info.extradata.clone() }),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
@@ -1081,8 +1073,6 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                context: ptr::null_mut(),
-                wanted: ptr::null_mut(),
                 decoder: Decoder::Vp9(Vp9State { decoder: oxideav_vp9::Vp9SequenceDecoder::new(), ready: std::collections::VecDeque::new() }),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
@@ -1094,8 +1084,6 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                context: ptr::null_mut(),
-                wanted: ptr::null_mut(),
                 decoder: Decoder::Rav1d(Rav1dState { decoder: rav1d_decoder()?, pending: None }),
                 native_colorspace: 0,
                 native_color_range: 0,
@@ -1108,8 +1096,6 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                context: ptr::null_mut(),
-                wanted: ptr::null_mut(),
                 decoder: Decoder::Mpeg4(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone() }),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
@@ -1124,8 +1110,6 @@ impl VideoSession {
                     return Ok(VideoSession {
                         session,
                         stream_index,
-                        context: ptr::null_mut(),
-                        wanted: ptr::null_mut(),
                         decoder: Decoder::Vt(VtState { decoder: Some(decoder), extradata: info.extradata.clone(), ten_bit, hevc: is_hevc, reorder: std::collections::BTreeMap::new(), reorder_depth: crate::vt::reorder_depth(&info.extradata, is_hevc), ready: std::collections::VecDeque::new(), drained: false, seq: 0 }),
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
@@ -1169,9 +1153,7 @@ impl VideoSession {
         Ok(VideoSession {
             session,
             stream_index,
-            context,
-            wanted,
-            decoder: Decoder::Lavc,
+            decoder: Decoder::Lavc { context, wanted },
             native_colorspace: 0,
             native_color_range: 0,
             time_base: info.time_base,
@@ -1247,7 +1229,7 @@ impl VideoSession {
             #[cfg(target_os = "macos")]
             Decoder::Vt(state) if state.decoder.is_some() => AV_PIX_FMT_VIDEOTOOLBOX,
             #[cfg(any(feature = "test-oracle", target_os = "linux"))]
-            Decoder::Lavc => unsafe { (*self.context).pix_fmt },
+            Decoder::Lavc { context, .. } => unsafe { (**context).pix_fmt },
             _ => AV_PIX_FMT_NONE,
         }
     }
@@ -1615,7 +1597,11 @@ impl VideoSession {
         }
         #[cfg(any(feature = "test-oracle", target_os = "linux"))]
         {
-        if self.context.is_null() {
+        let context = match &self.decoder {
+            Decoder::Lavc { context, .. } => *context,
+            _ => return Err("no decoder configured".to_string()),
+        };
+        if context.is_null() {
             return Err("no decoder configured".to_string());
         }
         // SAFETY: a packet carries one compressed frame.
@@ -1642,7 +1628,7 @@ impl VideoSession {
             (*packet).dts = pts;
             (*packet).stream_index = self.stream_index as c_int;
             // SAFETY: the context and packet are live; lavc references the packet.
-            let status = avcodec_send_packet(self.context, packet);
+            let status = avcodec_send_packet(context, packet);
             let mut packet = packet;
             av_packet_free(&mut packet);
             if status == AVERROR_EAGAIN {
@@ -1920,7 +1906,11 @@ impl VideoSession {
         }
         #[cfg(any(feature = "test-oracle", target_os = "linux"))]
         {
-        if self.context.is_null() {
+        let context = match &self.decoder {
+            Decoder::Lavc { context, .. } => *context,
+            _ => return Err("no decoder configured".to_string()),
+        };
+        if context.is_null() {
             return Err("no decoder configured".to_string());
         }
         // SAFETY: a fresh frame receives the decoded output.
@@ -1929,7 +1919,7 @@ impl VideoSession {
             return Err("av_frame_alloc failed".to_string());
         }
         // SAFETY: the context and frame are live.
-        let status = unsafe { avcodec_receive_frame(self.context, frame) };
+        let status = unsafe { avcodec_receive_frame(context, frame) };
         if status == AVERROR_EAGAIN || status == AVERROR_EOF {
             // SAFETY: nothing was written into the frame.
             unsafe {
@@ -2038,11 +2028,15 @@ impl VideoSession {
         }
         #[cfg(any(feature = "test-oracle", target_os = "linux"))]
         {
-        if self.context.is_null() {
+        let context = match &self.decoder {
+            Decoder::Lavc { context, .. } => *context,
+            _ => return Err("no decoder configured".to_string()),
+        };
+        if context.is_null() {
             return Err("no decoder configured".to_string());
         }
         // SAFETY: a NULL packet drains the decoder.
-        let status = unsafe { avcodec_send_packet(self.context, ptr::null()) };
+        let status = unsafe { avcodec_send_packet(context, ptr::null()) };
         if status < 0 && status != AVERROR_EOF {
             return Err(format!("drain send failed: {status}"));
         }
@@ -2160,12 +2154,12 @@ impl VideoSession {
             };
         }
         #[cfg(any(feature = "test-oracle", target_os = "linux"))]
-        if matches!(self.decoder, Decoder::Lavc) {
-            if self.context.is_null() {
+        if let Decoder::Lavc { context, .. } = &self.decoder {
+            if context.is_null() {
                 return Err("no decoder configured".to_string());
             }
             // SAFETY: the context is live.
-            unsafe { avcodec_flush_buffers(self.context) };
+            unsafe { avcodec_flush_buffers(*context) };
             return Ok(());
         }
         Err("no decoder configured".to_string())
@@ -2236,18 +2230,20 @@ pub enum PumpResult {
 impl Drop for VideoSession {
     fn drop(&mut self) {
         #[cfg(any(feature = "test-oracle", target_os = "linux"))]
-        if !self.context.is_null() {
-            // SAFETY: the context was opened here; free_context releases the
-            // hardware device reference lavc owns.
-            unsafe {
-                let mut context = self.context;
-                avcodec_free_context(&mut context);
+        if let Decoder::Lavc { context, wanted } = &self.decoder {
+            if !context.is_null() {
+                // SAFETY: the context was opened here; free_context releases the
+                // hardware device reference lavc owns.
+                unsafe {
+                    let mut context = *context;
+                    avcodec_free_context(&mut context);
+                }
             }
-        }
-        if !self.wanted.is_null() {
-            // SAFETY: the box was created at open and outlives decoding.
-            unsafe {
-                drop(Box::from_raw(self.wanted));
+            if !wanted.is_null() {
+                // SAFETY: the box was created at open and outlives decoding.
+                unsafe {
+                    drop(Box::from_raw(*wanted));
+                }
             }
         }
     }
