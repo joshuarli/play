@@ -168,9 +168,7 @@ fn gather_flat<S: Sample>(
             for r in 0..wh {
                 let src: &[S; N] = d[base + r * stride..][..N].try_into().expect("row");
                 let dst: &mut [i32; N] = (&mut out[r * ostride..][..N]).try_into().expect("row");
-                for (o, v) in dst.iter_mut().zip(src) {
-                    *o = v.get();
-                }
+                S::widen_into(dst, src);
             }
         }
         match ww {
@@ -228,9 +226,7 @@ fn copy_short<S: Sample>(dst: &mut [i32], src: &[S]) {
     fn fixed<const N: usize, S: Sample>(dst: &mut [i32], src: &[S]) {
         let d: &mut [i32; N] = (&mut dst[..N]).try_into().expect("row length");
         let s: &[S; N] = (&src[..N]).try_into().expect("row length");
-        for (d, s) in d.iter_mut().zip(s) {
-            *d = s.get();
-        }
+        S::widen_into(d, s);
     }
     match dst.len() {
         2 => fixed::<2, S>(dst, src),
@@ -244,9 +240,7 @@ fn copy_short<S: Sample>(dst: &mut [i32], src: &[S]) {
         17 => fixed::<17, S>(dst, src),
         21 => fixed::<21, S>(dst, src),
         n => {
-            for (d, s) in dst.iter_mut().zip(&src[..n]) {
-                *d = s.get();
-            }
+            S::widen_into(dst, &src[..n]);
         }
     }
 }

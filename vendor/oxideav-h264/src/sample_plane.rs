@@ -18,6 +18,12 @@
 pub trait Sample: Copy + Default + Send + Sync + PartialEq + std::fmt::Debug + 'static {
     /// The sample as a signed working value.
     fn get(self) -> i32;
+    /// Widen `src` into `dst` (zip semantics: stops at the shorter).
+    fn widen_into(dst: &mut [i32], src: &[Self]) {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = s.get();
+        }
+    }
     /// Store a working value. Decoded samples are always in
     /// `0..=( 1 << BitDepth ) − 1` (Clip1); out-of-range values (only
     /// ever fabricated by malformed input paths) saturate.
@@ -28,6 +34,38 @@ impl Sample for u8 {
     #[inline(always)]
     fn get(self) -> i32 {
         self as i32
+    }
+    #[inline]
+    fn widen_into(dst: &mut [i32], src: &[u8]) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let n = dst.len().min(src.len());
+            let mut i = 0usize;
+            while i + 16 <= n {
+                // SAFETY: i + 16 <= min(dst.len(), src.len()), so both
+                // slices have 16 elements available at offset i. NEON is
+                // part of the aarch64 baseline.
+                unsafe {
+                    widen16_neon(dst.as_mut_ptr().add(i), src.as_ptr().add(i));
+                }
+                i += 16;
+            }
+            if i + 8 <= n {
+                // SAFETY: as above for an 8-wide chunk.
+                unsafe {
+                    widen8_neon(dst.as_mut_ptr().add(i), src.as_ptr().add(i));
+                }
+                i += 8;
+            }
+            for (d, s) in dst[i..n].iter_mut().zip(&src[i..n]) {
+                *d = *s as i32;
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = *s as i32;
+        }
     }
     #[inline(always)]
     fn put(v: i32) -> Self {
@@ -43,6 +81,34 @@ impl Sample for u16 {
     #[inline(always)]
     fn put(v: i32) -> Self {
         v.clamp(0, u16::MAX as i32) as u16
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn widen16_neon(dst: *mut i32, src: *const u8) {
+    use std::arch::aarch64::*;
+    // SAFETY: caller guarantees 16 readable u8 and 16 writable i32.
+    unsafe {
+        let v = vld1q_u8(src);
+        let lo = vmovl_u8(vget_low_u8(v));
+        let hi = vmovl_u8(vget_high_u8(v));
+        vst1q_u32(dst.cast(), vmovl_u16(vget_low_u16(lo)));
+        vst1q_u32(dst.add(4).cast(), vmovl_u16(vget_high_u16(lo)));
+        vst1q_u32(dst.add(8).cast(), vmovl_u16(vget_low_u16(hi)));
+        vst1q_u32(dst.add(12).cast(), vmovl_u16(vget_high_u16(hi)));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn widen8_neon(dst: *mut i32, src: *const u8) {
+    use std::arch::aarch64::*;
+    // SAFETY: caller guarantees 8 readable u8 and 8 writable i32.
+    unsafe {
+        let w = vmovl_u8(vld1_u8(src));
+        vst1q_u32(dst.cast(), vmovl_u16(vget_low_u16(w)));
+        vst1q_u32(dst.add(4).cast(), vmovl_u16(vget_high_u16(w)));
     }
 }
 
