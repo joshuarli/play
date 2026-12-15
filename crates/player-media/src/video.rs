@@ -1290,17 +1290,36 @@ impl VideoSession {
         };
         let pack = |plane: Plane| -> Vec<u8> {
             let (width, height) = picture.plane_dims(plane);
-            let mut packed = Vec::with_capacity(width * height * if bit_depth == 8 { 1 } else { 2 });
-            for y in 0..height {
-                for sample in picture.row(plane, y) {
-                    if bit_depth == 8 {
-                        packed.push((*sample).min(255) as u8);
-                    } else {
-                        packed.extend_from_slice(&sample.to_le_bytes());
+            if width == 0 || height == 0 {
+                return Vec::new();
+            }
+            if bit_depth == 8 {
+                let mut packed = vec![0u8; width * height];
+                for (dst, y) in packed.chunks_exact_mut(width).zip(0..height) {
+                    for (d, s) in dst.iter_mut().zip(&picture.row(plane, y)[..width]) {
+                        *d = (*s).min(255) as u8;
                     }
                 }
+                packed
+            } else {
+                let mut packed = Vec::with_capacity(width * height * 2);
+                for y in 0..height {
+                    let row = &picture.row(plane, y)[..width];
+                    if cfg!(target_endian = "little") {
+                        // SAFETY: row is a live &[u16] holding at least width
+                        // samples; on a little-endian target its bytes are the
+                        // to_le_bytes encoding of those samples.
+                        packed.extend_from_slice(unsafe {
+                            std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), width * 2)
+                        });
+                    } else {
+                        for sample in row {
+                            packed.extend_from_slice(&sample.to_le_bytes());
+                        }
+                    }
+                }
+                packed
             }
-            packed
         };
         Ok(VideoFrame {
             frame: ptr::null_mut(),
@@ -1381,9 +1400,9 @@ impl VideoSession {
             frame: ptr::null_mut(),
             rav1d: None,
             owned_planes: Some(OwnedPlanes {
-                y: packed[0].clone(),
-                u: packed[1].clone(),
-                v: packed[2].clone(),
+                y: std::mem::take(&mut packed[0]),
+                u: std::mem::take(&mut packed[1]),
+                v: std::mem::take(&mut packed[2]),
             }),
             vt_buffer: ptr::null_mut(),
             owned_width: width,
@@ -1685,6 +1704,13 @@ impl VideoSession {
         let pack = |samples: &[u16]| -> Vec<u8> {
             if decoded.bit_depth == 8 {
                 samples.iter().map(|sample| (*sample).min(255) as u8).collect()
+            } else if cfg!(target_endian = "little") {
+                // SAFETY: samples is a live &[u16]; on a little-endian target
+                // its bytes are the to_le_bytes encoding of the samples.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2)
+                };
+                bytes.to_vec()
             } else {
                 let mut packed = Vec::with_capacity(samples.len() * 2);
                 for sample in samples {
@@ -1746,9 +1772,9 @@ impl VideoSession {
             frame: ptr::null_mut(),
             rav1d: None,
             owned_planes: Some(OwnedPlanes {
-                y: packed[0].clone(),
-                u: packed[1].clone(),
-                v: packed[2].clone(),
+                y: std::mem::take(&mut packed[0]),
+                u: std::mem::take(&mut packed[1]),
+                v: std::mem::take(&mut packed[2]),
             }),
             vt_buffer: ptr::null_mut(),
             owned_width: width,
@@ -2831,8 +2857,15 @@ mod tests {
             let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
             let mut sides: [(Vec<f64>, usize, String, i32, i32); 2] =
                 [(Vec::new(), 0, String::new(), 0, 0), (Vec::new(), 0, String::new(), 0, 0)];
+            let rust_only = std::env::var_os("BENCH_RUST_ONLY").is_some_and(|value| value != "0");
             for round in 0..runs {
-                let order: [bool; 2] = if round % 2 == 0 { [true, false] } else { [false, true] };
+                let order: [bool; 2] = if rust_only {
+                    [true, true]
+                } else if round % 2 == 0 {
+                    [true, false]
+                } else {
+                    [false, true]
+                };
                 for allow_native in order {
                     let side = usize::from(!allow_native);
                     let (count, elapsed, name, width, height) = run_once(path, allow_native);
@@ -2847,9 +2880,14 @@ mod tests {
                     sides[side].4 = height;
                 }
             }
-            assert_eq!(sides[0].1, sides[1].1, "rust and lavc decoded different frame counts for {}", path.display());
+            if !rust_only {
+                assert_eq!(sides[0].1, sides[1].1, "rust and lavc decoded different frame counts for {}", path.display());
+            }
             for (label, side) in [("rust", 0), ("lavc", 1)] {
                 let (samples, frames, codec, width, height) = &mut sides[side];
+                if samples.is_empty() {
+                    continue;
+                }
                 samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let median = samples[samples.len() / 2];
                 let samples_text: Vec<String> = samples.iter().map(|value| format!("{value:.3}")).collect();
