@@ -198,14 +198,21 @@ pub struct OwnedPlanes {
 
 fn owned_plane_dims(format: c_int, width: i32, height: i32, index: usize) -> Option<(usize, usize)> {
     let (width, height) = (width.max(0) as usize, height.max(0) as usize);
+    if format == AV_PIX_FMT_RGB24 {
+        return match index {
+            0 => Some((width * 3, height)),
+            _ => Some((0, 0)),
+        };
+    }
     let bytes = match format {
-        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV444P | AV_PIX_FMT_GRAY8 => 1,
+        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV444P | AV_PIX_FMT_GRAY8
+        | AV_PIX_FMT_YUVJ420P | AV_PIX_FMT_YUVJ422P | AV_PIX_FMT_YUVJ444P => 1,
         AV_PIX_FMT_YUV420P10LE | AV_PIX_FMT_YUV422P10LE | AV_PIX_FMT_YUV444P10LE => 2,
         _ => return None,
     };
     let (chroma_width, chroma_height) = match format {
-        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV420P10LE => ((width + 1) / 2, (height + 1) / 2),
-        AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV422P10LE => ((width + 1) / 2, height),
+        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV420P10LE | AV_PIX_FMT_YUVJ420P => ((width + 1) / 2, (height + 1) / 2),
+        AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV422P10LE | AV_PIX_FMT_YUVJ422P => ((width + 1) / 2, height),
         _ => (width, height),
     };
     match index {
@@ -669,6 +676,8 @@ pub struct VideoSession {
     hevc_buffer: std::collections::BTreeMap<(u32, i32), oxideav_h265::sequence::DecodedFrame>,
     hevc_pts: Vec<i64>,
     hevc_ready: std::collections::VecDeque<VideoFrame>,
+    mjpeg_ready: std::collections::VecDeque<VideoFrame>,
+    mjpeg: bool,
     #[cfg(target_os = "macos")]
     vt: Option<crate::vt::VtDecoder>,
     #[cfg(target_os = "macos")]
@@ -889,6 +898,48 @@ impl VideoSession {
         geometry: VideoGeometry,
         allow_rav1d: bool,
     ) -> Result<Self, String> {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "mjpeg" {
+            return Ok(VideoSession {
+                session,
+                stream_index,
+                context: ptr::null_mut(),
+                wanted: ptr::null_mut(),
+                rav1d: None,
+                rav1d_pending: None,
+                vp9: None,
+                h264: None,
+                h264_extradata: Vec::new(),
+                hevc: None,
+                hevc_params: Vec::new(),
+                hevc_nal_len: 4,
+                hevc_buffer: std::collections::BTreeMap::new(),
+                hevc_pts: Vec::new(),
+                hevc_ready: std::collections::VecDeque::new(),
+                mjpeg_ready: std::collections::VecDeque::new(),
+                mjpeg: true,
+                #[cfg(target_os = "macos")]
+                vt: None,
+                #[cfg(target_os = "macos")]
+                vt_extradata: Vec::new(),
+                #[cfg(target_os = "macos")]
+                vt_ten_bit: false,
+                #[cfg(target_os = "macos")]
+                vt_hevc: false,
+                #[cfg(target_os = "macos")]
+                vt_reorder: std::collections::BTreeMap::new(),
+                #[cfg(target_os = "macos")]
+                vt_ready: std::collections::VecDeque::new(),
+                #[cfg(target_os = "macos")]
+                vt_drained: false,
+                #[cfg(target_os = "macos")]
+                vt_seq: 0,
+                vp9_ready: std::collections::VecDeque::new(),
+                native_colorspace: info.color_space,
+                native_color_range: info.color_range,
+                time_base: info.time_base,
+                geometry,
+            });
+        }
         if allow_rav1d && hw == HwRequest::None && info.codec_name == "hevc" && !info.attached
             && let Some((params, nal_len)) = hevc_hvcc_params(&info.extradata)
         {
@@ -911,6 +962,8 @@ impl VideoSession {
                     hevc_buffer: std::collections::BTreeMap::new(),
                     hevc_pts: Vec::new(),
                     hevc_ready: std::collections::VecDeque::new(),
+                    mjpeg_ready: std::collections::VecDeque::new(),
+                    mjpeg: false,
                     vp9_ready: std::collections::VecDeque::new(),
                     native_colorspace: info.color_space,
                     native_color_range: info.color_range,
@@ -954,6 +1007,8 @@ impl VideoSession {
                 hevc_buffer: std::collections::BTreeMap::new(),
                 hevc_pts: Vec::new(),
                 hevc_ready: std::collections::VecDeque::new(),
+                mjpeg_ready: std::collections::VecDeque::new(),
+                mjpeg: false,
                 vp9_ready: std::collections::VecDeque::new(),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
@@ -994,6 +1049,8 @@ impl VideoSession {
                 hevc_buffer: std::collections::BTreeMap::new(),
                 hevc_pts: Vec::new(),
                 hevc_ready: std::collections::VecDeque::new(),
+                mjpeg_ready: std::collections::VecDeque::new(),
+                mjpeg: false,
                 vp9_ready: std::collections::VecDeque::new(),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
@@ -1034,6 +1091,8 @@ impl VideoSession {
                 hevc_buffer: std::collections::BTreeMap::new(),
                 hevc_pts: Vec::new(),
                 hevc_ready: std::collections::VecDeque::new(),
+                mjpeg_ready: std::collections::VecDeque::new(),
+                mjpeg: false,
                 vp9_ready: std::collections::VecDeque::new(),
                 native_colorspace: 0,
                 native_color_range: 0,
@@ -1089,6 +1148,8 @@ impl VideoSession {
                         hevc_buffer: std::collections::BTreeMap::new(),
                         hevc_pts: Vec::new(),
                         hevc_ready: std::collections::VecDeque::new(),
+                        mjpeg_ready: std::collections::VecDeque::new(),
+                        mjpeg: false,
                         vt: Some(decoder),
                         vt_extradata: info.extradata.clone(),
                         vt_ten_bit: ten_bit,
@@ -1155,6 +1216,8 @@ impl VideoSession {
             hevc_buffer: std::collections::BTreeMap::new(),
             hevc_pts: Vec::new(),
             hevc_ready: std::collections::VecDeque::new(),
+            mjpeg_ready: std::collections::VecDeque::new(),
+            mjpeg: false,
             vp9_ready: std::collections::VecDeque::new(),
             native_colorspace: 0,
             native_color_range: 0,
@@ -1243,7 +1306,7 @@ impl VideoSession {
         if self.vt.is_some() {
             return AV_PIX_FMT_VIDEOTOOLBOX;
         }
-        if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() {
+        if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() || self.mjpeg {
             return AV_PIX_FMT_NONE;
         }
         // SAFETY: the context is live.
@@ -1345,7 +1408,66 @@ impl VideoSession {
         Ok(())
     }
 
+    fn mjpeg_frame(&self, image: oxideav_mjpeg::JpegImage, pts_ticks: Option<i64>) -> Result<VideoFrame, String> {
+        use oxideav_mjpeg::MjpegPixelFormat;
+        let format = match image.format {
+            MjpegPixelFormat::YuvJ420P => AV_PIX_FMT_YUVJ420P,
+            MjpegPixelFormat::Yuv422P => AV_PIX_FMT_YUV422P,
+            MjpegPixelFormat::YuvJ422P => AV_PIX_FMT_YUVJ422P,
+            MjpegPixelFormat::Yuv444P => AV_PIX_FMT_YUV444P,
+            MjpegPixelFormat::YuvJ444P => AV_PIX_FMT_YUVJ444P,
+            MjpegPixelFormat::Yuv420P => AV_PIX_FMT_YUV420P,
+            MjpegPixelFormat::Gray8 => AV_PIX_FMT_GRAY8,
+            MjpegPixelFormat::Rgb24 => AV_PIX_FMT_RGB24,
+            other => return Err(format!("unsupported JPEG pixel format {other:?}")),
+        };
+        let width = i32::try_from(image.width).unwrap_or(0);
+        let height = i32::try_from(image.height).unwrap_or(0);
+        let mut packed = [Vec::new(), Vec::new(), Vec::new()];
+        for (index, plane) in image.planes.iter().enumerate() {
+            let Some(slot) = packed.get_mut(index) else { break };
+            let (row_bytes, rows) = owned_plane_dims(format, width, height, index)
+                .ok_or("unsupported JPEG plane shape")?;
+            if row_bytes == 0 {
+                continue;
+            }
+            for row in 0..rows {
+                let start = row * plane.stride;
+                slot.extend_from_slice(&plane.data[start..start + row_bytes]);
+            }
+        }
+        let (colorspace, color_range) = match image.format {
+            MjpegPixelFormat::YuvJ420P | MjpegPixelFormat::YuvJ422P | MjpegPixelFormat::YuvJ444P => {
+                (i32::from(image.color.matrix), AVCOL_RANGE_JPEG)
+            }
+            _ => (self.native_colorspace, self.native_color_range),
+        };
+        Ok(VideoFrame {
+            frame: ptr::null_mut(),
+            rav1d: None,
+            owned_planes: Some(OwnedPlanes {
+                y: packed[0].clone(),
+                u: packed[1].clone(),
+                v: packed[2].clone(),
+            }),
+            vt_buffer: ptr::null_mut(),
+            owned_width: width,
+            owned_height: height,
+            owned_format: format,
+            owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
+            owned_colorspace: colorspace,
+            owned_color_range: color_range,
+            geometry: self.geometry,
+        })
+    }
+
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
+        if self.mjpeg {
+            let image = oxideav_mjpeg::decode(data).map_err(|error| format!("mjpeg decode failed: {error}"))?;
+            let frame = self.mjpeg_frame(image, pts_ticks)?;
+            self.mjpeg_ready.push_back(frame);
+            return Ok(true);
+        }
         #[cfg(target_os = "macos")]
         if self.vt.is_some() {
             let seconds = pts_ticks.map(|ticks| {
@@ -1668,6 +1790,9 @@ impl VideoSession {
     }
 
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
+        if self.mjpeg {
+            return Ok(self.mjpeg_ready.pop_front());
+        }
         #[cfg(target_os = "macos")]
         if self.vt.is_some() {
             self.vt_pull()?;
@@ -1747,6 +1872,9 @@ impl VideoSession {
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
+        if self.mjpeg {
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         if self.vt.is_some() {
             {
@@ -1804,6 +1932,10 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) {
+        if self.mjpeg {
+            self.mjpeg_ready.clear();
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.vt.is_some() {
             let recreated = if self.vt_hevc {
@@ -2166,7 +2298,7 @@ mod tests {
     fn trimmed_planes(frame: &VideoFrame) -> Vec<Vec<u8>> {
         let (width, height) = (frame.width().max(0) as usize, frame.height().max(0) as usize);
         let (bytes, chroma_width, chroma_height) = match frame.format() {
-            AV_PIX_FMT_YUV420P => (1, (width + 1) / 2, (height + 1) / 2),
+            AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (1, (width + 1) / 2, (height + 1) / 2),
             AV_PIX_FMT_YUV420P10LE => (2, (width + 1) / 2, (height + 1) / 2),
             _ => panic!("unexpected format {}", frame.format()),
         };
@@ -2361,6 +2493,39 @@ mod tests {
             }
             assert!(max_delta <= 2, "VT planes within 2 LSB of software decode (got {max_delta})");
         }
+    }
+
+
+    #[test]
+    fn mjpeg_matches_libavcodec_on_cover_fixture() {
+        let decode_cover = |allow_native: bool| -> VideoFrame {
+            let path = fixture("audio-cover-jpeg.mp3");
+            let session = MediaSession::open(&path).expect("fixture opens");
+            let attachment = session.attachments().expect("attachments").into_iter().next().expect("attachment");
+            let info = session
+                .streams()
+                .into_iter()
+                .find(|stream| stream.kind == StreamKind::Video)
+                .expect("cover stream");
+            let geometry = session.video_geometry(info.index);
+            let mut decoder = VideoSession::open_decoder_choice(
+                Some(session),
+                info.index,
+                &info,
+                HwRequest::None,
+                geometry,
+                allow_native,
+            )
+            .expect("decoder opens");
+            assert!(decoder.send_ticks(&attachment.data, Some(0)).expect("send"));
+            decoder.receive().expect("receive").expect("frame")
+        };
+        let reference = decode_cover(false);
+        let candidate = decode_cover(true);
+        assert_eq!(candidate.width(), reference.width());
+        assert_eq!(candidate.height(), reference.height());
+        assert_eq!(candidate.format(), reference.format());
+        assert_eq!(trimmed_planes(&candidate), trimmed_planes(&reference), "frame planes");
     }
 
     #[test]

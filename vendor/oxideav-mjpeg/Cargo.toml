@@ -1,0 +1,46 @@
+[package]
+name = "oxideav-mjpeg"
+version = "0.1.17"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/OxideAV/oxideav-mjpeg"
+authors = ["Mark Karpeles"]
+description = "Pure-Rust JPEG / Motion-JPEG codec for oxideav — standalone still-image API (probe / info / decode / encode, RGB8 and RGBA8 in and out); baseline, extended-sequential, progressive, lossless, arithmetic and hierarchical decode; a general T.81 encoder (sequential 8/12-bit, progressive, lossless, optimal tables, abbreviated streams)"
+
+readme = "README.md"
+homepage = "https://github.com/OxideAV/oxideav-mjpeg"
+keywords = ["multimedia", "mjpeg", "jpeg", "video", "codec"]
+categories = ["multimedia::encoding", "multimedia::video"]
+# Test fixtures (`tests/fixtures/`) and the cargo-fuzz sub-crate are not
+# part of the published package; crates.io caps uploads at 10 MiB.
+exclude = ["/tests", "/fuzz"]
+
+[dependencies]
+# `oxideav-core` is gated behind the default-on `registry` feature so
+# image-library consumers can depend on `oxideav-mjpeg` with
+# `default-features = false` and avoid the framework dependency tree
+# entirely. Without `registry` the crate exposes the still-image
+# contract API at its root (`probe` / `info` / `decode*` / `encode*`
+# over `JpegImage`, `EncodeOptions`, `DecodeOptions`, …) plus the local
+# `MjpegFrame` / `MjpegPlane` / `MjpegPixelFormat` / `MjpegError`
+# types and never references `oxideav-core`. The `registry` feature
+# needs the `ColorSignal` surface of 0.1.37+.
+oxideav-core = { path = "../oxideav-core", optional = true }
+
+[features]
+default = ["registry"]
+
+# Wires up the `Decoder` / `Encoder` trait implementations, the JPEG
+# still-image container demuxer + muxer + probe, and the
+# `register_codecs` / `register_containers` entry points against
+# `oxideav-core` so the crate can plug into the `oxideav` framework
+# registry. Default-on; turn off for image-library use-cases that
+# just want the standalone `decode` / `encode` API.
+registry = ["dep:oxideav-core"]
+
+[lints.rust]
+# `--cfg oxideav_mjpeg_acc32` makes the `stream` core use its 32-bit bit
+# accumulator on a 64-bit host, so the path 32-bit targets take can be
+# tested there.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(oxideav_mjpeg_acc32)'] }
