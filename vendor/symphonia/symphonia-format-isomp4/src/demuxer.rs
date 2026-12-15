@@ -140,6 +140,8 @@ struct NextSampleInfo {
     track_id: u32,
     /// The timestamp of the next sample.
     ts: Timestamp,
+    /// The decode timestamp of the next sample.
+    dts: Timestamp,
     /// The timestamp expressed in seconds.
     time: Time,
     /// The duration of the next sample.
@@ -409,6 +411,10 @@ impl<'s> IsoMp4Reader<'s> {
                         return Ok(None);
                     };
 
+                    let Some(dts) = timing.dts.try_into().ok() else {
+                        return Ok(None);
+                    };
+
                     let Some(sample_time) = tb.calc_time(ts)
                     else {
                         return Ok(None);
@@ -428,6 +434,7 @@ impl<'s> IsoMp4Reader<'s> {
                                 track_num: state.track_num,
                                 track_id: state.track_id,
                                 ts,
+                                dts,
                                 time: sample_time,
                                 dur: Duration::from(timing.dur),
                                 seg_idx: seg_idx_delta + state.cur_seg,
@@ -697,12 +704,14 @@ impl FormatReader for IsoMp4Reader<'_> {
         let data =
             self.iter.read_raw_boxed_slice_exact(sample_info.pos, sample_info.len as usize)?;
 
-        Ok(Some(Packet::new(
+        let mut packet = Packet::new(
             next_sample_info.track_id,
             next_sample_info.ts,
             next_sample_info.dur,
             data,
-        )))
+        );
+        packet.dts = next_sample_info.dts;
+        Ok(Some(packet))
     }
 
     fn metadata(&mut self) -> Metadata<'_> {

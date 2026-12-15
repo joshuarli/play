@@ -26,6 +26,8 @@ pub struct SampleDataDesc {
 pub struct SampleTiming {
     /// The timestamp of the sample.
     pub ts: u64,
+    /// The decode timestamp of the sample.
+    pub dts: u64,
     /// The duration of the sample.
     pub dur: u32,
 }
@@ -166,7 +168,7 @@ impl StreamSegment for MoofSegment {
             // sample.
             if sample_num_rel < trun.sample_count {
                 let (ts, dur) = trun.sample_timing(sample_num_rel, default_dur);
-                return Ok(Some(SampleTiming { ts: trun_ts_offset + ts, dur }));
+                return Ok(Some(SampleTiming { ts: trun_ts_offset + ts, dts: trun_ts_offset + ts, dur }));
             }
 
             let trun_dur = trun.total_duration(default_dur);
@@ -371,7 +373,25 @@ impl StreamSegment for MoovSegment {
         // Find the sample timing. Note, complexity of O(N).
         let timing = trak.mdia.minf.stbl.stts.find_timing_for_sample(sample_num);
 
-        if let Some((ts, dur)) = timing { Ok(Some(SampleTiming { ts, dur })) } else { Ok(None) }
+        if let Some((dts, dur)) = timing {
+            let stbl = &trak.mdia.minf.stbl;
+            let offset = stbl
+                .ctts
+                .as_ref()
+                .map_or(0, |ctts| ctts.find_offset_for_sample(sample_num));
+            let shift = trak
+                .edts
+                .as_ref()
+                .and_then(|edts| edts.elst.as_ref())
+                .filter(|elst| elst.entries.len() == 1)
+                .and_then(|elst| elst.entries.first())
+                .filter(|entry| entry.media_rate_int == 1 && entry.media_rate_frac == 0 && entry.media_time >= 0)
+                .map_or(0, |entry| entry.media_time);
+            let ts = (i64::try_from(dts).unwrap_or(i64::MAX) + offset - shift).max(0) as u64;
+            Ok(Some(SampleTiming { ts, dts, dur }))
+        } else {
+            Ok(None)
+        }
     }
 
     fn ts_sample(&self, track_num: usize, ts: u64) -> Result<Option<u32>> {

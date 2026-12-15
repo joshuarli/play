@@ -10,6 +10,7 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-codec-opus`, `symphonia-common/src/xiph/audio/opus`: surround Opus through ruopus's multistream decoder (`05192ccb`).
 - `symphonia-common/src/mpeg/audio`, `symphonia-bundle-mp3`: MPEG layout handling and a clippy fix (`2f559d21`, `0a7cf7a6`).
 - `symphonia-format-mkv`: map the `D_WEBVTT` and `D_WEBVTT/SUBTITLES` Matroska codec ids to `CODEC_ID_WEBVTT` (pilot-or-error audit, 2026-12-15).
+- `symphonia-format-isomp4`: composition offsets and edit-list shift applied. `CttsAtom` is implemented (was a `todo!()` stub ignored by the sample table); `MoovSegment::sample_timing` returns presentation time (stts + ctts − first edit entry's media_time for a single-entry rate-1 edit) alongside the decode timestamp, and the demuxer stamps `Packet.dts` separately instead of copying pts. Previously packets carried decode timestamps as pts, scrambling B-frame presentation times for every consumer. Fragmented (trun) composition offsets remain ignored; multi-entry edit lists are not shifted. Found via the H.264 B-pyramid conformance sweep (2026-12-15).
 - `Cargo.toml`: smallvec 1.16.5 (`6552f015`).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.
