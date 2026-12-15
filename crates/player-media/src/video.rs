@@ -145,7 +145,7 @@ fn codec_id_for_name(name: &str) -> Result<c_int, String> {
         "av1" => Ok(AV_CODEC_ID_AV1),
         "mjpeg" => Ok(AV_CODEC_ID_MJPEG),
         "png" => Ok(AV_CODEC_ID_PNG),
-        _ => Err(format!("video codec '{name}' is not in the FFmpeg closure")),
+        _ => Err(format!("unsupported video codec '{name}'")),
     }
 }
 
@@ -2464,6 +2464,12 @@ mod tests {
         assert_eq!(pix_name(AV_PIX_FMT_GRAY8), "gray");
         assert_eq!(pix_name(AV_PIX_FMT_VAAPI), "vaapi");
         assert_eq!(pix_name(AV_PIX_FMT_VIDEOTOOLBOX), "videotoolbox_vld");
+    }
+
+    #[test]
+    fn unsupported_video_codec_is_an_explicit_error() {
+        let err = codec_id_for_name("ffv1").expect_err("ffv1 must be rejected");
+        assert_eq!(err, "unsupported video codec 'ffv1'");
     }
 
     #[test]
