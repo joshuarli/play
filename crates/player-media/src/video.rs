@@ -2852,6 +2852,98 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "benchmark: run with cargo test --release -p player-media decode_throughput_bench -- --ignored --nocapture"]
+    fn decode_throughput_bench() {
+        fn run_once(path: &std::path::Path, allow_native: bool) -> (usize, f64, String) {
+            let mut media = MediaSession::open(path.to_str().expect("utf8 path")).expect("bench fixture opens");
+            let info = media
+                .streams()
+                .into_iter()
+                .find(|stream| stream.kind == StreamKind::Video && !stream.attached)
+                .expect("bench video stream");
+            let index = info.index;
+            let geometry = media.video_geometry(index);
+            let codec = info.codec_name.clone();
+            let mut session =
+                VideoSession::open_decoder_choice(None, index, &info, HwRequest::None, geometry, allow_native)
+                    .expect("decoder opens");
+            let mut frames = 0usize;
+            let start = std::time::Instant::now();
+            loop {
+                match media.read_packet() {
+                    Ok(packet) => {
+                        if packet.stream_index != index {
+                            continue;
+                        }
+                        let mut sent = session.send_ticks(&packet.data, packet.pts_ticks).expect("send");
+                        while !sent {
+                            match session.receive().expect("receive") {
+                                Some(_frame) => frames += 1,
+                                None => panic!("decoder stalled"),
+                            }
+                            sent = session.send_ticks(&packet.data, packet.pts_ticks).expect("resend");
+                        }
+                    }
+                    Err(crate::MediaError::Eof) => {
+                        session.drain().expect("drain");
+                        break;
+                    }
+                    Err(error) => panic!("read packet: {error}"),
+                }
+                while let Some(_frame) = session.receive().expect("harvest") {
+                    frames += 1;
+                }
+            }
+            while let Some(_frame) = session.receive().expect("final harvest") {
+                frames += 1;
+            }
+            (frames, start.elapsed().as_secs_f64(), codec)
+        }
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let files: Vec<std::path::PathBuf> = match std::env::var("BENCH_PATH") {
+            Ok(path) => vec![std::path::PathBuf::from(path)],
+            Err(_) => [
+                ".work/fixtures/bench/video-1080p.mp4",
+                ".work/fixtures/bench/video-4k.mp4",
+                ".work/tmp/benchfx/hevc-1080p.mkv",
+                ".work/tmp/benchfx/hevc-main10-4k.mkv",
+                ".work/tmp/benchfx/vp9-1080p.webm",
+                ".work/tmp/benchfx/av1-1080p.mkv",
+            ]
+            .iter()
+            .map(|rel| root.join(rel))
+            .collect(),
+        };
+        let runs: usize = std::env::var("BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        for path in &files {
+            if !path.is_file() {
+                println!("BENCH skip missing {}", path.display());
+                continue;
+            }
+            for (label, allow_native) in [("rust", true), ("lavc", false)] {
+                let mut samples = Vec::new();
+                let mut frames = 0usize;
+                let mut codec = String::new();
+                for _ in 0..runs {
+                    let (count, elapsed, name) = run_once(path, allow_native);
+                    frames = count;
+                    codec = name;
+                    samples.push(elapsed);
+                }
+                samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let median = samples[samples.len() / 2];
+                println!(
+                    "BENCH {} {} frames={frames} median={median:.3}s fps={:.1} ms_per_frame={:.3}",
+                    path.display(),
+                    format!("{codec}/{label}"),
+                    frames as f64 / median,
+                    median * 1000.0 / frames as f64
+                );
+            }
+        }
+    }
+
+    #[test]
     fn attached_pic_matches_libavcodec_via_rust_backends() {
         for name in ["h264.mp4", "hevc.mkv"] {
             let decode_attached = |allow_native: bool| -> VideoFrame {
