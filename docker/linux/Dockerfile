@@ -14,7 +14,7 @@ RUN apk add --no-cache --repository=https://mirror.17166969.xyz/current/alpine/v
         bash=5.3.9-r1 build-base=0.5-r4 pkgconf=2.5.1-r0 \
         linux-headers=7.0.0-r1 curl=8.23.0-r0 xz=5.8.4-r0 bzip2 tar=1.35-r5 perl=5.42.3-r0 patchelf file=5.47-r2 \
         util-linux coreutils=9.11-r0 findutils diffutils time \
-        wayland-dev wayland-protocols alsa-lib-dev \
+        wayland-dev wayland-protocols \
         vulkan-loader-dev vulkan-headers \
         mesa-vulkan-swrast weston weston-backend-headless weston-clients weston-shell-desktop font-dejavu fontconfig \
         libva libdrm-dev mesa-va-gallium libva-utils \

@@ -1,222 +1,323 @@
+#[path = "backend_alsa/uapi.rs"]
+mod uapi;
+
 use crate::sink::AudioSink;
 use crate::underrun::Underruns;
 use std::cell::Cell;
-use std::ffi::{c_int, c_uint, c_void, CStr, CString};
-use std::ptr;
+use std::io;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use uapi::{EBADFD, EINVAL, ENODEV, ENOSYS, EPIPE, ESTRPIPE, HwParams, INTERRUPT_RETRIES, Pcm};
 
-type SndPcm = c_void;
-type SndPcmHwParams = c_void;
+const MAX_RECOVERIES_WITHOUT_PROGRESS: usize = 3;
 
-const STREAM_PLAYBACK: c_int = 0;
-const ACCESS_RW_INTERLEAVED: c_int = 3;
-const FORMAT_FLOAT_LE: c_int = 14;
-const EPIPE: i64 = -32;
-const ESTRPIPE: i64 = -86;
-
-unsafe extern "C" {
-    fn snd_pcm_open(pcm: *mut *mut SndPcm, name: *const i8, stream: c_int, mode: c_int) -> c_int;
-    fn snd_pcm_close(pcm: *mut SndPcm) -> c_int;
-    fn snd_pcm_hw_params_malloc(params: *mut *mut SndPcmHwParams) -> c_int;
-    fn snd_pcm_hw_params_free(params: *mut SndPcmHwParams);
-    fn snd_pcm_hw_params_any(pcm: *mut SndPcm, params: *mut SndPcmHwParams) -> c_int;
-    fn snd_pcm_hw_params_set_access(
-        pcm: *mut SndPcm,
-        params: *mut SndPcmHwParams,
-        access: c_int,
-    ) -> c_int;
-    fn snd_pcm_hw_params_set_format(
-        pcm: *mut SndPcm,
-        params: *mut SndPcmHwParams,
-        format: c_int,
-    ) -> c_int;
-    fn snd_pcm_hw_params_set_rate_near(
-        pcm: *mut SndPcm,
-        params: *mut SndPcmHwParams,
-        rate: *mut c_uint,
-        dir: *mut c_int,
-    ) -> c_int;
-    fn snd_pcm_hw_params_set_channels(
-        pcm: *mut SndPcm,
-        params: *mut SndPcmHwParams,
-        channels: c_uint,
-    ) -> c_int;
-    fn snd_pcm_hw_params_set_buffer_size_near(
-        pcm: *mut SndPcm,
-        params: *mut SndPcmHwParams,
-        size: *mut u64,
-    ) -> c_int;
-    fn snd_pcm_hw_params_set_period_size_near(
-        pcm: *mut SndPcm,
-        params: *mut SndPcmHwParams,
-        size: *mut u64,
-        dir: *mut c_int,
-    ) -> c_int;
-    fn snd_pcm_hw_params(pcm: *mut SndPcm, params: *mut SndPcmHwParams) -> c_int;
-    fn snd_pcm_prepare(pcm: *mut SndPcm) -> c_int;
-    fn snd_pcm_writei(pcm: *mut SndPcm, buffer: *const c_void, frames: u64) -> i64;
-    fn snd_pcm_delay(pcm: *mut SndPcm, delay: *mut i64) -> c_int;
-    fn snd_pcm_drain(pcm: *mut SndPcm) -> c_int;
-    fn snd_pcm_drop(pcm: *mut SndPcm) -> c_int;
-    fn snd_pcm_pause(pcm: *mut SndPcm, enable: c_int) -> c_int;
-    fn snd_strerror(errnum: c_int) -> *const i8;
+#[derive(Clone, Copy)]
+enum Format {
+    S16Le = 2,
+    S32Le = 10,
 }
 
-fn alsa_error(status: c_int, what: &str) -> String {
-    // SAFETY: snd_strerror returns a static string; null is guarded.
-    let pointer = unsafe { snd_strerror(status) };
-    let text = if pointer.is_null() {
-        std::borrow::Cow::Borrowed("unknown ALSA error")
-    } else {
-        unsafe { CStr::from_ptr(pointer) }.to_string_lossy()
-    };
-    format!("{what} failed: {text} ({status})")
+impl Format {
+    fn bytes(self) -> usize {
+        match self {
+            Self::S16Le => 2,
+            Self::S32Le => 4,
+        }
+    }
+
+    fn encode(self, samples: &[f32], bytes: &mut Vec<u8>) {
+        bytes.reserve(samples.len() * self.bytes());
+        match self {
+            Self::S16Le => {
+                for &sample in samples {
+                    let pcm = (sample * 32768.0).round() as i16;
+                    bytes.extend(pcm.to_le_bytes());
+                }
+            }
+            Self::S32Le => {
+                for &sample in samples {
+                    let pcm = (sample as f64 * 2147483648.0).round() as i32;
+                    bytes.extend(pcm.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+fn pcm_address(name: &str) -> Option<(u32, u32)> {
+    let (card, device) = name.strip_prefix("pcmC")?.strip_suffix('p')?.split_once('D')?;
+    if ![card, device].into_iter().all(|index| index.bytes().all(|byte| byte.is_ascii_digit())) {
+        return None;
+    }
+    Some((card.parse().ok()?, device.parse().ok()?))
+}
+
+fn pcm_paths(device: &str) -> Result<Vec<PathBuf>, String> {
+    let directory = Path::new("/dev/snd");
+    if !matches!(device, "default" | "auto") {
+        let name = device.strip_prefix("/dev/snd/").unwrap_or(device);
+        if pcm_address(name).is_none() {
+            return Err(format!("invalid ALSA playback device '{device}'; expected pcmC<card>D<device>p"));
+        }
+        return Ok(vec![directory.join(name)]);
+    }
+    let entries = directory.read_dir().map_err(|error| format!("enumerate ALSA playback devices: {error}"))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("enumerate ALSA playback devices: {error}"))?;
+        if let Some(address) = entry.file_name().to_str().and_then(pcm_address) {
+            paths.push((address, entry.path()));
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths.into_iter().map(|(_, path)| path).collect())
+}
+
+struct Negotiated {
+    params: HwParams,
+    format: Format,
+    channels: usize,
+    rate: u32,
+}
+
+fn negotiate(pcm: &Pcm, channels: u32, rate: u32) -> io::Result<Negotiated> {
+    for count in [channels, 2].into_iter().take(if channels == 2 { 1 } else { 2 }) {
+        for hz in [rate, 48_000].into_iter().take(if rate == 48_000 { 1 } else { 2 }) {
+            for format in [Format::S16Le, Format::S32Le] {
+                for exact in [true, false] {
+                    let mut params = HwParams::new(format as u32, count, hz);
+                    params.preferred_sizes(hz, exact);
+                    let result = pcm.refine(&mut params).and_then(|()| pcm.apply_hw_params(&mut params));
+                    match result {
+                        Ok(()) => {
+                            return Ok(Negotiated {
+                                params,
+                                format,
+                                channels: count as usize,
+                                rate: hz,
+                            });
+                        }
+                        Err(error) if error.raw_os_error() == Some(EINVAL) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::Unsupported, "no compatible interleaved PCM format, channel count and rate"))
+}
+
+fn write_frames(
+    frames: usize,
+    mut write: impl FnMut(Range<usize>) -> io::Result<usize>,
+    mut prepare: impl FnMut(i32) -> io::Result<()>,
+    underruns: &mut Underruns,
+) -> io::Result<()> {
+    let mut offset = 0;
+    let mut recoveries = 0;
+    let mut interrupts = 0;
+    while offset < frames {
+        match write(offset..frames) {
+            Ok(count) if count > 0 && count <= frames - offset => {
+                offset += count;
+                recoveries = 0;
+                interrupts = 0;
+                underruns.data();
+            }
+            Ok(count) => return Err(io::Error::other(format!("invalid ALSA transfer of {count} frames"))),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted
+                && interrupts < INTERRUPT_RETRIES =>
+            {
+                interrupts += 1;
+            }
+            Err(error) => {
+                match error.raw_os_error() {
+                    Some(reason @ (EPIPE | ESTRPIPE)) if recoveries < MAX_RECOVERIES_WITHOUT_PROGRESS => {
+                        recoveries += 1;
+                        if reason == EPIPE {
+                            underruns.starved();
+                        }
+                        // PREPARE also resets a suspended stream when RESUME is unavailable.
+                        prepare(reason)?;
+                    }
+                    _ => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Prepared,
+    Active,
+    Paused,
+    HardwarePaused,
+    Drained,
 }
 
 pub struct AlsaSink {
-    pcm: *mut SndPcm,
+    pcm: Pcm,
     channels: usize,
     rate: u32,
+    format: Format,
+    encoded: Vec<u8>,
+    can_pause: bool,
+    batched_period: Option<NonZeroUsize>,
+    state: State,
+    lost: Cell<bool>,
     last_delay: Cell<u64>,
-    drain_on_finish: bool,
     underruns: Underruns,
 }
 
 impl AlsaSink {
     pub fn open(device: &str, channels: usize, rate: u32) -> Result<Self, String> {
-        if channels == 0 || channels > 32 || rate == 0 {
-            return Err("alsa needs 1-32 channels and a positive rate".to_string());
+        if !(1..=32).contains(&channels) || rate == 0 {
+            return Err("ALSA needs 1–32 channels and a positive rate".into());
         }
-        let name = CString::new(device).map_err(|_| "alsa device name is empty".to_string())?;
-        let mut pcm: *mut SndPcm = ptr::null_mut();
-        // SAFETY: pcm receives the new handle on success.
-        let status = unsafe { snd_pcm_open(&mut pcm, name.as_ptr(), STREAM_PLAYBACK, 0) };
-        if status < 0 || pcm.is_null() {
-            return Err(alsa_error(status, "snd_pcm_open"));
-        }
-        let result = Self::configure(pcm, channels, rate);
-        match result {
-            Ok(actual_rate) => Ok(AlsaSink {
-                pcm,
-                channels,
-                rate: actual_rate,
-                last_delay: Cell::new(0),
-                drain_on_finish: device != "null",
-                underruns: Underruns::new(),
-            }),
-            Err(message) => {
-                // SAFETY: pcm was opened above.
-                unsafe { snd_pcm_close(pcm) };
-                Err(message)
+        let mut error = "no ALSA playback devices in /dev/snd".into();
+        for path in pcm_paths(device)? {
+            match Self::open_pcm(&path, channels as u32, rate) {
+                Ok(sink) => return Ok(sink),
+                Err(cause) => error = format!("ALSA {}: {cause}", path.display()),
             }
         }
+        Err(error)
     }
 
-    fn configure(pcm: *mut SndPcm, channels: usize, rate: u32) -> Result<u32, String> {
-        let mut params: *mut SndPcmHwParams = ptr::null_mut();
-        // SAFETY: params receives the allocated struct.
-        let status = unsafe { snd_pcm_hw_params_malloc(&mut params) };
-        if status < 0 || params.is_null() {
-            return Err(alsa_error(status, "snd_pcm_hw_params_malloc"));
-        }
-        // SAFETY: params is live until the free at the end of this function.
-        let result = unsafe {
-            let step = |status: c_int, what: &str| {
-                if status < 0 {
-                    Err(alsa_error(status, what))
-                } else {
-                    Ok(())
-                }
+    fn open_pcm(path: &Path, channels: u32, rate: u32) -> io::Result<Self> {
+        let mut pcm = Pcm::open(path)?;
+        let Negotiated { params, format, channels, rate } = negotiate(&pcm, channels, rate)?;
+        pcm.configure(&params)?;
+        Ok(Self {
+            pcm,
+            channels,
+            rate,
+            format,
+            encoded: Vec::new(),
+            can_pause: params.can_pause(),
+            batched_period: params.batched_period(),
+            state: State::Prepared,
+            lost: Cell::new(false),
+            last_delay: Cell::new(0),
+            underruns: Underruns::new(),
+        })
+    }
+
+    fn result<T>(&self, operation: &str, result: io::Result<T>) -> Result<T, String> {
+        self.result_with_delay(operation, result, || self.pcm.delay())
+    }
+
+    fn result_with_delay<T>(
+        &self,
+        operation: &str,
+        result: io::Result<T>,
+        delay: impl FnOnce() -> io::Result<u64>,
+    ) -> Result<T, String> {
+        result.map_err(|error| {
+            let disconnected = match error.raw_os_error() {
+                Some(ENODEV) => true,
+                Some(EBADFD) => delay().is_err_and(|error| error.raw_os_error() == Some(ENODEV)),
+                _ => false,
             };
-            step(snd_pcm_hw_params_any(pcm, params), "snd_pcm_hw_params_any")
-                .and_then(|_| {
-                    step(
-                        snd_pcm_hw_params_set_access(pcm, params, ACCESS_RW_INTERLEAVED),
-                        "snd_pcm_hw_params_set_access",
-                    )
-                })
-                .and_then(|_| {
-                    step(
-                        snd_pcm_hw_params_set_format(pcm, params, FORMAT_FLOAT_LE),
-                        "snd_pcm_hw_params_set_format",
-                    )
-                })
-                .and_then(|_| {
-                    let mut actual = rate as c_uint;
-                    let mut dir = 0 as c_int;
-                    step(
-                        snd_pcm_hw_params_set_rate_near(pcm, params, &mut actual, &mut dir),
-                        "snd_pcm_hw_params_set_rate_near",
-                    )
-                    .map(|_| actual)
-                })
-                .and_then(|actual| {
-                    step(
-                        snd_pcm_hw_params_set_channels(pcm, params, channels as c_uint),
-                        "snd_pcm_hw_params_set_channels",
-                    )
-                    .map(|_| actual)
-                })
-                .and_then(|actual| {
-                    let mut buffer = 8192u64;
-                    let mut period = 2048u64;
-                    let mut dir = 0 as c_int;
-                    step(
-                        snd_pcm_hw_params_set_buffer_size_near(pcm, params, &mut buffer),
-                        "snd_pcm_hw_params_set_buffer_size_near",
-                    )
-                    .and_then(|_| {
-                        step(
-                            snd_pcm_hw_params_set_period_size_near(
-                                pcm, params, &mut period, &mut dir,
-                            ),
-                            "snd_pcm_hw_params_set_period_size_near",
-                        )
-                    })
-                    .map(|_| actual)
-                })
-                .and_then(|actual| {
-                    step(snd_pcm_hw_params(pcm, params), "snd_pcm_hw_params").map(|_| actual)
-                })
-                .and_then(|actual| {
-                    step(snd_pcm_prepare(pcm), "snd_pcm_prepare").map(|_| actual)
-                })
-        };
-        // SAFETY: params was allocated above.
-        unsafe { snd_pcm_hw_params_free(params) };
-        result
+            if disconnected {
+                self.lost.set(true);
+                self.last_delay.set(0);
+                return format!("ALSA {operation}: playback device disconnected ({error})");
+            }
+            format!("ALSA {operation}: {error}")
+        })
+    }
+
+    fn resume_hardware(
+        &mut self,
+        release: io::Result<()>,
+        prepare: impl FnOnce(&Pcm) -> io::Result<()>,
+    ) -> Result<(), String> {
+        match release {
+            Err(error) if matches!(error.raw_os_error(), Some(EBADFD | ESTRPIPE)) => {
+                self.result("PREPARE after pause release", prepare(&self.pcm))?;
+                self.last_delay.set(0);
+                self.state = State::Prepared;
+            }
+            result => {
+                self.result("PAUSE release", result)?;
+                self.state = State::Active;
+                self.underruns.data();
+            }
+        }
+        Ok(())
+    }
+
+    fn frame_bytes(&self) -> usize {
+        self.channels * self.format.bytes()
+    }
+
+    fn transfer_encoded(&mut self, frames: usize) -> Result<(), String> {
+        let frame_bytes = self.frame_bytes();
+        let result = write_frames(
+            frames,
+            |range| {
+                let bytes = range.start * frame_bytes..range.end * frame_bytes;
+                self.pcm.write(&self.encoded[bytes])
+            },
+            |_| {
+                self.pcm.prepare()?;
+                self.last_delay.set(0);
+                Ok(())
+            },
+            &mut self.underruns,
+        );
+        if let Err(error) = self.result("WRITEI_FRAMES", result) {
+            self.encoded.clear();
+            return Err(error);
+        }
+        self.encoded.drain(..frames * frame_bytes);
+        self.state = State::Active;
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Result<(), String> {
+        if let Some(period) = self.batched_period
+            && !self.encoded.is_empty()
+        {
+            if self.state == State::HardwarePaused {
+                self.resume()?;
+            }
+            self.encoded.resize(period.get() * self.frame_bytes(), 0);
+            self.transfer_encoded(period.get())?;
+        }
+        self.result("DRAIN", self.pcm.drain())?;
+        self.last_delay.set(0);
+        self.state = State::Drained;
+        Ok(())
     }
 }
 
 impl AudioSink for AlsaSink {
     fn write(&mut self, frames: &[f32]) -> Result<(), String> {
         if !frames.len().is_multiple_of(self.channels) {
-            return Err("sink write must hold whole frames".to_string());
+            return Err("sink write must hold whole frames".into());
         }
-        let mut rest = frames;
-        while !rest.is_empty() {
-            let count = rest.len() / self.channels;
-            // SAFETY: pcm is a live playback handle; rest holds count frames.
-            let written =
-                unsafe { snd_pcm_writei(self.pcm, rest.as_ptr().cast(), count as u64) };
-            if written == EPIPE {
-                self.underruns.starved();
-                // SAFETY: pcm is live.
-                let status = unsafe { snd_pcm_prepare(self.pcm) };
-                if status < 0 {
-                    return Err(alsa_error(status, "snd_pcm_prepare after underrun"));
-                }
-                continue;
-            }
-            if written == ESTRPIPE {
-                return Err("alsa stream suspended; resume playback to continue".to_string());
-            }
-            if written < 0 {
-                return Err(alsa_error(written as c_int, "snd_pcm_writei"));
-            }
-            if written > 0 {
-                self.underruns.data();
-            }
-            rest = &rest[written as usize * self.channels..];
+        if matches!(self.state, State::Paused | State::HardwarePaused) {
+            return Err("ALSA sink is paused".into());
+        }
+        if frames.is_empty() {
+            return Ok(());
+        }
+        if self.lost.get() {
+            return self.result("WRITEI_FRAMES", Err(io::Error::from_raw_os_error(ENODEV)));
+        }
+        self.format.encode(frames, &mut self.encoded);
+        let mut ready = self.encoded.len() / self.frame_bytes();
+        if let Some(period) = self.batched_period {
+            // Virtio-snd submits only complete periods and can retain a partial period after DROP.
+            ready -= ready % period;
+        }
+        if ready > 0 {
+            self.transfer_encoded(ready)?;
         }
         Ok(())
     }
@@ -230,25 +331,79 @@ impl AudioSink for AlsaSink {
     }
 
     fn queued_frames(&self) -> u64 {
-        let mut delay = 0i64;
-        // SAFETY: pcm is live and delay is writable.
-        let status = unsafe { snd_pcm_delay(self.pcm, &mut delay) };
-        if status < 0 {
-            return self.last_delay.get();
+        if self.lost.get() {
+            return 0;
         }
-        self.last_delay.set(delay.max(0) as u64);
-        self.last_delay.get()
+        let buffered = (self.encoded.len() / self.frame_bytes()) as u64;
+        if !matches!(self.state, State::Active | State::HardwarePaused) {
+            return buffered;
+        }
+        match self.pcm.delay() {
+            Ok(frames) => self.last_delay.set(frames),
+            Err(error) if error.raw_os_error() == Some(ENODEV) => {
+                self.lost.set(true);
+                self.last_delay.set(0);
+                return 0;
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(EPIPE | ESTRPIPE)) => {
+                self.last_delay.set(0);
+            }
+            Err(_) => {}
+        }
+        self.last_delay.get().saturating_add(buffered)
     }
 
     fn pause(&mut self) -> Result<(), String> {
-        // SAFETY: pcm is live.
-        let status = unsafe { snd_pcm_pause(self.pcm, 1) };
-        if status < 0 {
-            Err(alsa_error(status, "snd_pcm_pause"))
-        } else {
-            self.underruns.pause();
-            Ok(())
+        match self.state {
+            State::Active => {
+                // A short transfer can leave the kernel PREPARED below start_threshold.
+                match self.can_pause.then(|| self.pcm.pause(true)) {
+                    Some(Ok(())) => self.state = State::HardwarePaused,
+                    Some(Err(error)) if !matches!(error.raw_os_error(), Some(EBADFD | ENOSYS)) => {
+                        return self.result("PAUSE", Err(error));
+                    }
+                    _ => {
+                        self.drain()?;
+                        self.result("PREPARE after pause", self.pcm.prepare())?;
+                        self.state = State::Paused;
+                    }
+                }
+            }
+            State::Prepared => self.state = State::Paused,
+            State::Paused | State::HardwarePaused | State::Drained => {}
         }
+        self.underruns.pause();
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        match self.state {
+            State::HardwarePaused => {
+                self.resume_hardware(self.pcm.pause(false), Pcm::prepare)?;
+            }
+            State::Paused => self.state = State::Prepared,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        let paused = matches!(self.state, State::Paused | State::HardwarePaused);
+        self.result("DROP", self.pcm.drop_frames())?;
+        self.last_delay.set(0);
+        self.encoded.clear();
+        self.result("PREPARE after DROP", self.pcm.prepare())?;
+        self.state = if paused { State::Paused } else { State::Prepared };
+        self.underruns.flush();
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        if self.state != State::Drained {
+            self.drain()?;
+        }
+        self.underruns.finish();
+        Ok(())
     }
 
     fn underruns(&self) -> u64 {
@@ -258,92 +413,146 @@ impl AudioSink for AlsaSink {
     fn backend_name(&self) -> &'static str {
         "alsa"
     }
-
-    fn resume(&mut self) -> Result<(), String> {
-        // SAFETY: pcm is live.
-        let status = unsafe { snd_pcm_pause(self.pcm, 0) };
-        if status < 0 {
-            Err(alsa_error(status, "snd_pcm_resume"))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn flush(&mut self) -> Result<(), String> {
-        // SAFETY: pcm is live.
-        let status = unsafe { snd_pcm_drop(self.pcm) };
-        if status < 0 {
-            return Err(alsa_error(status, "snd_pcm_drop"));
-        }
-        // SAFETY: pcm is live.
-        let status = unsafe { snd_pcm_prepare(self.pcm) };
-        if status < 0 {
-            Err(alsa_error(status, "snd_pcm_prepare"))
-        } else {
-            self.underruns.flush();
-            Ok(())
-        }
-    }
-
-    fn finish(&mut self) -> Result<(), String> {
-        self.underruns.finish();
-        if !self.drain_on_finish {
-            return Ok(());
-        }
-        // SAFETY: pcm is live.
-        let status = unsafe { snd_pcm_drain(self.pcm) };
-        if status < 0 {
-            Err(alsa_error(status, "snd_pcm_drain"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl Drop for AlsaSink {
-    fn drop(&mut self) {
-        // SAFETY: pcm is live until close returns.
-        unsafe {
-            snd_pcm_drop(self.pcm);
-            snd_pcm_close(self.pcm);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "static-pie test binaries cannot call into the container's shared libasound; run with RUSTFLAGS=\"-C target-feature=-crt-static\""]
-    fn null_device_plays_and_reports() {
-        let mut sink = AlsaSink::open("null", 2, 48000).expect("null device opens");
-        assert_eq!(sink.channels(), 2);
-        assert!(sink.rate() >= 8000);
-        let tone: Vec<f32> = (0..4800)
-            .flat_map(|frame| {
-                let sample =
-                    (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / sink.rate() as f32).sin()
-                        * 0.1;
-                [sample, sample]
-            })
-            .collect();
-        sink.write(&tone).expect("write works");
-        let _ = sink.queued_frames();
-        let pause = sink.pause();
-        let _ = sink.resume();
-        sink.flush().expect("flush works");
-        sink.finish().expect("finish works");
-        let _ = pause;
+    fn sink_without_pcm() -> io::Result<AlsaSink> {
+        Ok(AlsaSink {
+            pcm: Pcm::open(Path::new("/dev/null"))?,
+            channels: 2,
+            rate: 48_000,
+            format: Format::S16Le,
+            encoded: Vec::new(),
+            can_pause: true,
+            batched_period: None,
+            state: State::Active,
+            lost: Cell::new(false),
+            last_delay: Cell::new(960),
+            underruns: Underruns::new(),
+        })
     }
 
     #[test]
-    #[ignore = "static-pie test binaries cannot call into the container's shared libasound; run with RUSTFLAGS=\"-C target-feature=-crt-static\""]
-    fn missing_device_fails_loudly() {
-        let err = match AlsaSink::open("no-such-device-xyz", 2, 48000) {
-            Ok(_) => panic!("missing device must fail"),
-            Err(err) => err,
-        };
-        assert!(err.contains("snd_pcm_open"), "unexpected error: {err}");
+    fn bad_fd_from_write_or_drain_marks_device_lost_only_if_delay_reports_enodev()
+        -> io::Result<()>
+    {
+        for operation in ["WRITEI_FRAMES", "DRAIN"] {
+            let sink = sink_without_pcm()?;
+            let bad_fd = || Err::<(), _>(io::Error::from_raw_os_error(EBADFD));
+            let result = sink.result_with_delay(operation, bad_fd(), || Ok(960));
+            assert!(result.is_err_and(|error| !error.contains("disconnected")));
+            assert!(!sink.lost.get());
+            assert_eq!(sink.last_delay.get(), 960);
+
+            let result = sink.result_with_delay(operation, bad_fd(), || {
+                Err(io::Error::from_raw_os_error(ENODEV))
+            });
+            assert!(result.is_err_and(|error| error.contains("playback device disconnected")));
+            assert!(sink.lost.get());
+            assert_eq!(sink.last_delay.get(), 0);
+            assert_eq!(sink.queued_frames(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_hardware_pause_prepares_and_unpauses() -> Result<(), Box<dyn std::error::Error>> {
+        for errno in [EBADFD, ESTRPIPE] {
+            let mut sink = sink_without_pcm()?;
+            sink.state = State::HardwarePaused;
+            let mut prepares = 0;
+            sink.resume_hardware(Err(io::Error::from_raw_os_error(errno)), |_| {
+                prepares += 1;
+                Ok(())
+            })?;
+            assert_eq!(prepares, 1);
+            assert!(sink.state == State::Prepared);
+            assert_eq!(sink.last_delay.get(), 0);
+            sink.write(&[])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_playback_node_names_are_accepted() {
+        assert_eq!(pcm_address("pcmC12D3p"), Some((12, 3)));
+        for invalid in ["null", "pcmC0D0c", "pcmC+0D0p", "pcmC0D/p", "../pcmC0D0p"] {
+            assert_eq!(pcm_address(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn integer_encoding_clips_and_preserves_order() {
+        let signal = [-1.5, 1.5, 0.5, -0.25, f32::NAN];
+        let mut bytes = Vec::new();
+        Format::S16Le.encode(&signal, &mut bytes);
+        assert_eq!(bytes, [i16::MIN, i16::MAX, 16384, -8192, 0].map(i16::to_le_bytes).concat());
+        bytes.clear();
+        Format::S32Le.encode(&signal, &mut bytes);
+        assert_eq!(bytes, [i32::MIN, i32::MAX, 1073741824, -536870912, 0].map(i32::to_le_bytes).concat());
+    }
+
+    #[test]
+    fn interruption_and_recovery_retry_only_pending_frames() {
+        let mut ranges = Vec::new();
+        let mut outcomes = [
+            Ok(3),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Err(io::Error::from_raw_os_error(EPIPE)),
+            Err(io::Error::from_raw_os_error(ESTRPIPE)),
+            Ok(2),
+            Ok(1),
+        ].into_iter();
+        let mut prepares = 0;
+        let mut underruns = Underruns::new();
+        let result = write_frames(6, |range| {
+            ranges.push(range);
+            outcomes.next().unwrap()
+        }, |_| {
+            prepares += 1;
+            Ok(())
+        }, &mut underruns);
+        assert!(result.is_ok());
+        assert_eq!(ranges, [0..6, 3..6, 3..6, 3..6, 3..6, 5..6]);
+        assert_eq!(prepares, 2);
+        assert_eq!(underruns.count(), 1);
+    }
+
+    #[test]
+    fn successive_underruns_without_progress_stop_at_the_limit() {
+        let mut prepares = 0;
+        let result = write_frames(6, |_| Err(io::Error::from_raw_os_error(EPIPE)), |_| {
+            prepares += 1;
+            Ok(())
+        }, &mut Underruns::new());
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(EPIPE));
+        assert_eq!(prepares, MAX_RECOVERIES_WITHOUT_PROGRESS);
+    }
+
+    #[test]
+    fn interrupted_writes_have_a_finite_retry_budget() {
+        let mut attempts = 0;
+        let result = write_frames(6, |_| {
+            attempts += 1;
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        }, |_| {
+            panic!("EINTR must not run PREPARE");
+        }, &mut Underruns::new());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(attempts, INTERRUPT_RETRIES + 1);
+    }
+
+    #[test]
+    fn invalid_progress_and_device_loss_are_terminal() {
+        for outcome in [Ok(0), Ok(7), Err(io::Error::from_raw_os_error(ENODEV))] {
+            let mut outcome = Some(outcome);
+            let result = write_frames(6, |_| outcome.take().unwrap(), |_| {
+                panic!("terminal write result must not run PREPARE");
+            }, &mut Underruns::new());
+            assert!(result.is_err());
+        }
     }
 }

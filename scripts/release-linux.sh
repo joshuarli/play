@@ -1,5 +1,5 @@
-#!/bin/bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIST="$ROOT/dist"
@@ -10,11 +10,12 @@ STAGE="$ROOT/.work/tmp/release-linux"
 "$ROOT/scripts/build-linux.sh"
 "$ROOT/scripts/audit-linux.sh"
 
-runtime_packages=$(apk list -I 2>/dev/null |
-    awk '$1 ~ /^(musl|zlib|vulkan-loader|wayland-libs-client|alsa-lib|fontconfig|harfbuzz|freetype)-[0-9]/ {print "  " $1}' |
-    sort)
-[ "$(printf '%s\n' "$runtime_packages" | wc -l)" -eq 8 ] || {
-    printf 'error: expected eight runtime packages, found:\n%s\n' "$runtime_packages" >&2
+installed_packages=$(apk list -I 2>/dev/null)
+runtime_packages=$(printf '%s\n' "$installed_packages" |
+    awk '$1 ~ /^(musl|zlib|vulkan-loader|wayland-libs-client|fontconfig|harfbuzz|freetype)-[0-9]/ {print "  " $1}')
+runtime_packages=$(printf '%s\n' "$runtime_packages" | sort)
+[ "$(printf '%s\n' "$runtime_packages" | wc -l)" -eq 7 ] || {
+    printf 'error: expected seven runtime packages, found:\n%s\n' "$runtime_packages" >&2
     exit 1
 }
 
@@ -28,8 +29,9 @@ cat >"$STAGE/README" <<README
 Player for Linux x86-64 on musl
 
 It plays local files only, with vo=gpu-next over Vulkan and Wayland and ALSA
-audio. It links the vendored FFmpeg runtime built from this repository's
-stripped Deckard-derived FFmpeg 9.1 tree (LGPL), bundled under lib/:
+audio through Linux PCM device nodes. It links the vendored FFmpeg runtime
+built from this repository's stripped Deckard-derived FFmpeg 9.1 tree (LGPL),
+bundled under lib/:
 
 FFmpeg runtime: $runtime
 
@@ -73,6 +75,7 @@ tar -xJf "$TARBALL" -C "$VERIFY"
     exit 1
 }
 cmp "$VERIFY/bin/player" "$DIST/player"
-"$VERIFY/bin/player" --version | sed -n 1,3p
+version=$("$VERIFY/bin/player" --version)
+printf '%s\n' "$version" | sed -n 1,3p
 PLAYER="$VERIFY/bin/player" "$ROOT/scripts/audit-linux.sh" >/dev/null
 printf 'release-linux: %s\n' "$TARBALL"

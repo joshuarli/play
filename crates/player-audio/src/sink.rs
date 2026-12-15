@@ -1,3 +1,6 @@
+/// The playback scheduler's target queue depth in seconds.
+pub const AUDIO_HIGH_WATER: f64 = 0.12;
+
 pub enum SinkKind {
     Null,
     Default,

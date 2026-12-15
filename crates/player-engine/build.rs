@@ -8,11 +8,6 @@ fn main() {
     if target != "linux" {
         return;
     }
-    // Build-script link-args do not propagate to dependent crates the way
-    // link-lib and link-search do, so the engine repeats the ALSA link that
-    // player-audio emits for its own targets. Absolute path because the musl
-    // cross-linker does not search /usr/lib for -l names.
-    println!("cargo:rustc-link-arg=/usr/lib/libasound.so");
     // The renderer closure is owned by player-output's linux-link.args;
     // read it there instead of copying it here.
     player_build::emit_linux_closure(

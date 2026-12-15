@@ -195,8 +195,8 @@ pub struct EngineAudio {
 }
 
 impl EngineAudio {
-    pub fn open(info: &StreamInfo, target_rate: u32) -> Result<Self, String> {
-        let core = PacketDecoder::open(info, target_rate)?;
+    fn open(info: &StreamInfo, target_rate: u32, layout: player_audio::mix::Layout) -> Result<Self, String> {
+        let core = PacketDecoder::open_with_layout(info, target_rate, layout)?;
         Ok(EngineAudio {
             channels: core.target_layout().channels() as u16,
             layout: core.target_layout(),
@@ -731,7 +731,12 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
                 };
                 let audio_output = Some(sink.backend_name());
                 let rate = sink.rate();
-                let audio = EngineAudio::open(&info, rate)?;
+                let output_layout = match sink.channels() {
+                    1 => player_audio::mix::Layout::Mono,
+                    2 => player_audio::mix::Layout::Stereo,
+                    count => return Err(format!("unsupported playback layout with {count} channels")),
+                };
+                let audio = EngineAudio::open(&info, rate, output_layout)?;
                 (sink, audio, audio_output)
             } else {
                 let sink: Box<dyn AudioSink> = Box::new(NullSink::new(2, 48_000));
@@ -1230,7 +1235,7 @@ mod tests {
             stream: 0, kind: StreamKind::Audio, pts: Some(pts), duration: Some(0.01),
             payload: (0..441).flat_map(|_| value.to_le_bytes()).collect(),
         };
-        let mut audio = EngineAudio::open(&info, 48_000).unwrap();
+        let mut audio = EngineAudio::open(&info, 48_000, player_audio::mix::Layout::Mono).unwrap();
         audio.send(packet(1.0, 12_000)).unwrap();
         let first = audio.drain().unwrap();
         audio.send(packet(1.25, -12_000)).unwrap();

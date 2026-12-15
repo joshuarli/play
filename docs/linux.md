@@ -26,7 +26,6 @@ Besides the four FFmpeg runtime libraries (`libavformat`, `libavcodec`, `libswsc
 | `libz.so.1` (screenshot PNG compression) | `zlib` |
 | `libvulkan.so.1` | `vulkan-loader` |
 | `libwayland-client.so.0` | `wayland-libs-client` |
-| `libasound.so.2` | `alsa-lib` |
 | `librust_fontconfig.so.5.0.2` | `laputa-systems/rust-fontconfig` (built by `scripts/build-rust-fontconfig-linux.sh`; Laputa package `rust-fontconfig`) |
 | `libharfbuzz.so.0` | `harfbuzz` |
 | `libfreetype.so.6` | `freetype` |
@@ -46,9 +45,28 @@ The VA driver comes from the host, the same way the Vulkan ICD does: `mesa-va-ga
 
 `tests/run.sh linux-gpu-next` starts `weston --backend=headless` on a private socket under `.work/tmp`, selects Mesa lavapipe through `VK_DRIVER_FILES`, and plays the 1080p measurement fixture through `--vo=gpu-next --gpu-context=waylandvk`. lavapipe is a software device, so the gate passes `--gpu-sw=yes`; the shipped player has no such default. It also passes `--vulkan-swap-mode=mailbox`: with the default FIFO mode this headless compositor never releases swapchain buffers and `vkAcquireNextImageKHR` blocks after a few frames. FIFO pacing, fractional scale, and `wp_presentation` timing are not covered by the headless gate and stay with the owner checks on a real compositor.
 
-## ALSA
+## ALSA PCM
 
-`tests/run.sh linux-audio` plays the mono, stereo, and 5.1 audio fixtures with `--ao=alsa --audio-device=alsa/null --audio-channels=auto`, then checks pause, seek, and device selection on the stereo fixture. ALSA's `null` PCM is built into `libasound`, so the gate needs no sound card and loads no plugin. The engine opens the named ALSA device and chooses mono for an initial mono track or stereo otherwise; it retains that output layout on track switches. The 5.1 fixture therefore exercises downmixing, not a six-channel device layout. The gate starts paused and keeps the file open so `audio-params` stays readable. Audibility, channel placement, and underruns on real hardware are owner checks, and the release must not rely on the `default` PCM, which may route through a shared plugin.
+Player opens Linux playback nodes directly. Use `--audio-device=alsa/pcmC0D0p` to select card 0, device 0, or pass its full path under `/dev/snd`. Automatic selection tries playback nodes in numeric card and device order and opens the first compatible one. The user needs read and write access to the node. ALSA configuration and plugin names are outside this interface. Use `--ao=null` to run without a PCM device.
+
+Play negotiates interleaved S16_LE or S32_LE, trying the requested layout and rate first, with stereo and 48 kHz as fallbacks. The decoder converts to the negotiated rate and layout and retains them on track changes. Surround sources currently enter the engine's stereo downmix. Devices that report batched block transfers and explicit application-pointer synchronization receive complete periods. Play buffers the partial period and pads it with silence at EOF so virtio-snd can deliver the final samples. Hardware pause preserves the kernel queue. On devices without pause, Play drains and prepares the stream before holding playback. Seek discards both queued and buffered frames.
+
+PCM negotiation targets a 20 ms period and a 160 ms buffer. If the device rejects the exact sizes, Play retries with bounded intervals to accommodate hardware alignment and keep the buffer above the scheduler's 120 ms queue target. If system suspend invalidates a hardware pause, resuming prepares the device again and playback continues with an empty kernel queue.
+
+The x86-64 and little-endian aarch64 ABI follows Linux v7.0, with TinyALSA 2.0.0 as a transition reference. `player-audio` uses `HW_REFINE`, `HW_PARAMS`, `SW_PARAMS`, `PREPARE`, `WRITEI_FRAMES`, `DELAY`, `PAUSE`, `DROP` and `DRAIN`. It closes the PCM file descriptor by ownership. [Linux PCM header](https://github.com/torvalds/linux/blob/v7.0/include/uapi/sound/asound.h), [generic ioctl encoding](https://github.com/torvalds/linux/blob/v7.0/include/uapi/asm-generic/ioctl.h), [TinyALSA 2.0.0](https://github.com/tinyalsa/tinyalsa/blob/v2.0.0/src/pcm.c)
+
+The runtime audit checks the ELF dependency closure and scans its resolved objects for an ALSA library name or PCM loader symbol.
+
+`tests/run.sh linux-audio` exercises device selection errors without a sound card. For a WAV acceptance test, build the guest probe against the production `AudioSink` implementation and run it on the pinned Alpine kernel and QEMU. The runner pins QEMU 11.1.2-r0, `pc-q35-9.2`, the Alpine `linux-stable` 7.2.9-r2 kernel and configuration, and BusyBox 1.38.0-r7. Use the modules for that same kernel release and KVM.
+
+```sh
+mkdir -p .work/tmp
+kache rustc --edition 2024 -C link-arg=-fuse-ld=mold \
+    crates/player-audio/tests/guest/pcm.rs -o .work/tmp/pcm-guest
+python3 tests/direct_pcm_vm.py .work/tmp/pcm-guest
+```
+
+The guest asserts PCM state and reads kernel transfer counts for the short-write case. The host compares the captured WAV samples and counts against the expected stereo signals. Each scenario gets a fresh guest and output file. To run the released CLI in the same guest, add `--player-root ROOT` with the released `bin/player`, its loader and the resolved ELF dependencies under `ROOT/lib`.
 
 ## Fixtures
 
