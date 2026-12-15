@@ -204,6 +204,12 @@ fn owned_plane_dims(format: c_int, width: i32, height: i32, index: usize) -> Opt
             _ => Some((0, 0)),
         };
     }
+    if format == AV_PIX_FMT_RGBA {
+        return match index {
+            0 => Some((width * 4, height)),
+            _ => Some((0, 0)),
+        };
+    }
     let bytes = match format {
         AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV444P | AV_PIX_FMT_GRAY8
         | AV_PIX_FMT_YUVJ420P | AV_PIX_FMT_YUVJ422P | AV_PIX_FMT_YUVJ444P => 1,
@@ -678,6 +684,7 @@ pub struct VideoSession {
     hevc_ready: std::collections::VecDeque<VideoFrame>,
     mjpeg_ready: std::collections::VecDeque<VideoFrame>,
     mjpeg: bool,
+    png: bool,
     #[cfg(target_os = "macos")]
     vt: Option<crate::vt::VtDecoder>,
     #[cfg(target_os = "macos")]
@@ -898,6 +905,49 @@ impl VideoSession {
         geometry: VideoGeometry,
         allow_rav1d: bool,
     ) -> Result<Self, String> {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "png" {
+            return Ok(VideoSession {
+                session,
+                stream_index,
+                context: ptr::null_mut(),
+                wanted: ptr::null_mut(),
+                rav1d: None,
+                rav1d_pending: None,
+                vp9: None,
+                h264: None,
+                h264_extradata: Vec::new(),
+                hevc: None,
+                hevc_params: Vec::new(),
+                hevc_nal_len: 4,
+                hevc_buffer: std::collections::BTreeMap::new(),
+                hevc_pts: Vec::new(),
+                hevc_ready: std::collections::VecDeque::new(),
+                mjpeg_ready: std::collections::VecDeque::new(),
+                mjpeg: false,
+                png: true,
+                #[cfg(target_os = "macos")]
+                vt: None,
+                #[cfg(target_os = "macos")]
+                vt_extradata: Vec::new(),
+                #[cfg(target_os = "macos")]
+                vt_ten_bit: false,
+                #[cfg(target_os = "macos")]
+                vt_hevc: false,
+                #[cfg(target_os = "macos")]
+                vt_reorder: std::collections::BTreeMap::new(),
+                #[cfg(target_os = "macos")]
+                vt_ready: std::collections::VecDeque::new(),
+                #[cfg(target_os = "macos")]
+                vt_drained: false,
+                #[cfg(target_os = "macos")]
+                vt_seq: 0,
+                vp9_ready: std::collections::VecDeque::new(),
+                native_colorspace: info.color_space,
+                native_color_range: info.color_range,
+                time_base: info.time_base,
+                geometry,
+            });
+        }
         if allow_rav1d && hw == HwRequest::None && info.codec_name == "mjpeg" {
             return Ok(VideoSession {
                 session,
@@ -917,6 +967,7 @@ impl VideoSession {
                 hevc_ready: std::collections::VecDeque::new(),
                 mjpeg_ready: std::collections::VecDeque::new(),
                 mjpeg: true,
+                png: false,
                 #[cfg(target_os = "macos")]
                 vt: None,
                 #[cfg(target_os = "macos")]
@@ -964,6 +1015,7 @@ impl VideoSession {
                     hevc_ready: std::collections::VecDeque::new(),
                     mjpeg_ready: std::collections::VecDeque::new(),
                     mjpeg: false,
+                    png: false,
                     vp9_ready: std::collections::VecDeque::new(),
                     native_colorspace: info.color_space,
                     native_color_range: info.color_range,
@@ -1009,6 +1061,7 @@ impl VideoSession {
                 hevc_ready: std::collections::VecDeque::new(),
                 mjpeg_ready: std::collections::VecDeque::new(),
                 mjpeg: false,
+                png: false,
                 vp9_ready: std::collections::VecDeque::new(),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
@@ -1051,6 +1104,7 @@ impl VideoSession {
                 hevc_ready: std::collections::VecDeque::new(),
                 mjpeg_ready: std::collections::VecDeque::new(),
                 mjpeg: false,
+                png: false,
                 vp9_ready: std::collections::VecDeque::new(),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
@@ -1093,6 +1147,7 @@ impl VideoSession {
                 hevc_ready: std::collections::VecDeque::new(),
                 mjpeg_ready: std::collections::VecDeque::new(),
                 mjpeg: false,
+                png: false,
                 vp9_ready: std::collections::VecDeque::new(),
                 native_colorspace: 0,
                 native_color_range: 0,
@@ -1150,6 +1205,7 @@ impl VideoSession {
                         hevc_ready: std::collections::VecDeque::new(),
                         mjpeg_ready: std::collections::VecDeque::new(),
                         mjpeg: false,
+                        png: false,
                         vt: Some(decoder),
                         vt_extradata: info.extradata.clone(),
                         vt_ten_bit: ten_bit,
@@ -1218,6 +1274,7 @@ impl VideoSession {
             hevc_ready: std::collections::VecDeque::new(),
             mjpeg_ready: std::collections::VecDeque::new(),
             mjpeg: false,
+            png: false,
             vp9_ready: std::collections::VecDeque::new(),
             native_colorspace: 0,
             native_color_range: 0,
@@ -1306,7 +1363,7 @@ impl VideoSession {
         if self.vt.is_some() {
             return AV_PIX_FMT_VIDEOTOOLBOX;
         }
-        if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() || self.mjpeg {
+        if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() || self.mjpeg || self.png {
             return AV_PIX_FMT_NONE;
         }
         // SAFETY: the context is live.
@@ -1461,7 +1518,38 @@ impl VideoSession {
         })
     }
 
+    fn png_frame(&self, image: oxideav_png::RgbaImage, pts_ticks: Option<i64>) -> Result<VideoFrame, String> {
+        let width = i32::try_from(image.width).unwrap_or(0);
+        let height = i32::try_from(image.height).unwrap_or(0);
+        if image.data.len() != (width.max(0) as usize) * (height.max(0) as usize) * 4 {
+            return Err("png decoded size mismatch".to_string());
+        }
+        Ok(VideoFrame {
+            frame: ptr::null_mut(),
+            rav1d: None,
+            owned_planes: Some(OwnedPlanes {
+                y: image.data,
+                u: Vec::new(),
+                v: Vec::new(),
+            }),
+            vt_buffer: ptr::null_mut(),
+            owned_width: width,
+            owned_height: height,
+            owned_format: AV_PIX_FMT_RGBA,
+            owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
+            owned_colorspace: self.native_colorspace,
+            owned_color_range: self.native_color_range,
+            geometry: self.geometry,
+        })
+    }
+
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
+        if self.png {
+            let image = oxideav_png::decode_rgba8(data).map_err(|error| format!("png decode failed: {error}"))?;
+            let frame = self.png_frame(image, pts_ticks)?;
+            self.mjpeg_ready.push_back(frame);
+            return Ok(true);
+        }
         if self.mjpeg {
             let image = oxideav_mjpeg::decode(data).map_err(|error| format!("mjpeg decode failed: {error}"))?;
             let frame = self.mjpeg_frame(image, pts_ticks)?;
@@ -1790,7 +1878,7 @@ impl VideoSession {
     }
 
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
-        if self.mjpeg {
+        if self.mjpeg || self.png {
             return Ok(self.mjpeg_ready.pop_front());
         }
         #[cfg(target_os = "macos")]
@@ -1872,7 +1960,7 @@ impl VideoSession {
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
-        if self.mjpeg {
+        if self.mjpeg || self.png {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
@@ -1932,7 +2020,7 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) {
-        if self.mjpeg {
+        if self.mjpeg || self.png {
             self.mjpeg_ready.clear();
             return;
         }
@@ -2526,6 +2614,40 @@ mod tests {
         assert_eq!(candidate.height(), reference.height());
         assert_eq!(candidate.format(), reference.format());
         assert_eq!(trimmed_planes(&candidate), trimmed_planes(&reference), "frame planes");
+    }
+
+    #[test]
+    fn png_matches_libavcodec_on_cover_fixture() {
+        let decode_cover = |allow_native: bool| -> VideoFrame {
+            let path = fixture("audio-cover.flac");
+            let session = MediaSession::open(&path).expect("fixture opens");
+            let attachment = session.attachments().expect("attachments").into_iter().next().expect("attachment");
+            let info = session
+                .streams()
+                .into_iter()
+                .find(|stream| stream.kind == StreamKind::Video)
+                .expect("cover stream");
+            let geometry = session.video_geometry(info.index);
+            let mut decoder = VideoSession::open_decoder_choice(
+                Some(session),
+                info.index,
+                &info,
+                HwRequest::None,
+                geometry,
+                allow_native,
+            )
+            .expect("decoder opens");
+            assert!(decoder.send_ticks(&attachment.data, Some(0)).expect("send"));
+            decoder.receive().expect("receive").expect("frame")
+        };
+        let reference = decode_cover(false);
+        let candidate = decode_cover(true);
+        assert_eq!(candidate.width(), reference.width());
+        assert_eq!(candidate.height(), reference.height());
+        let (width, height) = (reference.width(), reference.height());
+        let reference_rgb = reference.to_rgb24(width, height).expect("reference rgb24");
+        let candidate_rgb = candidate.to_rgb24(width, height).expect("candidate rgb24");
+        assert_eq!(candidate_rgb, reference_rgb, "rgb24 pixels");
     }
 
     #[test]

@@ -106,6 +106,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "compcol"
+version = "0.8.3"
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -398,6 +402,13 @@ name = "oxideav-mjpeg"
 version = "0.1.17"
 
 [[package]]
+name = "oxideav-png"
+version = "0.1.15"
+dependencies = [
+ "compcol",
+]
+
+[[package]]
 name = "oxideav-vp9"
 version = "0.0.16"
 dependencies = [
@@ -525,6 +536,7 @@ dependencies = [
  "oxideav-h264",
  "oxideav-h265",
  "oxideav-mjpeg",
+ "oxideav-png",
  "oxideav-vp9",
  "player-build",
  "player-core",
