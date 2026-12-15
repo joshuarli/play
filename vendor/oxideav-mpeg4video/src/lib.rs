@@ -327,14 +327,12 @@ pub mod bitreader;
 pub mod bitwriter;
 pub mod block; // mixed: `BlockAssemblyError` stays visible
 pub mod bvop; // mixed: `BVopMbParseError` stays visible
-pub mod bvop_encode;
 #[doc(hidden)]
 pub mod bvop_field_direct;
 #[doc(hidden)]
 pub mod bvop_field_motion;
 #[doc(hidden)]
 pub mod bvop_field_predictor;
-pub mod bvop_interlaced_encode;
 pub mod bvop_mv; // mixed: `BVopMvDriverError` stays visible
 #[doc(hidden)]
 pub mod bvop_prediction;
@@ -345,10 +343,8 @@ pub mod compat;
 pub mod data_partition; // mixed: `DataPartitionError` stays visible
 pub mod decoder;
 #[doc(hidden)]
-pub mod encoder;
 pub mod extended_padding;
 pub mod fdct;
-pub mod field_encode;
 #[doc(hidden)]
 pub mod field_motion;
 pub mod frame_decode; // mixed: `FrameDecodeError` stays visible
@@ -367,7 +363,6 @@ pub mod interlaced_padding;
 pub mod inverse_quant;
 #[doc(hidden)]
 pub mod inverse_sadct;
-pub mod ivop_encode;
 pub mod macroblock; // mixed: `MacroblockParseError` stays visible
 pub mod mb_quant;
 pub mod motion; // mixed: `MotionParseError` / `DirectMvError` stay visible
@@ -376,12 +371,10 @@ pub mod mv_predictor_grid; // mixed: `MvGridError` stays visible
 pub mod neighbour;
 #[doc(hidden)]
 pub mod obmc;
-pub mod packet_encode;
 #[doc(hidden)]
 pub mod perspective_warp;
 #[doc(hidden)]
 pub mod predictor;
-pub mod pvop_encode;
 pub mod pvop_mv; // mixed: `PvopMvError` stays visible
 #[doc(hidden)]
 pub mod quantise;
@@ -402,14 +395,11 @@ pub mod scan; // mixed: `InverseScanError` stays visible
 #[doc(hidden)]
 pub mod sequence;
 pub mod short_header;
-pub mod short_header_encode;
 pub mod sprite; // mixed: `SpriteTrajectoryError` stays visible
-pub mod sprite_encode;
 #[doc(hidden)]
 pub mod sprite_piece;
 #[doc(hidden)]
 pub mod static_sprite;
-pub mod svop_encode;
 pub mod texture; // mixed: `TextureParseError` stays visible
 #[doc(hidden)]
 pub mod transform_select;
@@ -419,7 +409,6 @@ pub mod vector_padding; // mixed: `VectorPaddingError` stays visible
 #[doc(hidden)]
 pub mod vertical_padding;
 pub mod video_packet; // mixed: `VideoPacketParseError` stays visible
-pub mod vlc_encode;
 pub mod vol; // mixed: `VolHeader` + parse-error / field types stay visible
 pub mod vop; // mixed: `VopCodingType` / `VopParseError` stay visible
 pub mod vop_decode; // mixed: `VopDecodeError` stays visible
@@ -871,7 +860,6 @@ impl From<SpriteTrajectoryError> for Error {
 }
 
 pub use decoder::{Mpeg4DecoderOptions, Mpeg4PacketDecoder, make_decoder};
-pub use encoder::{Mpeg4EncoderOptions, Mpeg4VideoEncoder, make_encoder};
 
 /// Register the MPEG-4 Part 2 Visual decoder with the runtime codec
 /// registry under the id `mpeg4video`, claiming the common container
@@ -889,7 +877,6 @@ pub fn register(ctx: &mut RuntimeContext) {
 
     let mut caps = CodecCapabilities::video("mpeg4video_sw");
     caps.decode = true;
-    caps.encode = true;
     caps.lossy = true;
 
     ctx.codecs.register(
@@ -897,8 +884,6 @@ pub fn register(ctx: &mut RuntimeContext) {
             .capabilities(caps)
             .decoder(decoder::make_decoder)
             .decoder_options::<Mpeg4DecoderOptions>()
-            .encoder(encoder::make_encoder)
-            .encoder_options::<Mpeg4EncoderOptions>()
             .tags([
                 CodecTag::fourcc(b"XVID"),
                 CodecTag::fourcc(b"DIVX"),

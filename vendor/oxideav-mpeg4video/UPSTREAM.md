@@ -7,6 +7,6 @@ Vendored as plain source for the RUST-8 MPEG-4 Part 2 software decoder. Integrat
 - `benches/`, `fuzz/` and `tests/` not vendored.
 - `Cargo.toml`: bench target removed; `oxideav-core` is a path dependency on the vendored sibling.
 
-The crate's encoder modules are retained but unused by Play; pruning them is follow-up work.
+Encoder side pruned (Play decodes only): `encoder.rs` and the ten `*_encode.rs` modules (427 KB total) removed with their `lib.rs` declarations, the `Mpeg4VideoEncoder` re-export, and the registry encoder registration; decoder references to `vlc_encode` were doc comments only. The MPEG-4 differential test passes.
 
 `git log -- vendor/oxideav-mpeg4video` lists every local change.
