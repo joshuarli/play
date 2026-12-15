@@ -235,3 +235,18 @@ Unpaced decode throughput baseline (2026-12-15, M-series Mac, release profile, m
 | av1 1080p | 705 | 848 | 1.2x slower |
 
 Every Rust backend still clears realtime at these sizes (worst case 83 fps at 4K), but headroom over lavc is thin outside AV1 (rav1d). Adapter-side costs worth profiling before touching vendored decoders: HEVC/H264 sample copies into owned buffers, VP9 plane handling, and scalar conversion paths. Re-run after the VideoSession enum refactor to confirm no regression. Forge stays a parallel lane; Cargo/LLVM remains the default build. Cold plain-Cargo comparison on this host from repo records: `make test` 202 s warm (different scope: full gates, not just build).
+
+Post-baseline adapter optimization (2026-12-15, same bench, interleaved runs): `hevc_frame` packed samples with a per-sample push loop; bulk slice writes (8-bit narrowing) and byte copies (10-bit rows) took HEVC 1080p from 280 to 362 fps (+29%) and HEVC Main10 4K from 74 to 93 fps (+25%). H.264/VP9 packers were already row-bulk (VP9 8-bit collect, H.264 row memcpy); profiles (`sample`) put remaining time in the vendored kernels themselves: H.264 `mc::gather`/residual-write/CABAC/deblock, HEVC motion field/residual/inter-prediction, VP9 token reading with the main thread mostly waiting on workers.
+
+Forge versus LLVM unpaced decode (2026-12-15, macOS, release profile, `forge build --no-llvm-fallback`, median of 3 interleaved runs; lavc control column stable within ~1% between the two binaries, so host drift does not explain the deltas; LLVM column is the post-optimization baseline above):
+
+| Workload | LLVM rust fps | Forge rust fps | Forge delta |
+| --- | --- | --- | --- |
+| h264 1080p | 298 | 233 | -22% |
+| h264 4K | 84 | 73 | -13% |
+| hevc 1080p | 362 | 231 | -36% |
+| hevc-main10 4K | 93 | 60 | -35% |
+| vp9 1080p | 106 | 47 | -56% |
+| av1 1080p (rav1d) | 707 | 687 | -3% |
+
+Forge-generated Rust decode code is materially slower than LLVM on every scalar-Rust decoder (worst VP9), while rav1d (mostly assembly) is near parity. Treat this as a Forge backend quality gap to reduce against the bench fixtures, not a Play media regression; LLVM stays the default build and Forge stays a development-speed lane until the gap closes.
