@@ -6,6 +6,6 @@ Vendored as plain source for the RUST-8 PNG cover-art decoder prerequisite, used
 
 - `benches/`, `examples/`, `fuzz/`, `tests/` and `notes/` not vendored.
 - `Cargo.toml`: `compcol` is a path dependency on `../compcol` (vendored sibling, zlib+alloc features only as upstream requests); dev-dependencies and bench target removed.
-- The crate's encoder modules are retained but unused by Play; pruning them is follow-up work.
+- Encoder side pruned (Play decodes only): `encoder.rs` (107 KB) removed, the `encode*` functions removed from `api.rs`, and their re-exports removed from `lib.rs`. Source under `src/` is now 764 KB; the PNG differential test passes.
 
 `git log -- vendor/oxideav-png` lists every local change.

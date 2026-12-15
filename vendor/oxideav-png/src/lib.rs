@@ -164,7 +164,6 @@ pub mod chunk;
 pub mod container;
 pub mod decoder;
 pub mod depth;
-pub mod encoder;
 pub mod error;
 pub mod filter;
 pub mod gamma;
@@ -189,16 +188,11 @@ mod zstream;
 // with `default-features = false`.
 pub use api::{
     decode, decode_all, decode_all_with, decode_from, decode_rgb8, decode_rgba8, decode_with,
-    encode, encode_all, encode_rgb8, encode_rgba8, encode_to, info, probe,
+    info, probe,
 };
 #[allow(deprecated)]
 pub use api::{decode_png, decode_png_over_background, decode_png_to_rgba};
 pub use decoder::decode_over_background;
-pub use encoder::EncodeOptions;
-#[allow(deprecated)]
-pub use encoder::PngEncoderOptions;
-#[allow(deprecated)]
-pub use encoder::{encode_png_image, encode_png_image_threaded, encode_png_image_with_options};
 pub use error::{Error, PngError, Result};
 #[allow(deprecated)]
 pub use image::RgbaBitmap;
@@ -211,7 +205,6 @@ pub use order::{ChunkOrder, ChunkSlot};
 pub use sideinfo::XMP_KEYWORD;
 
 // ---- PNG-specific depth (the contract is a floor, not a ceiling) ----------
-pub use api::{encode_into, encode_plane};
 pub use apng::{Blend as ApngBlend, Disposal as ApngDisposal};
 pub use chunk::{ChunkType, ColourType};
 pub use decoder::CODEC_ID_STR;
@@ -222,11 +215,6 @@ pub use decoder::{
 pub use depth::{
     max_sample, recover_sbit, rescale_16bit_to_8bit, rescale_16bit_to_8bit_via_sbit,
     rescale_sample, scale_up_bit_replication, scale_up_zero_fill,
-};
-pub use encoder::{
-    ApngFrameSpec, DEFAULT_COMPRESSION_LEVEL, encode_apng, encode_apng_frames,
-    encode_apng_frames_threaded, encode_apng_frames_with_options, encode_apng_threaded,
-    encode_apng_with_options,
 };
 pub use filter::{FilterStrategy, FilterType};
 pub use gamma::{

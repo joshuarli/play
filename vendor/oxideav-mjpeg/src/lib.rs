@@ -198,7 +198,6 @@ pub mod convert;
 #[cfg(not(target_os = "none"))]
 pub mod decoder;
 #[cfg(not(target_os = "none"))]
-pub mod encoder;
 #[cfg(not(target_os = "none"))]
 pub mod error;
 #[cfg(not(target_os = "none"))]
@@ -210,20 +209,12 @@ pub mod jpeg;
 #[cfg(not(target_os = "none"))]
 pub mod metadata;
 #[cfg(not(target_os = "none"))]
-pub mod rtp;
 #[cfg(not(target_os = "none"))]
 pub mod t81;
 
-#[cfg(all(feature = "registry", not(target_os = "none")))]
-pub mod container;
 
-#[cfg(all(feature = "registry", not(target_os = "none")))]
-pub mod mjpeg_container;
 
-#[cfg(all(feature = "registry", not(target_os = "none")))]
-pub mod registry;
 
-pub mod stream;
 
 pub const CODEC_ID_STR: &str = "mjpeg";
 

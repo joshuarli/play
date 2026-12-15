@@ -3020,7 +3020,7 @@ pub type JpegEncodeOptions = EncodeOptions;
 impl Default for EncodeOptions {
     fn default() -> Self {
         EncodeOptions {
-            quality: crate::encoder::DEFAULT_QUALITY,
+            quality: 75,
             tables: HuffmanTables::Optimal,
             process: JpegProcess::Sequential,
             precision: 8,
