@@ -38,7 +38,7 @@ done
 mapfile -t ffmpeg_sonames < <(python3 - "$RUNTIME/share/ffmpeg-build/manifest.json" <<'PY'
 import json, sys
 libraries = json.load(open(sys.argv[1]))["libraries"]
-for name in ("libavformat", "libavcodec", "libavutil", "libswscale"):
+for name in ("libavformat", "libavcodec", "libavutil"):
     print(libraries[name]["soname"])
 PY
 )

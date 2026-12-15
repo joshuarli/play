@@ -327,59 +327,104 @@ impl VideoFrame {
         if width <= 0 || height <= 0 {
             return Err("target image has no size".to_string());
         }
-        let mut source: [*const u8; 4] = [ptr::null(); 4];
-        let mut stride: [c_int; 4] = [0; 4];
-        let mut planes = 0;
-        for index in 0..4 {
-            if let Some((data, linesize)) = self.plane(index) {
-                source[index] = data.as_ptr();
-                stride[index] = linesize as c_int;
-                planes += 1;
+        if self.is_hardware() {
+            return Err("hardware frame needs software transfer".to_string());
+        }
+        let sw = self.width().max(0) as usize;
+        let sh = self.height().max(0) as usize;
+        if sw == 0 || sh == 0 {
+            return Err("decoded frame has no size".to_string());
+        }
+        let tw = width as usize;
+        let th = height as usize;
+        let format = self.format();
+        fn axis(at: usize, dst: usize, src: usize) -> (usize, usize, f32) {
+            let f = ((at as f32 + 0.5) * (src as f32 / dst as f32) - 0.5).clamp(0.0, (src - 1) as f32);
+            let lo = f.floor() as usize;
+            (lo, (lo + 1).min(src - 1), f - lo as f32)
+        }
+        fn sample(data: &[u8], stride: usize, sx: (usize, usize, f32), sy: (usize, usize, f32), bytes: usize, offset: usize) -> f32 {
+            let (x0, x1, fx) = sx;
+            let (y0, y1, fy) = sy;
+            let get = |x: usize, y: usize| -> f32 {
+                let at = y * stride + x * bytes + offset;
+                if bytes == 2 {
+                    f32::from(u16::from_le_bytes([data[at], data[at + 1]])) * (255.0 / 1023.0)
+                } else {
+                    f32::from(data[at])
+                }
+            };
+            let top = get(x0, y0) * (1.0 - fx) + get(x1, y0) * fx;
+            let bottom = get(x0, y1) * (1.0 - fx) + get(x1, y1) * fx;
+            top * (1.0 - fy) + bottom * fy
+        }
+        fn clamp_u8(value: f32) -> u8 {
+            value.round().clamp(0.0, 255.0) as u8
+        }
+        let mut pixels = vec![0u8; tw * th * 3];
+        if format == AV_PIX_FMT_RGB24 || format == AV_PIX_FMT_RGBA {
+            let bpp = if format == AV_PIX_FMT_RGBA { 4 } else { 3 };
+            let (data, stride) = self.plane(0).ok_or("decoded frame has no planes")?;
+            for y in 0..th {
+                let sy = axis(y, th, sh);
+                for x in 0..tw {
+                    let sx = axis(x, tw, sw);
+                    for channel in 0..3 {
+                        pixels[(y * tw + x) * 3 + channel] = clamp_u8(sample(data, stride, sx, sy, bpp, channel));
+                    }
+                }
             }
+            return Ok(pixels);
         }
-        if planes == 0 {
-            return Err("decoded frame has no planes".to_string());
-        }
-        let mut pixels = vec![0u8; width as usize * height as usize * 3];
-        let mut destination: [*mut u8; 4] = [ptr::null_mut(); 4];
-        destination[0] = pixels.as_mut_ptr();
-        let destination_stride: [c_int; 4] = [width * 3, 0, 0, 0];
-        // SAFETY: the frame owns its planes and stays alive for the call; the
-        // destination buffer holds width * height * 3 writable bytes.
-        let context = unsafe {
-            sws_getContext(
-                self.width(),
-                self.height(),
-                self.format(),
-                width,
-                height,
-                AV_PIX_FMT_RGB24,
-                SWS_BILINEAR,
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-            )
+        let (cw, ch, bytes, kind) = match format {
+            AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => ((sw + 1) / 2, (sh + 1) / 2, 1, 0),
+            AV_PIX_FMT_YUV422P => ((sw + 1) / 2, sh, 1, 0),
+            AV_PIX_FMT_YUV444P => (sw, sh, 1, 0),
+            AV_PIX_FMT_NV12 => ((sw + 1) / 2, (sh + 1) / 2, 1, 1),
+            AV_PIX_FMT_NV21 => ((sw + 1) / 2, (sh + 1) / 2, 1, 2),
+            AV_PIX_FMT_YUV420P10LE => ((sw + 1) / 2, (sh + 1) / 2, 2, 0),
+            AV_PIX_FMT_P010LE => ((sw + 1) / 2, (sh + 1) / 2, 2, 1),
+            AV_PIX_FMT_YUV422P10LE => ((sw + 1) / 2, sh, 2, 0),
+            AV_PIX_FMT_YUV444P10LE => (sw, sh, 2, 0),
+            _ => return Err(format!("unsupported pixel format {format} for rgb24 conversion")),
         };
-        if context.is_null() {
-            return Err("sws_getContext failed".to_string());
-        }
-        // SAFETY: context, source planes, and destination are live and match
-        // the sizes passed to sws_getContext.
-        let scaled = unsafe {
-            sws_scale(
-                context,
-                source.as_ptr(),
-                stride.as_ptr(),
-                0,
-                self.height(),
-                destination.as_ptr(),
-                destination_stride.as_ptr(),
-            )
+        let (y_data, y_stride) = self.plane(0).ok_or("decoded frame has no planes")?;
+        let (c1_data, c1_stride) = self.plane(1).ok_or("decoded frame has no planes")?;
+        let (c2_data, c2_stride) = if kind == 0 {
+            self.plane(2).ok_or("decoded frame has no planes")?
+        } else {
+            (c1_data, c1_stride)
         };
-        // SAFETY: context came from sws_getContext and is not used again.
-        unsafe { sws_freeContext(context) };
-        if scaled <= 0 {
-            return Err("sws_scale produced no pixels".to_string());
+        let full = self.color_range() == AVCOL_RANGE_JPEG;
+        let (cr, cg_u, cg_v, cb) = match self.color_space() {
+            AVCOL_SPC_BT709 => (1.5748, -0.1873, -0.4681, 1.8576),
+            AVCOL_SPC_BT2020_NCL => (1.4736, -0.1651, -0.5436, 1.8862),
+            _ => (1.402, -0.3441, -0.7141, 1.772),
+        };
+        for y in 0..th {
+            let sy = axis(y, th, sh);
+            let cy = axis(y, th, ch);
+            for x in 0..tw {
+                let sx = axis(x, tw, sw);
+                let cx = axis(x, tw, cw);
+                let yv = sample(y_data, y_stride, sx, sy, bytes, 0);
+                let (u_data, u_stride, u_off, v_data, v_stride, v_off) = match kind {
+                    1 => (c1_data, c1_stride, 0, c2_data, c2_stride, bytes),
+                    2 => (c1_data, c1_stride, bytes, c2_data, c2_stride, 0),
+                    _ => (c1_data, c1_stride, 0, c2_data, c2_stride, 0),
+                };
+                let uv = sample(u_data, u_stride, cx, cy, if kind == 0 { bytes } else { bytes * 2 }, u_off);
+                let vv = sample(v_data, v_stride, cx, cy, if kind == 0 { bytes } else { bytes * 2 }, v_off);
+                let (yy, uu, vv2) = if full {
+                    (yv, uv - 128.0, vv - 128.0)
+                } else {
+                    ((yv - 16.0) * (255.0 / 219.0), (uv - 128.0) * (255.0 / 224.0), (vv - 128.0) * (255.0 / 224.0))
+                };
+                let at = (y * tw + x) * 3;
+                pixels[at] = clamp_u8(yy + cr * vv2);
+                pixels[at + 1] = clamp_u8(yy + cg_u * uu + cg_v * vv2);
+                pixels[at + 2] = clamp_u8(yy + cb * uu);
+            }
         }
         Ok(pixels)
     }

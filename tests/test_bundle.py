@@ -28,7 +28,6 @@ case "$1:$2" in
     printf '\\t@rpath/libavformat.63.dylib (compatibility version 63.0.0, current version 63.0.0)\\n'
     printf '\\t@rpath/libavcodec.63.dylib (compatibility version 63.0.0, current version 63.0.0)\\n'
     printf '\\t@rpath/libavutil.61.dylib (compatibility version 61.0.0, current version 61.0.0)\\n'
-    printf '\\t@rpath/libswscale.10.dylib (compatibility version 10.0.0, current version 10.0.0)\\n' ;;
 esac
 ''')
             self.executable(tools / "strip", '''#!/usr/bin/python3
@@ -71,12 +70,11 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
                     "libavformat": {"install_name": "@rpath/libavformat.63.dylib"},
                     "libavcodec": {"install_name": "@rpath/libavcodec.63.dylib"},
                     "libavutil": {"install_name": "@rpath/libavutil.61.dylib"},
-                    "libswscale": {"install_name": "@rpath/libswscale.10.dylib"},
                 },
             }))
             runtime_lib = root / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin/lib"
             runtime_lib.mkdir(parents=True)
-            for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib", "libswscale.10.dylib"):
+            for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib"):
                 (runtime_lib / name).write_bytes(name.encode())
             linux_runtime = root / ".work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/lib"
             linux_runtime.mkdir(parents=True)
@@ -99,7 +97,7 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             self.assertEqual(library.read_bytes(), b"vulkan")
             self.assertEqual(library.stat().st_mode & 0o777, 0o444)
             self.assertFalse(linux_lib.exists())
-            for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib", "libswscale.10.dylib"):
+            for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib"):
                 bundled_ffmpeg = root / "dist/Player.app/Contents/Frameworks" / name
                 self.assertTrue(bundled_ffmpeg.is_file(), name)
             self.assertEqual((linux_runtime / "libavcodec.so.63").read_bytes(), b"linux ffmpeg")
@@ -133,7 +131,7 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             dep = contents / "Frameworks/libdep.dylib"
             prefix = root / ".work/deps/release/lib"
             calls = [line.split(" ", 1) for line in log.read_text().splitlines()]
-            ffmpeg_names = ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib", "libswscale.10.dylib")
+            ffmpeg_names = ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib")
             install_calls = [args for tool, args in calls if tool == "install_name_tool"]
             self.assertEqual(
                 {args for args in install_calls if any(name in args for name in ffmpeg_names)},
@@ -156,7 +154,7 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             )
             self.assertEqual(result.stdout.splitlines()[-1],
                              "frameworks: libavcodec.63.dylib, libavformat.63.dylib, libavutil.61.dylib, "
-                             "libdep.dylib, libswscale.10.dylib, libvulkan.1.dylib")
+                             "libdep.dylib, libvulkan.1.dylib")
             with open(contents / "Info.plist", "rb") as handle:
                 info = plistlib.load(handle)
             self.assertEqual(
@@ -197,7 +195,6 @@ case "$1:$2" in
     printf '\t@rpath/libavformat.63.dylib (compatibility version 63.0.0, current version 63.0.0)\n'
     printf '\t@rpath/libavcodec.63.dylib (compatibility version 63.0.0, current version 63.0.0)\n'
     printf '\t@rpath/libavutil.61.dylib (compatibility version 61.0.0, current version 61.0.0)\n'
-    printf '\t@rpath/libswscale.10.dylib (compatibility version 10.0.0, current version 10.0.0)\n'
     printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n'
     if [ -n "$FAKE_EXTRA_DEP" ]; then printf '\t%s (compatibility version 1.0.0, current version 1.0.0)\n' "$FAKE_EXTRA_DEP"; fi ;;
   -L:*/libvulkan.1.dylib) printf '\t@loader_path/libdep.dylib (compatibility version 1.0.0, current version 1.0.0)\n' ;;
@@ -237,12 +234,11 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
                     "libavformat": {"install_name": "@rpath/libavformat.63.dylib"},
                     "libavcodec": {"install_name": "@rpath/libavcodec.63.dylib"},
                     "libavutil": {"install_name": "@rpath/libavutil.61.dylib"},
-                    "libswscale": {"install_name": "@rpath/libswscale.10.dylib"},
                 },
             }))
             runtime_lib = root / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin/lib"
             runtime_lib.mkdir(parents=True)
-            for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib", "libswscale.10.dylib"):
+            for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib"):
                 (runtime_lib / name).write_bytes(name.encode())
             environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], FAKE_PREFIX_LIB=str(lib))
             environment.pop("FFMPEG_PREFIX", None)

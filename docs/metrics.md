@@ -178,3 +178,16 @@ Medians of 7 runs with the spread (max − min). `scripts/measure-linux.sh`; col
 The `shared-runtime` row is the first build that links the shared FFmpeg runtime (`ffmpeg-build` `runtime`, local archive at producer commit `319d819`) instead of the static SDK; the tree differed from the revision only in the local pin digest. The stripped executable is 9,566,424 B, against 20,832,216 B for the static-SDK build of 2026-11-04, because FFmpeg, dav1d, and zlib left it. `NEEDED` adds the four runtime SONAMEs and the system `libz.so.1` for screenshot PNG compression, which the SDK's static zlib used to satisfy. The runtime closure Player loads is 14,188,440 B (libavcodec 9,676,512, libswscale 2,222,128, libavformat 1,226,800, libavutil 1,063,000); the whole runtime `lib/` is 14,747,472 B and is shared with `ffmpeg` and `ffprobe`. The closure is reported, not gated.
 
 Container timings are not a gate.
+
+## Rust-native campaign baseline (RUST-0)
+
+Reference frozen at `4d6fb301528f97c1c6d21fcc93d1503d2a360c18` (the commit the reference was built from); the Deckard tree is pinned by `vendor/ffmpeg/PIN` (FFmpeg 9.1 on Deckard `31a051237911982f3ae045b5d26941ce8b323791`, dav1d `12da134eb39c7889724a90286e8383312cc62d0e` patched). Oracle for differential checks is `scripts/build-ffmpeg-vendored.sh` output built separately from any candidate tree, plus the existing corpus gates in `tests/run.sh`.
+
+Native closure at the reference, from the built artifacts:
+
+- macOS `Player.app` Frameworks and Linux tarball `lib/`: `libavformat.63`, `libavcodec.63` (dav1d and zlib static inside), `libavutil.61`, `libswscale.10` (Linux also `libva`, `libva-drm`, `libdrm`), plus libplacebo/Vulkan/MoltenVK/shaderc on macOS. Player links the first three; `libswscale` linkage was retired in RUST-3 after `to_rgb24` moved to Rust.
+- Native callsites: demux/probe/seek and packet ownership in `crates/player-media/src/session.rs`; video decode and hardware device creation in `crates/player-media/src/video.rs`; frame geometry/color reads there too. Audio decode is Symphonia (`crates/player-audio`), subtitles are Rust SubRip parsing. Screenshot PNG used zlib `compress2` until RUST-3 replaced it with flate2's Rust backend.
+
+Qualification at the reference: FFmpeg checkasm passes 3,475 tests on aarch64 macOS and 8,348 tests on x86-64 Linux musl with NASM assembly enabled (container build, 2026-12-14). The Linux build requires NASM (`nasm=3.01-r0` in the pinned container); without it the build fails instead of silently dropping to C. A/A bench noise floor for `scripts/bench.py workloads` is recorded with each slice that needs a paired comparison.
+
+Forge (RUST-F) is blocked on a backend match: Play pins `nightly-2026-11-09`, and the available prebuilt Forge backends target other rustc driver hashes (`forge doctor` fails the plugin check). Retry when a Forge release ships a backend for the pinned nightly, or when Play's toolchain pin moves to a Forge-supported nightly.

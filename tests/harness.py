@@ -2354,7 +2354,7 @@ def gate_release(results, args):
     manifest = json.loads((runtime / "share/ffmpeg-build/manifest.json").read_text())
     bundled_ffmpeg = sorted(name for name in present if re.match(r"lib(av|sw)", name))
     wanted_ffmpeg = sorted(Path(manifest["libraries"][name]["install_name"]).name
-                             for name in ("libavformat", "libavcodec", "libavutil", "libswscale"))
+                             for name in ("libavformat", "libavcodec", "libavutil"))
     results.check("release: FFmpeg bundled in Frameworks", bundled_ffmpeg == wanted_ffmpeg,
                   f"bundled {bundled_ffmpeg}, manifest wants {wanted_ffmpeg}")
     licenses = app / "Contents/Resources/licenses"
@@ -2364,7 +2364,7 @@ def gate_release(results, args):
                   and (licenses / "zlib-LICENSE").is_file(),
                   str(licenses))
     wanted = sorted(manifest["libraries"][name]["install_name"]
-                    for name in ("libavformat", "libavcodec", "libavutil", "libswscale"))
+                    for name in ("libavformat", "libavcodec", "libavutil"))
     linked_ffmpeg = sorted(
         line.strip().split(" (compatibility")[0]
         for line in subprocess.check_output(["otool", "-L", str(binary)], text=True).splitlines()[1:]

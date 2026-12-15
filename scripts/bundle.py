@@ -26,7 +26,7 @@ MOLTENVK_ICD = PREFIX / "share/vulkan/icd.d/MoltenVK_icd.json"
 TARGET = "aarch64-apple-darwin"
 RUNTIME = Path(os.environ.get("FFMPEG_PREFIX") or ROOT / ".work/deps/ffmpeg-runtime" / TARGET)
 MANIFEST = json.loads((RUNTIME / "share/ffmpeg-build/manifest.json").read_text())
-FFMPEG_LIBRARIES = ("libavformat", "libavcodec", "libavutil", "libswscale")
+FFMPEG_LIBRARIES = ("libavformat", "libavcodec", "libavutil")
 RUNTIME_LINK = ROOT / "dist/lib"
 
 

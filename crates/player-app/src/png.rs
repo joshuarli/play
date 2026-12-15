@@ -1,14 +1,4 @@
-use std::ffi::c_ulong;
-
-unsafe extern "C" {
-    fn compress2(
-        dest: *mut u8,
-        dest_len: *mut c_ulong,
-        source: *const u8,
-        source_len: c_ulong,
-        level: i32,
-    ) -> i32;
-}
+use std::io::Write;
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -25,23 +15,16 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Strin
         raw.push(0);
         raw.extend_from_slice(row);
     }
-    let mut compressed = vec![0u8; raw.len() + raw.len() / 8 + 1024];
-    let mut compressed_len = compressed.len() as c_ulong;
-    // SAFETY: both buffers are live, and compressed_len describes the
-    // writable destination capacity.
-    let status = unsafe {
-        compress2(
-            compressed.as_mut_ptr(),
-            &mut compressed_len,
-            raw.as_ptr(),
-            raw.len() as c_ulong,
-            6,
-        )
-    };
-    if status != 0 {
-        return Err(format!("zlib compress2 failed with {status}"));
+    let mut compressed = Vec::new();
+    {
+        let mut encoder = flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::new(6));
+        encoder
+            .write_all(&raw)
+            .map_err(|error| format!("zlib encode failed: {error}"))?;
+        encoder
+            .finish()
+            .map_err(|error| format!("zlib encode failed: {error}"))?;
     }
-    compressed.truncate(compressed_len as usize);
 
     let mut png = Vec::new();
     png.extend_from_slice(&SIGNATURE);
@@ -92,6 +75,7 @@ impl Crc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn encodes_a_png_header_and_payload() {
@@ -102,6 +86,18 @@ mod tests {
         assert_eq!(&png[16..20], &4u32.to_be_bytes());
         assert_eq!(&png[20..24], &4u32.to_be_bytes());
         assert!(png.windows(4).any(|window| window == b"IEND"));
+        let idat_at = png.windows(4).position(|window| window == b"IDAT").expect("IDAT");
+        let idat_len = u32::from_be_bytes(png[idat_at - 4..idat_at].try_into().expect("length")) as usize;
+        let mut raw = Vec::new();
+        flate2::read::ZlibDecoder::new(&png[idat_at + 4..idat_at + 4 + idat_len])
+            .read_to_end(&mut raw)
+            .expect("IDAT inflates");
+        let mut expected = Vec::new();
+        for row in pixels.chunks_exact(16) {
+            expected.push(0);
+            expected.extend_from_slice(row);
+        }
+        assert_eq!(raw, expected);
     }
 
     #[test]

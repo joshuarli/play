@@ -3,7 +3,7 @@ use std::process::Command;
 
 use rustc_hash::FxHashMap;
 
-pub const LIBRARIES: [&str; 4] = ["libavformat", "libavcodec", "libavutil", "libswscale"];
+pub const LIBRARIES: [&str; 3] = ["libavformat", "libavcodec", "libavutil"];
 pub const PREFIX_ENV: &str = "FFMPEG_PREFIX";
 pub const RPATH_ENV: &str = "PLAYER_FFMPEG_RPATH";
 pub const LINUX_DEFAULT_RPATH: &str = "$ORIGIN/../lib";

@@ -13,6 +13,7 @@ name = "player"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 player-audio = { path = "../player-audio" }
 player-core = { path = "../player-core" }
 player-display = { path = "../player-display" }
