@@ -26,14 +26,16 @@ class ReleaseArchiveTest(unittest.TestCase):
                 expected = ["Player.app", "Player.app/Contents", link, executable]
             elif sys.platform.startswith("linux"):
                 stage = root / "stage"
-                stage.mkdir()
+                (stage / "bin").mkdir(parents=True)
+                (stage / "lib").mkdir()
                 (stage / "README").write_text("readme")
-                (stage / "player").write_text("player")
-                (stage / "player").chmod(0o755)
+                (stage / "bin" / "player").write_text("player")
+                (stage / "bin" / "player").chmod(0o755)
+                (stage / "lib" / "libavformat.so.63").write_text("ffmpeg")
                 script = "package-linux.sh"
-                executable = "player"
+                executable = "bin/player"
                 link = None
-                expected = ["README", "player"]
+                expected = ["README", "bin", "bin/player", "lib", "lib/libavformat.so.63"]
             else:
                 self.skipTest("requires macOS or Linux")
             archive = root / "release.tar.xz"
