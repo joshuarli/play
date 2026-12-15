@@ -6,6 +6,6 @@ Vendored as plain source for the RUST-7 H.264 software decoder. Local modificati
 
 - `benches/`, `examples/`, `fuzz/`, `tests/` and `docs/` not vendored.
 - `Cargo.toml`: `oxideav-core` is a path dependency on `../oxideav-core` (kept optional behind the `registry` feature); dev-dependencies and bench target removed.
-- The crate's encoder (`src/encoder/`, `src/h264_encoder.rs`) is retained but unused by Play; pruning it is follow-up work.
+- Encoder side pruned (Play decodes only): `src/encoder/` (2.5 MB) and `src/h264_encoder.rs` removed with their `lib.rs` declarations and registry encoder registration; `src/` drops from 6.0 MB to 3.4 MB. The only decoder-side encoder references were test fixtures: the `avcc` tests module (which built SPS/PPS NALs through the encoder) and one `macroblock_layer` CAVLC round-trip test were removed with them. Remaining vendored tests: 1200 pass; Play's H.264 differential test passes.
 
 `git log -- vendor/oxideav-h264` lists every local change.

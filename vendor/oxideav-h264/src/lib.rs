@@ -129,9 +129,7 @@ pub mod avcc;
 pub mod h264_decoder;
 
 #[cfg(feature = "registry")]
-pub mod h264_encoder;
 
-pub mod encoder;
 
 #[cfg(feature = "registry")]
 pub mod es_demux;
@@ -160,16 +158,11 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
         // bypass) on the High-family encoder path.
         .with_lossless(true)
         .with_intra_only(false)
-        .with_max_size(8192, 8192)
-        // Round-475 — the encoder input layouts (8 / 10 / 12-bit 4:2:0 /
-        // 4:2:2 / 4:4:4 and grey); the gateway ladder reads this list.
-        .with_pixel_formats(h264_encoder::accepted_pixel_formats().to_vec());
+        .with_max_size(8192, 8192);
     reg.register(
         CodecInfo::new(CodecId::new(CODEC_ID_STR))
             .capabilities(caps)
             .decoder(h264_decoder::make_decoder)
-            .encoder(h264_encoder::make_encoder)
-            .encoder_options::<h264_encoder::H264EncoderOptions>()
             .tags([
                 CodecTag::fourcc(b"H264"),
                 CodecTag::fourcc(b"h264"),
