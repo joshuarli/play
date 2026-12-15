@@ -707,8 +707,7 @@ struct Rav1dState {
 }
 
 struct Vp9State {
-    decoder: oxideav_vp9::Vp9SequenceDecoder,
-    ready: std::collections::VecDeque<(oxideav_vp9::Vp9DecodedFrame, Option<i64>)>,
+    decoder: oxideav_vp9::Vp9Decoder,
 }
 
 struct H264State {
@@ -776,23 +775,6 @@ pub struct VideoSession {
     geometry: VideoGeometry,
 }
 
-fn vp9_format(decoded: &oxideav_vp9::Vp9DecodedFrame) -> Result<c_int, String> {
-    if decoded.u.is_empty() && decoded.v.is_empty() {
-        return match decoded.bit_depth {
-            8 => Ok(AV_PIX_FMT_GRAY8),
-            bits => Err(format!("unsupported VP9 monochrome bit depth {bits}")),
-        };
-    }
-    match (decoded.bit_depth, decoded.subsampling_x, decoded.subsampling_y) {
-        (8, true, true) => Ok(AV_PIX_FMT_YUV420P),
-        (8, true, false) => Ok(AV_PIX_FMT_YUV422P),
-        (8, false, false) => Ok(AV_PIX_FMT_YUV444P),
-        (10, true, true) => Ok(AV_PIX_FMT_YUV420P10LE),
-        (10, true, false) => Ok(AV_PIX_FMT_YUV422P10LE),
-        (10, false, false) => Ok(AV_PIX_FMT_YUV444P10LE),
-        (bits, sx, sy) => Err(format!("unsupported VP9 pixel format depth {bits} subsampling {sx}/{sy}")),
-    }
-}
 
 fn hevc_hvcc_params(extradata: &[u8]) -> Option<(Vec<u8>, usize)> {
     if extradata.len() < 23 {
@@ -874,8 +856,9 @@ fn mpeg4_decoder(extradata: &[u8]) -> Result<oxideav_mpeg4video::decoder::Mpeg4V
     Ok(decoder)
 }
 
-fn vp9_decoder() -> oxideav_vp9::Vp9SequenceDecoder {
-    let mut decoder = oxideav_vp9::Vp9SequenceDecoder::new();
+fn vp9_decoder() -> oxideav_vp9::Vp9Decoder {
+    use oxideav_h264::oxideav_core::Decoder as _;
+    let mut decoder = oxideav_vp9::Vp9Decoder::new();
     decoder.set_execution_context(&oxideav_h264::oxideav_core::ExecutionContext::with_threads(
         usize::try_from(thread_count()).unwrap_or(1),
     ));
@@ -1082,7 +1065,7 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                decoder: Decoder::Vp9(Vp9State { decoder: vp9_decoder(), ready: std::collections::VecDeque::new() }),
+                decoder: Decoder::Vp9(Vp9State { decoder: vp9_decoder() }),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
@@ -1581,17 +1564,19 @@ impl VideoSession {
             };
         }
         if matches!(self.decoder, Decoder::Vp9(_)) {
-            for part in oxideav_vp9::split_superframe(data) {
-                let Decoder::Vp9(state) = &mut self.decoder else {
-                    return Err("vp9 session missing decoder".to_string());
-                };
-                match state.decoder.push_frame(part) {
-                    Ok(Some(frame)) => state.ready.push_back((frame, pts_ticks)),
-                    Ok(None) => {}
-                    Err(error) => return Err(format!("vp9 decode failed: {error}")),
-                }
-            }
-            return Ok(true);
+            use oxideav_h264::oxideav_core::{Decoder as _, Packet, TimeBase};
+            let time_base = TimeBase::new(i64::from(self.time_base.0), i64::from(self.time_base.1));
+            let mut packet = Packet::new(0, time_base, data.to_vec());
+            packet.pts = pts_ticks;
+            packet.dts = pts_ticks;
+            let Decoder::Vp9(state) = &mut self.decoder else {
+                return Err("vp9 session missing decoder".to_string());
+            };
+            return match state.decoder.send_packet(&packet) {
+                Ok(()) => Ok(true),
+                Err(error) if error.is_starved() || error.is_need_more() => Ok(false),
+                Err(error) => Err(format!("vp9 send failed: {error}")),
+            };
         }
         if matches!(self.decoder, Decoder::Rav1d(_)) {
             let Decoder::Rav1d(state) = &mut self.decoder else {
@@ -1705,39 +1690,57 @@ impl VideoSession {
         })
     }
 
-    fn vp9_frame(decoded: oxideav_vp9::Vp9DecodedFrame, pts_ticks: Option<i64>, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
-        let format = vp9_format(&decoded)?;
-        let pack = |samples: &[u16]| -> Vec<u8> {
-            if decoded.bit_depth == 8 {
-                samples.iter().map(|sample| (*sample).min(255) as u8).collect()
-            } else if cfg!(target_endian = "little") {
-                // SAFETY: samples is a live &[u16]; on a little-endian target
-                // its bytes are the to_le_bytes encoding of the samples.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2)
-                };
-                bytes.to_vec()
-            } else {
-                let mut packed = Vec::with_capacity(samples.len() * 2);
-                for sample in samples {
-                    packed.extend_from_slice(&sample.to_le_bytes());
-                }
-                packed
-            }
+    fn vp9_frame(
+        frame: oxideav_h264::oxideav_core::VideoFrame,
+        params: &Option<oxideav_h264::oxideav_core::CodecParameters>,
+        colorspace: c_int,
+        color_range: c_int,
+        geometry: VideoGeometry,
+    ) -> Result<VideoFrame, String> {
+        use oxideav_h264::oxideav_core::PixelFormat;
+        let params = params.as_ref().ok_or("vp9 frame without output params")?;
+        let width = i32::try_from(params.width.unwrap_or(0)).unwrap_or(0);
+        let height = i32::try_from(params.height.unwrap_or(0)).unwrap_or(0);
+        let format = match params.pixel_format {
+            Some(PixelFormat::Yuv420P) => AV_PIX_FMT_YUV420P,
+            Some(PixelFormat::Yuv422P) => AV_PIX_FMT_YUV422P,
+            Some(PixelFormat::Yuv444P) => AV_PIX_FMT_YUV444P,
+            Some(PixelFormat::Yuv420P10Le) => AV_PIX_FMT_YUV420P10LE,
+            Some(PixelFormat::Yuv422P10Le) => AV_PIX_FMT_YUV422P10LE,
+            Some(PixelFormat::Yuv444P10Le) => AV_PIX_FMT_YUV444P10LE,
+            Some(PixelFormat::Gray8) => AV_PIX_FMT_GRAY8,
+            other => return Err(format!("unsupported VP9 pixel format {other:?}")),
         };
+        let plane_count = frame.image_plane_count();
+        let mut packed = [Vec::new(), Vec::new(), Vec::new()];
+        for (index, plane) in frame.planes.into_iter().take(plane_count).enumerate() {
+            let Some(slot) = packed.get_mut(index) else { break };
+            let (row_bytes, rows) = owned_plane_dims(format, width, height, index)
+                .ok_or("unsupported VP9 plane shape")?;
+            if plane.stride == row_bytes {
+                let mut data = plane.data;
+                data.truncate(row_bytes.saturating_mul(rows).min(data.len()));
+                *slot = data;
+            } else {
+                for row in 0..rows {
+                    let start = row * plane.stride;
+                    slot.extend_from_slice(&plane.data[start..start + row_bytes]);
+                }
+            }
+        }
         Ok(VideoFrame {
             frame: ptr::null_mut(),
             rav1d: None,
             owned_planes: Some(OwnedPlanes {
-                y: pack(&decoded.y),
-                u: pack(&decoded.u),
-                v: pack(&decoded.v),
+                y: std::mem::take(&mut packed[0]),
+                u: std::mem::take(&mut packed[1]),
+                v: std::mem::take(&mut packed[2]),
             }),
             vt_buffer: ptr::null_mut(),
-            owned_width: i32::try_from(decoded.width).unwrap_or(0),
-            owned_height: i32::try_from(decoded.height).unwrap_or(0),
+            owned_width: width,
+            owned_height: height,
             owned_format: format,
-            owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
+            owned_pts: frame.pts.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
             geometry: geometry,
@@ -1913,16 +1916,24 @@ impl VideoSession {
             }
         }
         if let Decoder::Vp9(state) = &mut self.decoder {
-            return match state.ready.pop_front() {
-                Some((decoded, pts_ticks)) => Ok(Some(Self::vp9_frame(
-                    decoded,
-                    pts_ticks,
-                    self.native_colorspace,
-                    self.native_color_range,
-                    self.geometry,
-                )?)),
-                None => Ok(None),
-            };
+            use oxideav_h264::oxideav_core::{Decoder as _, Frame};
+            loop {
+                return match state.decoder.receive_frame() {
+                    Ok(Frame::Video(frame)) => {
+                        let params = state.decoder.output_params();
+                        Ok(Some(Self::vp9_frame(
+                            frame,
+                            &params,
+                            self.native_colorspace,
+                            self.native_color_range,
+                            self.geometry,
+                        )?))
+                    }
+                    Ok(_) => continue,
+                    Err(error) if error.is_eof() || error.is_starved() || error.is_need_more() => Ok(None),
+                    Err(error) => Err(format!("vp9 receive failed: {error}")),
+                };
+            }
         }
         if let Decoder::Rav1d(state) = &mut self.decoder {
             return match state.decoder.get_picture() {
@@ -2055,7 +2066,11 @@ impl VideoSession {
             use oxideav_h264::oxideav_core::Decoder as _;
             return state.decoder.flush().map_err(|error| format!("h264 drain failed: {error}"));
         }
-        if matches!(self.decoder, Decoder::Vp9(_) | Decoder::Rav1d(_)) {
+        if let Decoder::Vp9(state) = &mut self.decoder {
+            use oxideav_h264::oxideav_core::Decoder as _;
+            return state.decoder.flush().map_err(|error| format!("vp9 drain failed: {error}"));
+        }
+        if matches!(self.decoder, Decoder::Rav1d(_)) {
             return Ok(());
         }
         #[cfg(any(feature = "test-oracle", target_os = "linux"))]
@@ -2168,7 +2183,6 @@ impl VideoSession {
         }
         if let Decoder::Vp9(state) = &mut self.decoder {
             state.decoder = vp9_decoder();
-            state.ready.clear();
             return Ok(());
         }
         if matches!(self.decoder, Decoder::Rav1d(_)) {
