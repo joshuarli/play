@@ -13772,8 +13772,18 @@ struct FusedSink<'a, 'p, R: RefPicProvider> {
 
 impl<R: RefPicProvider> crate::slice_data::MbWalkSink for FusedSink<'_, '_, R> {
     fn macroblock(&mut self, mb: Macroblock, _mb_field_decoding_flag: bool, addr: u32) -> bool {
-        if self.failed || self.d.aborted {
+        if self.d.aborted {
             return false;
+        }
+        if self.failed {
+            // Reconstruction of an earlier macroblock of this slice
+            // failed: the serial decoding-order pass truncates the
+            // slice there, so this and the following macroblocks never
+            // reconstruct. The serial entropy parse still runs to the
+            // slice's end, though, and a parse error past the failure
+            // discards the slice entire — keep walking so that error
+            // is observed, reconstructing nothing more.
+            return true;
         }
         let row = addr / self.d.mb_w.max(1);
         // The reconstruction processes mark the grid entry available
@@ -13829,12 +13839,12 @@ impl<R: RefPicProvider> crate::slice_data::MbWalkSink for FusedSink<'_, '_, R> {
                 Ok(parts) => parts,
                 Err(_) => {
                     self.failed = true;
-                    return false;
+                    return true;
                 }
             };
             if ft_validate_inter_refs(&parts, &self.slice.refs, cat).is_err() {
                 self.failed = true;
-                return false;
+                return true;
             }
             let (mb_x, mb_y) = d.grid.mb_xy(addr);
             let job = InterMbJob {
@@ -13880,7 +13890,7 @@ impl<R: RefPicProvider> crate::slice_data::MbWalkSink for FusedSink<'_, '_, R> {
         };
         if res.is_err() {
             self.failed = true;
-            return false;
+            return true;
         }
         if let Some(info) = self.d.grid.get_mut(addr) {
             info.available = true;
@@ -17589,6 +17599,130 @@ mod tests {
                 "macroblock {addr} covered by slice B"
             );
         }
+    }
+
+    /// Append the CAVLC non-I-slice lead-in: an empty skip run. The
+    /// walker reads `mb_skip_run` before every coded macroblock of a
+    /// P/B slice, so each encoded macroblock here is preceded by
+    /// `ue(0)`.
+    fn no_skips(w: &mut SliceBits) {
+        w.ue(0);
+    }
+
+    /// A valid I_NxN macroblock in a P slice (mb_type 5 + intra
+    /// syntax); reconstructs successfully without references.
+    fn p_intra_mb_bits(w: &mut SliceBits) {
+        no_skips(w);
+        w.ue(5); // mb_type = I_NxN (P-slice numbering)
+        for _ in 0..16 {
+            w.u(1, 1); // prev_intra4x4_pred_mode_flag
+        }
+        w.ue(0); // intra_chroma_pred_mode
+        w.ue(3); // coded_block_pattern intra codeNum=3 → CBP=0
+    }
+
+    /// A P_L0_16x16 macroblock with zero motion and no residual. It
+    /// parses cleanly but cannot reconstruct against [`NoRefs`]:
+    /// deriving its motion fails for the missing reference.
+    fn p_inter_mb_bits(w: &mut SliceBits) {
+        no_skips(w);
+        w.ue(0); // mb_type = P_L0_16x16
+        w.ue(0); // mvd_l0[0] se(0)
+        w.ue(0); // mvd_l0[1] se(0)
+        w.ue(0); // coded_block_pattern inter codeNum=0 → CBP=0
+    }
+
+    fn fused_p_slice(first_mb: u32, bits: SliceBits) -> FusedSliceInput<NoRefs> {
+        let mut input = fused_i_slice(first_mb, bits);
+        input.header.slice_type = SliceType::P;
+        input.header.slice_type_raw = 0;
+        input
+    }
+
+    /// §7.4.2.1 — the serial pipeline parses the slice entire before
+    /// reconstructing anything, so a parse error discards the slice no
+    /// matter what reconstruction would have done with the earlier
+    /// macroblocks. When a fused reconstruction failure precedes the
+    /// parse error, the entropy walk must still continue — suppressed
+    /// — far enough to observe it.
+    ///
+    /// The fixture is a 2x2-macroblock P picture in one slice:
+    /// macroblock 0 is valid intra, macroblock 1 is inter against no
+    /// references so its reconstruction fails, and macroblock 2 has an
+    /// out-of-range mb_type. Serial parsing fails the slice at
+    /// macroblock 2; macroblock 0 must not stay covered.
+    #[test]
+    fn fused_reconstruction_failure_before_parse_error_still_revokes() {
+        let mut a = SliceBits::new();
+        p_intra_mb_bits(&mut a);
+        p_inter_mb_bits(&mut a);
+        a.ue(0); // mb_skip_run for macroblock 2
+        a.ue(31); // out-of-range P-slice mb_type — parse error at MB 2
+        a.trailing();
+
+        let mut pic = Picture::new(32, 32, 1, 8, 8);
+        let mut grid = MbGrid::new(2, 2);
+        let flags = vec![false; 4];
+        let outcome = fused_decode_picture(
+            &mut pic,
+            &mut grid,
+            &[fused_p_slice(0, a)],
+            None,
+            &make_sps(2, 2),
+            &make_pps(),
+            &flags,
+            None,
+        );
+        assert_eq!(outcome.failed_slices, 1);
+        assert!(
+            !outcome.full_coverage,
+            "the parse error discards the slice entire"
+        );
+        assert!(
+            !grid.get(0).is_some_and(|info| info.available),
+            "macroblock 0 coverage revoked by the later parse error"
+        );
+    }
+
+    /// The truncation control: the same reconstruction failure with no
+    /// parse error behind it. The serial decoding-order pass truncates
+    /// the slice at the failed macroblock, so macroblock 0 keeps its
+    /// coverage while the failed macroblock and everything past it
+    /// never reconstruct.
+    #[test]
+    fn fused_reconstruction_failure_truncates_slice() {
+        let mut a = SliceBits::new();
+        p_intra_mb_bits(&mut a);
+        p_inter_mb_bits(&mut a);
+        p_intra_mb_bits(&mut a);
+        a.trailing();
+
+        let mut pic = Picture::new(32, 32, 1, 8, 8);
+        let mut grid = MbGrid::new(2, 2);
+        let flags = vec![false; 4];
+        let outcome = fused_decode_picture(
+            &mut pic,
+            &mut grid,
+            &[fused_p_slice(0, a)],
+            None,
+            &make_sps(2, 2),
+            &make_pps(),
+            &flags,
+            None,
+        );
+        assert_eq!(outcome.failed_slices, 1, "the slice failed");
+        assert!(
+            grid.get(0).is_some_and(|info| info.available),
+            "macroblock 0 keeps coverage: truncation, not revocation"
+        );
+        assert!(
+            !grid.get(1).is_some_and(|info| info.available),
+            "the failed macroblock itself never covers"
+        );
+        assert!(
+            !grid.get(2).is_some_and(|info| info.available),
+            "macroblocks past the truncation never reconstruct"
+        );
     }
 
     /// The control: when slice A's parse succeeds after covering only

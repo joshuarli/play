@@ -32,6 +32,23 @@ use crate::mc::PlaneSrc;
 use crate::picture::MotionGrids;
 use crate::sample_plane::Samples;
 
+/// How a picture's frame-threaded job ended. The closed set was
+/// previously encoded through `done: bool` and output presence, which
+/// made a content-dropped picture indistinguishable from a succeeded
+/// one anywhere the output frame was not the question — reference
+/// materialization above all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum JobOutcome {
+    /// The picture reconstructed fully and carries its output frame.
+    Succeeded,
+    /// The picture's content could not be fully reconstructed (a slice
+    /// or a reference picture failed): the coverage-drop semantics
+    /// serial pictures apply at finalize — silent, no error.
+    ContentDropped,
+    /// The worker itself failed (a panic) — not stream content.
+    Failed,
+}
+
 /// The sample planes of a picture being reconstructed on the worker
 /// pool, published one macroblock row (16 luma rows, `MbHeightC`
 /// chroma rows) at a time, plus its finished output frame.
@@ -52,13 +69,10 @@ pub struct SharedPlanes {
     /// The §C.4 output frame, set when the whole picture is done.
     #[cfg(feature = "registry")]
     output: Mutex<Option<VideoFrame>>,
-    done: OnceLock<bool>,
+    done: OnceLock<JobOutcome>,
     /// The picture's §8.4.1 motion, set once the job derived it (the
     /// co-located motion of later B slices).
     motion: OnceLock<Arc<MotionGrids>>,
-    /// Slices whose parse or reconstruction failed in the job, for the
-    /// decoder's diagnostic error count.
-    slice_errors: std::sync::atomic::AtomicU64,
 }
 
 impl SharedPlanes {
@@ -86,19 +100,7 @@ impl SharedPlanes {
             output: Mutex::new(None),
             done: OnceLock::new(),
             motion: OnceLock::new(),
-            slice_errors: std::sync::atomic::AtomicU64::new(0),
         }
-    }
-
-    /// Record failed slices of the picture's job.
-    pub(crate) fn add_slice_errors(&self, n: u64) {
-        self.slice_errors
-            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Failed slices recorded by the job.
-    pub(crate) fn slice_errors(&self) -> u64 {
-        self.slice_errors.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Publish the picture's motion.
@@ -189,7 +191,7 @@ impl SharedPlanes {
     /// Mark the job failed (a worker panicked): wakes every waiter.
     pub(crate) fn abort(&self) {
         *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = usize::MAX;
-        let _ = self.done.set(false);
+        let _ = self.done.set(JobOutcome::Failed);
         self.cond.notify_all();
     }
 
@@ -200,30 +202,30 @@ impl SharedPlanes {
     /// silently rather than reported as a reconstruction error.
     pub(crate) fn fail_content(&self) {
         *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = usize::MAX;
-        let _ = self.done.set(true);
+        let _ = self.done.set(JobOutcome::ContentDropped);
         self.cond.notify_all();
     }
 
     /// Store the finished output frame and mark the picture done.
     #[cfg(feature = "registry")]
-    pub(crate) fn finish(&self, frame: Option<VideoFrame>) {
-        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = frame;
-        let _ = self.done.set(true);
+    pub(crate) fn finish(&self, frame: VideoFrame) {
+        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+        let _ = self.done.set(JobOutcome::Succeeded);
         let _g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         self.cond.notify_all();
     }
 
-    /// `Some(ok)` once the job ended.
-    pub(crate) fn is_done(&self) -> Option<bool> {
+    /// `Some(outcome)` once the job ended.
+    pub(crate) fn is_done(&self) -> Option<JobOutcome> {
         self.done.get().copied()
     }
 
-    /// Block until the job ended; `true` when it succeeded.
-    pub(crate) fn wait_done(&self) -> bool {
+    /// Block until the job ended; how it ended.
+    pub(crate) fn wait_done(&self) -> JobOutcome {
         let mut g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(&ok) = self.done.get() {
-                return ok;
+            if let Some(&outcome) = self.done.get() {
+                return outcome;
             }
             g = self.cond.wait(g).unwrap_or_else(|e| e.into_inner());
         }

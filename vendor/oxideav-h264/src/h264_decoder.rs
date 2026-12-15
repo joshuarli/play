@@ -287,6 +287,11 @@ pub struct H264CodecDecoder {
     /// frame emitted while this is non-zero may be partial/concealed
     /// output. Diagnostic only — see [`Self::decode_error_count`].
     decode_errors: u64,
+    /// Failed slices of frame-threaded picture jobs, counted where the
+    /// job records them so pictures withheld from output (random-access
+    /// recovery) count as they would serially. Reset replaces the
+    /// counter: jobs still finishing then write into the dead one.
+    ft_job_errors: std::sync::Arc<std::sync::atomic::AtomicU64>,
     eof: bool,
     /// §C.2.2 / §C.4 — POC-ordered output DPB. Entries live here until
     /// the bumping process releases them to `receive_frame`. Created
@@ -454,6 +459,7 @@ impl H264CodecDecoder {
             driver: H264Driver::new(),
             last_slice: None,
             decode_errors: 0,
+            ft_job_errors: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             eof: false,
             output_dpb: DpbOutput::<OutFrame>::new(16, 16),
             ready: VecDeque::new(),
@@ -500,12 +506,15 @@ impl H264CodecDecoder {
     /// reconstructed in one fused per-macroblock walk inside the
     /// picture's pool job while later pictures start, row by row as
     /// their references' rows complete. Frames come out in the same
-    /// order with identical samples; `receive_frame` reports
-    /// `NeedMore` while the next frame is still being reconstructed
-    /// (and waits for it after `flush`). Per-NAL bookkeeping
+    /// order with identical samples — of a conforming stream; of a
+    /// malformed one the concealed pixels and their dependent cascades
+    /// may differ, while the coverage gates for what is emitted at all
+    /// are the serial ones. `receive_frame` reports `NeedMore` while
+    /// the next frame is still being reconstructed (and waits for it
+    /// after `flush`). Per-NAL bookkeeping
     /// ([`Self::decode_error_count`], `last_slice`) is updated as the
     /// input events are handled; a picture job's slice failures join
-    /// the count when the output queue resolves the picture.
+    /// the count where the job records them, output or not.
     pub fn set_threads(&mut self, threads: usize) {
         let threads = threads.max(1);
         if threads != self.threads {
@@ -730,6 +739,9 @@ impl H264CodecDecoder {
     #[doc(hidden)] // internal diagnostic — exposed for tests/fuzz; not part of the stable API
     pub fn decode_error_count(&self) -> u64 {
         self.decode_errors
+            + self
+                .ft_job_errors
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// §7.4.1.2.1 — the currently active SPS, or `None` before any slice
@@ -3264,9 +3276,12 @@ impl H264CodecDecoder {
                     if planes.is_done().is_none() && !self.eof {
                         return Err(Error::NeedMore);
                     }
-                    let ok = planes.wait_done();
-                    self.decode_errors += planes.slice_errors();
-                    let frame = if ok { planes.take_output() } else { None };
+                    let outcome = planes.wait_done();
+                    let frame = if outcome == crate::frame_thread::JobOutcome::Succeeded {
+                        planes.take_output()
+                    } else {
+                        None
+                    };
                     let shape = front.shape;
                     self.ready.pop_front();
                     match frame {
@@ -3274,7 +3289,7 @@ impl H264CodecDecoder {
                         // The job dropped the picture (a slice walk
                         // that failed or stopped short — the coverage
                         // gates serial pictures apply at finalize).
-                        None if ok => continue,
+                        None if outcome != crate::frame_thread::JobOutcome::Failed => continue,
                         // The job itself failed — a worker panic, not
                         // stream content.
                         None => {
@@ -3368,7 +3383,7 @@ impl H264CodecDecoder {
             return;
         };
         for (key, planes) in ft.slots.drain() {
-            let ok = planes.wait_done();
+            let ok = planes.wait_done() == crate::frame_thread::JobOutcome::Succeeded;
             let Some(shell) = self.ref_store.get_by_key(key) else {
                 continue;
             };
@@ -3464,6 +3479,7 @@ impl H264CodecDecoder {
         }
         ft.inflight.push_back(planes.clone());
         let finished = ft.finished.clone();
+        let job_errors = self.ft_job_errors.clone();
         ft.pool.spawn(move || {
             let job_planes = planes.clone();
             let mut ftp = ftp;
@@ -3480,7 +3496,12 @@ impl H264CodecDecoder {
                 // temporal-direct slices derive from.
                 for w in ftp.works.iter_mut() {
                     if !w.refs.resolve_colocated_motion() {
-                        planes.abort();
+                        // The co-located reference content-failed: its
+                        // motion never published, so the temporal-direct
+                        // slices cannot derive faithfully. That is the
+                        // silent coverage drop of any content failure,
+                        // not a worker failure.
+                        planes.fail_content();
                         return;
                     }
                 }
@@ -3496,7 +3517,10 @@ impl H264CodecDecoder {
                 );
                 drop(ftp);
                 drop(grid);
-                planes.add_slice_errors(outcome.failed_slices);
+                job_errors.fetch_add(
+                    outcome.failed_slices,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 // §7.4.1.2.4 / §7.4.2.1 — the coverage gates of
                 // `finalize_in_progress_picture`, evaluated where the
                 // walk ran: a picture whose slices all failed, or whose
@@ -3507,7 +3531,7 @@ impl H264CodecDecoder {
                 // reconstructed.
                 if outcome.any_slice_succeeded && outcome.full_coverage {
                     let vf = picture_to_video_frame_owned(samples, pts, crop);
-                    planes.finish(Some(vf));
+                    planes.finish(vf);
                 } else {
                     planes.fail_content();
                 }
@@ -3602,6 +3626,7 @@ impl H264CodecDecoder {
         }
         self.last_slice = None;
         self.decode_errors = 0;
+        self.ft_job_errors = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.eof = false;
         // §C.4 — wipe the output queue and any picture that was
         // already bumped but not yet consumed.
