@@ -49,7 +49,11 @@ impl Interval {
     const ZERO: Self = Self { min: 0, max: 0, flags: 0 };
 
     fn exact(value: u32) -> Self {
-        Self { min: value, max: value, flags: INTEGER }
+        Self::around(value, 0)
+    }
+
+    fn around(target: u32, tolerance: u32) -> Self {
+        Self { min: target - tolerance, max: target + tolerance, flags: INTEGER }
     }
 }
 
@@ -97,9 +101,16 @@ impl HwParams {
         params
     }
 
-    pub(super) fn preferred_sizes(&mut self, rate: u32) {
-        self.intervals[PERIOD_SIZE] = Interval::exact((rate / 50).max(1));
-        self.intervals[BUFFER_SIZE] = Interval::exact((rate / 50).max(1) * 4);
+    pub(super) fn preferred_sizes(&mut self, rate: u32, exact: bool) {
+        let period = (rate / 50).max(1);
+        let buffer = period * 8;
+        let (period_tolerance, buffer_tolerance) = if exact {
+            (0, 0)
+        } else {
+            (period / 8, buffer / 16)
+        };
+        self.intervals[PERIOD_SIZE] = Interval::around(period, period_tolerance);
+        self.intervals[BUFFER_SIZE] = Interval::around(buffer, buffer_tolerance);
     }
 
     pub(super) fn can_pause(&self) -> bool {
@@ -312,5 +323,46 @@ impl Pcm {
     pub(super) fn pause(&self, enabled: bool) -> io::Result<()> {
         // The kernel treats the PAUSE argument as a value despite its _IOW encoding.
         self.ioctl_value(PAUSE, c_ulong::from(enabled))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sink::AUDIO_HIGH_WATER;
+
+    #[test]
+    fn minimum_buffer_covers_scheduler_high_water_plus_one_period() {
+        for rate in [8_000, 44_100, 48_000, 96_000, 192_000] {
+            for exact in [true, false] {
+                let mut params = HwParams::new(2, 2, rate);
+                params.preferred_sizes(rate, exact);
+                let buffer = params.intervals[BUFFER_SIZE].min;
+                let period = params.intervals[PERIOD_SIZE].max;
+                assert!(f64::from(buffer - period) / f64::from(rate) > AUDIO_HIGH_WATER);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_sizes_allow_aligned_hda_periods_without_a_tiny_period() {
+        let rate = 44_100;
+        let mut params = HwParams::new(2, 2, rate);
+        let aligned = |interval: Interval| {
+            let step = 128 / 4;
+            let first_aligned = interval.min.div_ceil(step) * step;
+            (first_aligned..=interval.max).step_by(step as usize)
+        };
+        params.preferred_sizes(rate, true);
+        assert_eq!(params.intervals[PERIOD_SIZE].min, 882);
+        assert_eq!(aligned(params.intervals[PERIOD_SIZE]).next(), None);
+        params.preferred_sizes(rate, false);
+        let period = params.intervals[PERIOD_SIZE];
+        let buffer = params.intervals[BUFFER_SIZE];
+        assert_eq!(period.flags, INTEGER);
+        assert_eq!(buffer.flags, INTEGER);
+        assert!(period.min >= rate * 17 / 1_000);
+        assert!(period.max <= rate * 23 / 1_000);
+        assert!(aligned(period).any(|frames| aligned(buffer).any(|size| size == frames * 8)));
     }
 }

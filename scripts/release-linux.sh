@@ -75,6 +75,7 @@ tar -xJf "$TARBALL" -C "$VERIFY"
     exit 1
 }
 cmp "$VERIFY/bin/player" "$DIST/player"
-"$VERIFY/bin/player" --version | sed -n 1,3p
+version=$("$VERIFY/bin/player" --version)
+printf '%s\n' "$version" | sed -n 1,3p
 PLAYER="$VERIFY/bin/player" "$ROOT/scripts/audit-linux.sh" >/dev/null
 printf 'release-linux: %s\n' "$TARBALL"

@@ -85,11 +85,9 @@ fn negotiate(pcm: &Pcm, channels: u32, rate: u32) -> io::Result<Negotiated> {
     for count in [channels, 2].into_iter().take(if channels == 2 { 1 } else { 2 }) {
         for hz in [rate, 48_000].into_iter().take(if rate == 48_000 { 1 } else { 2 }) {
             for format in [Format::S16Le, Format::S32Le] {
-                for preferred_sizes in [true, false] {
+                for exact in [true, false] {
                     let mut params = HwParams::new(format as u32, count, hz);
-                    if preferred_sizes {
-                        params.preferred_sizes(hz);
-                    }
+                    params.preferred_sizes(hz, exact);
                     let result = pcm.refine(&mut params).and_then(|()| pcm.apply_hw_params(&mut params));
                     match result {
                         Ok(()) => {
@@ -209,14 +207,48 @@ impl AlsaSink {
     }
 
     fn result<T>(&self, operation: &str, result: io::Result<T>) -> Result<T, String> {
+        self.result_with_delay(operation, result, || self.pcm.delay())
+    }
+
+    fn result_with_delay<T>(
+        &self,
+        operation: &str,
+        result: io::Result<T>,
+        delay: impl FnOnce() -> io::Result<u64>,
+    ) -> Result<T, String> {
         result.map_err(|error| {
-            if error.raw_os_error() == Some(ENODEV) {
+            let disconnected = match error.raw_os_error() {
+                Some(ENODEV) => true,
+                Some(EBADFD) => delay().is_err_and(|error| error.raw_os_error() == Some(ENODEV)),
+                _ => false,
+            };
+            if disconnected {
                 self.lost.set(true);
                 self.last_delay.set(0);
                 return format!("ALSA {operation}: playback device disconnected ({error})");
             }
             format!("ALSA {operation}: {error}")
         })
+    }
+
+    fn resume_hardware(
+        &mut self,
+        release: io::Result<()>,
+        prepare: impl FnOnce(&Pcm) -> io::Result<()>,
+    ) -> Result<(), String> {
+        match release {
+            Err(error) if matches!(error.raw_os_error(), Some(EBADFD | ESTRPIPE)) => {
+                self.result("PREPARE after pause release", prepare(&self.pcm))?;
+                self.last_delay.set(0);
+                self.state = State::Prepared;
+            }
+            result => {
+                self.result("PAUSE release", result)?;
+                self.state = State::Active;
+                self.underruns.data();
+            }
+        }
+        Ok(())
     }
 
     fn frame_bytes(&self) -> usize {
@@ -347,9 +379,7 @@ impl AudioSink for AlsaSink {
     fn resume(&mut self) -> Result<(), String> {
         match self.state {
             State::HardwarePaused => {
-                self.result("PAUSE release", self.pcm.pause(false))?;
-                self.state = State::Active;
-                self.underruns.data();
+                self.resume_hardware(self.pcm.pause(false), Pcm::prepare)?;
             }
             State::Paused => self.state = State::Prepared,
             _ => {}
@@ -388,6 +418,63 @@ impl AudioSink for AlsaSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sink_without_pcm() -> io::Result<AlsaSink> {
+        Ok(AlsaSink {
+            pcm: Pcm::open(Path::new("/dev/null"))?,
+            channels: 2,
+            rate: 48_000,
+            format: Format::S16Le,
+            encoded: Vec::new(),
+            can_pause: true,
+            batched_period: None,
+            state: State::Active,
+            lost: Cell::new(false),
+            last_delay: Cell::new(960),
+            underruns: Underruns::new(),
+        })
+    }
+
+    #[test]
+    fn bad_fd_from_write_or_drain_marks_device_lost_only_if_delay_reports_enodev()
+        -> io::Result<()>
+    {
+        for operation in ["WRITEI_FRAMES", "DRAIN"] {
+            let sink = sink_without_pcm()?;
+            let bad_fd = || Err::<(), _>(io::Error::from_raw_os_error(EBADFD));
+            let result = sink.result_with_delay(operation, bad_fd(), || Ok(960));
+            assert!(result.is_err_and(|error| !error.contains("disconnected")));
+            assert!(!sink.lost.get());
+            assert_eq!(sink.last_delay.get(), 960);
+
+            let result = sink.result_with_delay(operation, bad_fd(), || {
+                Err(io::Error::from_raw_os_error(ENODEV))
+            });
+            assert!(result.is_err_and(|error| error.contains("playback device disconnected")));
+            assert!(sink.lost.get());
+            assert_eq!(sink.last_delay.get(), 0);
+            assert_eq!(sink.queued_frames(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_hardware_pause_prepares_and_unpauses() -> Result<(), Box<dyn std::error::Error>> {
+        for errno in [EBADFD, ESTRPIPE] {
+            let mut sink = sink_without_pcm()?;
+            sink.state = State::HardwarePaused;
+            let mut prepares = 0;
+            sink.resume_hardware(Err(io::Error::from_raw_os_error(errno)), |_| {
+                prepares += 1;
+                Ok(())
+            })?;
+            assert_eq!(prepares, 1);
+            assert!(sink.state == State::Prepared);
+            assert_eq!(sink.last_delay.get(), 0);
+            sink.write(&[])?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_playback_node_names_are_accepted() {

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -11,6 +12,47 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseArchiveTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux")
+    def test_linux_release_propagates_packaged_player_version_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            dist = root / "dist"
+            (dist / "lib").mkdir(parents=True)
+            manifest = root / ".work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(
+                '{"sources":{"ffmpeg":{"version":"9.1"}},"producer":{"commit":"test"}}'
+            )
+            shutil.copy(ROOT / "scripts/release-linux.sh", scripts)
+            scripts_to_stub = {
+                scripts / "build-linux.sh": "exit 0",
+                scripts / "audit-linux.sh": 'printf "audit %s\\n" "${PLAYER:-initial}"',
+                scripts / "package-linux.sh": 'tar -cJf "$2" -C "$1" README bin lib',
+                scripts / "apk": (
+                    "printf '%s-1 installed\\n' musl zlib vulkan-loader "
+                    "wayland-libs-client fontconfig harfbuzz freetype"
+                ),
+                dist / "player": (
+                    '[ "$1" = --version ] || exit 99\n'
+                    "printf 'version banner\\n'\n"
+                    "exit 42"
+                ),
+            }
+            for path, body in scripts_to_stub.items():
+                path.write_text(f"#!/bin/sh\n{body}\n")
+                path.chmod(0o755)
+
+            result = subprocess.run(
+                ["sh", str(scripts / "release-linux.sh")],
+                env={**os.environ, "PATH": f"{scripts}{os.pathsep}{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("tar.xz: OK", result.stdout)
+            self.assertEqual(result.returncode, 42, (result.stdout, result.stderr))
+
     def test_archive_is_sorted_and_reproducible(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
