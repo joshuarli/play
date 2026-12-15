@@ -252,3 +252,18 @@ Forge versus LLVM unpaced decode (2026-12-15, macOS, release profile, `forge bui
 | av1 1080p (rav1d) | 707 | 687 | -3% |
 
 Forge-generated Rust decode code is materially slower than LLVM on every scalar-Rust decoder (worst VP9), while rav1d (mostly assembly) is near parity. Treat this as a Forge backend quality gap to reduce against the bench fixtures, not a Play media regression; LLVM stays the default build and Forge stays a development-speed lane until the gap closes.
+
+Memory parity baseline (2026-12-15, same bench binary run per side with `BENCH_RUST_ONLY=1` / `BENCH_LAVC_ONLY=1`, `/usr/bin/time -l` peak RSS of the whole test process, one decode pass): AV1 is at parity; the OxideAV decoders are not.
+
+| Workload | Rust peak RSS | libavcodec peak RSS | Ratio |
+| --- | --- | --- | --- |
+| h264 1080p | 391 MB | 98 MB | 4.0x |
+| h264 4K | 2024 MB | 257 MB | 7.9x |
+| hevc 1080p | 311 MB | 89 MB | 3.5x |
+| hevc-main10 4K | 1060 MB | 456 MB | 2.3x |
+| vp9 1080p | 83 MB | 52 MB | 1.6x |
+| av1 1080p | 92 MB | 89 MB | 1.0x |
+
+Process baseline (binary + demuxer, same for both sides) is included in both numbers, so decoder-attributable deltas are somewhat larger than the ratios suggest at small sizes. Likely contributors to investigate in the vendored decoders: retained reference-picture copies and per-picture motion grids in the DPB, i32 working planes held per in-flight frame-threaded picture, and allocator retention from per-macroblock transient allocations across 8 worker threads (peak RSS overstates steady footprint when the allocator does not return arenas). No blind memory surgery: measure allocations first (e.g. per-picture retention counts in the DPB and thread-band copies), then reduce with the differential + bench guards held constant.
+
+Conformance sweep (2026-12-15): `scripts/gen-conformance.sh` generates 8 streams (av1-main10, h264-high10, h264-bpyramid, hevc-422p10, hevc-444, mpeg4-bframes, vp9-profile1, vp9-profile2, 720p/1080p, 6 s) into `.work/conformance/`; the ignored `conformance_sweep` test compares Rust vs Deckard lavc per frame (counts, ticks, planes). All 8 pass byte-exact except mpeg4 (max delta 2, Annex A IDCT tolerance) — after fixing three defects the sweep exposed: Symphonia isomp4 ignored ctts/edit-list (packet pts were decode timestamps), the rav1d adapter rejected depth-10 AV1, and the MPEG-4 adapter stamped decode-call pts onto display-ordered frames. lavc's MPEG-4 AVI tick sequence carries a +1 offset after the first frame (and a final-frame flush quirk) that the sweep allowances document; planes are compared exactly regardless.

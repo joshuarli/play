@@ -2975,9 +2975,12 @@ mod tests {
             let mut sides: [(Vec<f64>, usize, String, i32, i32); 2] =
                 [(Vec::new(), 0, String::new(), 0, 0), (Vec::new(), 0, String::new(), 0, 0)];
             let rust_only = std::env::var_os("BENCH_RUST_ONLY").is_some_and(|value| value != "0");
+            let lavc_only = std::env::var_os("BENCH_LAVC_ONLY").is_some_and(|value| value != "0");
             for round in 0..runs {
                 let order: [bool; 2] = if rust_only {
                     [true, true]
+                } else if lavc_only {
+                    [false, false]
                 } else if round % 2 == 0 {
                     [true, false]
                 } else {
@@ -2997,7 +3000,7 @@ mod tests {
                     sides[side].4 = height;
                 }
             }
-            if !rust_only {
+            if !rust_only && !lavc_only {
                 assert_eq!(sides[0].1, sides[1].1, "rust and lavc decoded different frame counts for {}", path.display());
             }
             for (label, side) in [("rust", 0), ("lavc", 1)] {
