@@ -2758,7 +2758,7 @@ mod tests {
     #[test]
     #[ignore = "benchmark: run with cargo test --release -p player-media decode_throughput_bench -- --ignored --nocapture"]
     fn decode_throughput_bench() {
-        fn run_once(path: &std::path::Path, allow_native: bool) -> (usize, f64, String) {
+        fn run_once(path: &std::path::Path, allow_native: bool) -> (usize, f64, String, i32, i32) {
             let mut media = MediaSession::open(path.to_str().expect("utf8 path")).expect("bench fixture opens");
             let info = media
                 .streams()
@@ -2801,7 +2801,7 @@ mod tests {
             while let Some(_frame) = session.receive().expect("final harvest") {
                 frames += 1;
             }
-            (frames, start.elapsed().as_secs_f64(), codec)
+            (frames, start.elapsed().as_secs_f64(), codec, info.width, info.height)
         }
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let files: Vec<std::path::PathBuf> = match std::env::var("BENCH_PATH") {
@@ -2809,39 +2809,59 @@ mod tests {
             Err(_) => [
                 ".work/fixtures/bench/video-1080p.mp4",
                 ".work/fixtures/bench/video-4k.mp4",
-                ".work/tmp/benchfx/hevc-1080p.mkv",
-                ".work/tmp/benchfx/hevc-main10-4k.mkv",
-                ".work/tmp/benchfx/vp9-1080p.webm",
-                ".work/tmp/benchfx/av1-1080p.mkv",
+                ".work/fixtures/bench/hevc-1080p.mkv",
+                ".work/fixtures/bench/hevc-main10-4k.mkv",
+                ".work/fixtures/bench/vp9-1080p.webm",
+                ".work/fixtures/bench/av1-1080p.mkv",
             ]
             .iter()
             .map(|rel| root.join(rel))
             .collect(),
         };
         let runs: usize = std::env::var("BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let require = std::env::var_os("BENCH_REQUIRE").is_some_and(|value| value != "0");
         for path in &files {
             if !path.is_file() {
+                if require {
+                    panic!("BENCH_REQUIRE set but fixture is missing: {}", path.display());
+                }
                 println!("BENCH skip missing {}", path.display());
                 continue;
             }
-            for (label, allow_native) in [("rust", true), ("lavc", false)] {
-                let mut samples = Vec::new();
-                let mut frames = 0usize;
-                let mut codec = String::new();
-                for _ in 0..runs {
-                    let (count, elapsed, name) = run_once(path, allow_native);
-                    frames = count;
-                    codec = name;
-                    samples.push(elapsed);
+            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let mut sides: [(Vec<f64>, usize, String, i32, i32); 2] =
+                [(Vec::new(), 0, String::new(), 0, 0), (Vec::new(), 0, String::new(), 0, 0)];
+            for round in 0..runs {
+                let order: [bool; 2] = if round % 2 == 0 { [true, false] } else { [false, true] };
+                for allow_native in order {
+                    let side = usize::from(!allow_native);
+                    let (count, elapsed, name, width, height) = run_once(path, allow_native);
+                    assert!(count > 0, "bench decoded no frames from {}", path.display());
+                    if sides[side].1 == 0 {
+                        sides[side].1 = count;
+                    }
+                    assert_eq!(count, sides[side].1, "frame count drift between runs for {}", path.display());
+                    sides[side].0.push(elapsed);
+                    sides[side].2 = name;
+                    sides[side].3 = width;
+                    sides[side].4 = height;
                 }
+            }
+            assert_eq!(sides[0].1, sides[1].1, "rust and lavc decoded different frame counts for {}", path.display());
+            for (label, side) in [("rust", 0), ("lavc", 1)] {
+                let (samples, frames, codec, width, height) = &mut sides[side];
                 samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let median = samples[samples.len() / 2];
+                let samples_text: Vec<String> = samples.iter().map(|value| format!("{value:.3}")).collect();
                 println!(
-                    "BENCH {} {} frames={frames} median={median:.3}s fps={:.1} ms_per_frame={:.3}",
+                    "BENCH {} {} {}x{} size={size} frames={frames} median={median:.3}s fps={:.1} ms_per_frame={:.3} samples=[{}]",
                     path.display(),
                     format!("{codec}/{label}"),
-                    frames as f64 / median,
-                    median * 1000.0 / frames as f64
+                    width,
+                    height,
+                    *frames as f64 / median,
+                    median * 1000.0 / *frames as f64,
+                    samples_text.join(",")
                 );
             }
         }

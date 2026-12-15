@@ -4,6 +4,7 @@
 Usage: scripts/bench.py MODE [options]; see docs/metrics.md ("Interactive benchmarks").
 """
 import argparse
+import hashlib
 import os
 import random
 import re
@@ -90,8 +91,46 @@ FIXTURE_RECIPES = {
             "-pix_fmt", "yuv420p", "-an",
         ],
     },
+    "hevc-1080p": {
+        "file": "hevc-1080p.mkv",
+        "fps": 24.0,
+        "duration": 30.0,
+        "args": [
+            "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=24:d=30",
+            "-c:v", "libx265", "-pix_fmt", "yuv420p", "-an",
+        ],
+    },
+    "hevc-main10-4k": {
+        "file": "hevc-main10-4k.mkv",
+        "fps": 24.0,
+        "duration": 10.0,
+        "args": [
+            "-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=24:d=10",
+            "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-an",
+        ],
+    },
+    "vp9-1080p": {
+        "file": "vp9-1080p.webm",
+        "fps": 24.0,
+        "duration": 30.0,
+        "args": [
+            "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=24:d=30",
+            "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1",
+            "-pix_fmt", "yuv420p", "-an",
+        ],
+    },
+    "av1-1080p": {
+        "file": "av1-1080p.mkv",
+        "fps": 24.0,
+        "duration": 30.0,
+        "args": [
+            "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=24:d=30",
+            "-c:v", "libsvtav1", "-preset", "8", "-pix_fmt", "yuv420p", "-an",
+        ],
+    },
 }
 WORKLOADS = ("video-1080p", "av-1080p", "video-4k")
+DECODE_FIXTURES = ("video-1080p", "video-4k", "hevc-1080p", "hevc-main10-4k", "vp9-1080p", "av1-1080p")
 WORKLOAD_SCENARIOS = ("paused-open", "ended-open", "playing")
 WORKLOAD_METRICS = {
     "paused-open": ("cpu_percent", "rss_peak_mb", "rss_steady_mb"),
@@ -1061,7 +1100,7 @@ def print_results(results):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["seek", "audio-cpu", "frames", "gui-cpu",
-                                         "workloads", "lifecycle", "all"])
+                                         "workloads", "lifecycle", "all", "decode-fixtures"])
     parser.add_argument("--player", default=None,
                         help="player to measure (default: dist/Player.app on macOS)")
     parser.add_argument("--reference", default=str(REFERENCE) if REFERENCE.exists() else None,
@@ -1083,6 +1122,12 @@ def main():
                         help="measurement window for frames, GUI and workload modes; workloads "
                              "default to 5 s of steady playback (default: mode-specific)")
     options = parser.parse_args()
+    if options.mode == "decode-fixtures":
+        for name in DECODE_FIXTURES:
+            path = fixture(name)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            print(f"{name} {path} sha256={digest} size={path.stat().st_size}")
+        return
     runs_given = options.runs is not None
     options.runs = 15 if not runs_given else options.runs
 
