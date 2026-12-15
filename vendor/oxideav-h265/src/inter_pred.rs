@@ -691,7 +691,7 @@ fn interp_block<const TAPS: usize>(
                         let s = base + (y + t) * stride + half;
                         &src[s..s + w]
                     });
-                    vpass::<TAPS, u16>(rows, vk, shift1, o);
+                    vpass_u16(rows, vk, shift1, o);
                 }
             }
             (false, false) => {
@@ -704,7 +704,7 @@ fn interp_block<const TAPS: usize>(
                 for (y, o) in out.chunks_exact_mut(w).enumerate() {
                     let r: [&[i32]; TAPS] =
                         core::array::from_fn(|t| &rows[(y + t) * w..(y + t + 1) * w]);
-                    vpass::<TAPS, i32>(r, vk, 6, o);
+                    vpass_i32(r, vk, 6, o);
                 }
             }
         }
@@ -715,6 +715,12 @@ fn interp_block<const TAPS: usize>(
 /// shift1` over a `out.len() + TAPS − 1` sample source row.
 #[inline(always)]
 fn hpass<const TAPS: usize>(src: &[u16], k: &[i32; TAPS], shift1: i32, out: &mut [i32]) {
+    #[cfg(target_arch = "aarch64")]
+    if shift1 >= 0 && out.len() >= 8 {
+        // SAFETY: callers pass exactly out.len() + TAPS - 1 source samples.
+        unsafe { hpass_neon(src, k, shift1, out) };
+        return;
+    }
     let w = out.len();
     // One shifted view per tap: the per-sample tap sum then runs over
     // equal-length slices, which vectorizes across `x`.
@@ -745,6 +751,186 @@ fn vpass<const TAPS: usize, T: Copy + Into<i32>>(
             acc += k[t] * rows[t][x].into();
         }
         *d = acc >> shift;
+    }
+}
+
+fn vpass_u16<const TAPS: usize>(rows: [&[u16]; TAPS], k: &[i32; TAPS], shift: i32, out: &mut [i32]) {
+    #[cfg(target_arch = "aarch64")]
+    if shift >= 0 && out.len() >= 8 {
+        // SAFETY: rows are sliced to out.len() below in vpass; callers pass
+        // rows of at least out.len() samples.
+        unsafe { vpass_u16_neon(rows, k, shift, out) };
+        return;
+    }
+    vpass(rows, k, shift, out)
+}
+
+fn vpass_i32<const TAPS: usize>(rows: [&[i32]; TAPS], k: &[i32; TAPS], shift: i32, out: &mut [i32]) {
+    #[cfg(target_arch = "aarch64")]
+    if shift >= 0 && out.len() >= 4 {
+        // SAFETY: rows are sliced to out.len() below in vpass; callers pass
+        // rows of at least out.len() samples.
+        unsafe { vpass_i32_neon(rows, k, shift, out) };
+        return;
+    }
+    vpass(rows, k, shift, out)
+}
+
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn hpass_neon<const TAPS: usize>(src: &[u16], k: &[i32; TAPS], shift1: i32, out: &mut [i32]) {
+    use std::arch::aarch64::*;
+    // SAFETY: callers guarantee src.len() >= out.len() + TAPS - 1, so every
+    // tap load at x + t for x + 8 <= out.len() reads in bounds; NEON is part
+    // of the aarch64 baseline. Shifts are dispatched only for shift1 >= 0
+    // (interp_shift1 is 0..=4 for bit depths >= 8).
+    unsafe {
+        let w = out.len();
+        let neg = vdupq_n_s32(-shift1);
+        let mut x = 0usize;
+        while x + 8 <= w {
+            let mut acc_lo = vdupq_n_s32(0);
+            let mut acc_hi = vdupq_n_s32(0);
+            for t in 0..TAPS {
+                let kv = vdupq_n_s32(k[t]);
+                let v = vld1q_u16(src.as_ptr().add(x + t));
+                let lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(v)));
+                let hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(v)));
+                acc_lo = vmlaq_s32(acc_lo, lo, kv);
+                acc_hi = vmlaq_s32(acc_hi, hi, kv);
+            }
+            vst1q_s32(out.as_mut_ptr().add(x), vshlq_s32(acc_lo, neg));
+            vst1q_s32(out.as_mut_ptr().add(x + 4), vshlq_s32(acc_hi, neg));
+            x += 8;
+        }
+        for x in x..w {
+            let mut acc = 0i32;
+            for t in 0..TAPS {
+                acc += k[t] * i32::from(src[x + t]);
+            }
+            out[x] = acc >> shift1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vpass_u16_neon<const TAPS: usize>(
+    rows: [&[u16]; TAPS],
+    k: &[i32; TAPS],
+    shift: i32,
+    out: &mut [i32],
+) {
+    use std::arch::aarch64::*;
+    // SAFETY: each row has at least out.len() samples (callers slice to w);
+    // NEON is part of the aarch64 baseline; dispatched only for shift >= 0.
+    unsafe {
+        let w = out.len();
+        let neg = vdupq_n_s32(-shift);
+        let mut x = 0usize;
+        while x + 8 <= w {
+            let mut acc_lo = vdupq_n_s32(0);
+            let mut acc_hi = vdupq_n_s32(0);
+            for t in 0..TAPS {
+                let kv = vdupq_n_s32(k[t]);
+                let v = vld1q_u16(rows[t].as_ptr().add(x));
+                let lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(v)));
+                let hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(v)));
+                acc_lo = vmlaq_s32(acc_lo, lo, kv);
+                acc_hi = vmlaq_s32(acc_hi, hi, kv);
+            }
+            vst1q_s32(out.as_mut_ptr().add(x), vshlq_s32(acc_lo, neg));
+            vst1q_s32(out.as_mut_ptr().add(x + 4), vshlq_s32(acc_hi, neg));
+            x += 8;
+        }
+        for x in x..w {
+            let mut acc = 0i32;
+            for t in 0..TAPS {
+                acc += k[t] * i32::from(rows[t][x]);
+            }
+            out[x] = acc >> shift;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vpass_i32_neon<const TAPS: usize>(
+    rows: [&[i32]; TAPS],
+    k: &[i32; TAPS],
+    shift: i32,
+    out: &mut [i32],
+) {
+    use std::arch::aarch64::*;
+    // SAFETY: each row has at least out.len() samples (callers slice to w);
+    // NEON is part of the aarch64 baseline; dispatched only for shift >= 0.
+    unsafe {
+        let w = out.len();
+        let neg = vdupq_n_s32(-shift);
+        let mut x = 0usize;
+        while x + 4 <= w {
+            let mut acc = vdupq_n_s32(0);
+            for t in 0..TAPS {
+                let kv = vdupq_n_s32(k[t]);
+                acc = vmlaq_s32(acc, vld1q_s32(rows[t].as_ptr().add(x)), kv);
+            }
+            vst1q_s32(out.as_mut_ptr().add(x), vshlq_s32(acc, neg));
+            x += 4;
+        }
+        for x in x..w {
+            let mut acc = 0i32;
+            for t in 0..TAPS {
+                acc += k[t] * rows[t][x];
+            }
+            out[x] = acc >> shift;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn hpass_mid_neon<const TAPS: usize>(
+    src: &[u16],
+    k: &[i32; TAPS],
+    shift1: i32,
+    sub: i16,
+    out: &mut [i16],
+) {
+    use std::arch::aarch64::*;
+    // SAFETY: callers guarantee src.len() >= out.len() + TAPS - 1 (truncated
+    // to that at entry); NEON is part of the aarch64 baseline; dispatched
+    // only for shift1 >= 0. Narrowing truncates like `as i16`, matching the
+    // scalar wrapping_sub semantics.
+    unsafe {
+        let w = out.len();
+        let neg = vdupq_n_s32(-shift1);
+        let subv = vdupq_n_s16(sub);
+        let mut x = 0usize;
+        while x + 8 <= w {
+            let mut acc_lo = vdupq_n_s32(0);
+            let mut acc_hi = vdupq_n_s32(0);
+            for t in 0..TAPS {
+                let kv = vdupq_n_s32(k[t]);
+                let v = vld1q_u16(src.as_ptr().add(x + t));
+                let lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(v)));
+                let hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(v)));
+                acc_lo = vmlaq_s32(acc_lo, lo, kv);
+                acc_hi = vmlaq_s32(acc_hi, hi, kv);
+            }
+            let lo = vmovn_s32(vshlq_s32(acc_lo, neg));
+            let hi = vmovn_s32(vshlq_s32(acc_hi, neg));
+            let both = vcombine_s16(lo, hi);
+            vst1q_s16(out.as_mut_ptr().add(x), vsubq_s16(both, subv));
+            x += 8;
+        }
+        for x in x..w {
+            let mut acc = 0i32;
+            for t in 0..TAPS {
+                acc += k[t] * i32::from(src[x + t]);
+            }
+            out[x] = ((acc >> shift1) as i16).wrapping_sub(sub);
+        }
     }
 }
 
@@ -1266,6 +1452,12 @@ fn hpass_mid<const TAPS: usize>(
 ) {
     let w = out.len();
     let src = &src[..w + TAPS - 1];
+    #[cfg(target_arch = "aarch64")]
+    if shift1 >= 0 && out.len() >= 8 {
+        // SAFETY: src was truncated to out.len() + TAPS - 1 samples above.
+        unsafe { hpass_mid_neon(src, k, shift1, sub, out) };
+        return;
+    }
     let (blocks, tail) = out.as_chunks_mut::<LANES>();
     for (b, o) in blocks.iter_mut().enumerate() {
         let x = b * LANES;

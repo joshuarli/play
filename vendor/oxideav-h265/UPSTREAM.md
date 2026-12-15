@@ -10,4 +10,6 @@ Vendored as plain source for the RUST-7 HEVC software decoder. Local modificatio
 - Per-picture caller timestamps: `SequenceDecoder::push_annexb_with_pts` stamps each picture with the timestamp of the push delivering its first segment; `DecodedFrame` gains `pub timestamp: Option<i64>` (`None` for plain `push_annexb`). Play uses this instead of maintaining a separate sorted pts queue in its adapter, so missing or duplicate packet timestamps cannot shift other pictures' timing.
 - `MotionField::cell_at` uses an unchecked index path after its existing bounds validation (flags are allocated at `cols_4 * rows_4` by every constructor; motion is empty or same-sized). Measured noise-neutral on the bench (HEVC 1080p within host drift); kept as strictly fewer checks on a hot accessor. Vendored tests (893) and Play differentials pass.
 
+- NEON inter-prediction FIR passes (`hpass_neon`, `hpass_mid_neon`, `vpass_u16_neon`, `vpass_i32_neon` in `src/inter_pred.rs`): aarch64-only, dispatched from `hpass`/`hpass_mid`/`vpass_u16`/`vpass_i32` when the shift is non-negative and the row fills a 128-bit block; scalar paths unchanged otherwise. Measured within host drift at 1080p and +8% on Main10 4K (see `docs/metrics.md`); 893 vendored tests pass.
+
 `git log -- vendor/oxideav-h265` lists every local change.
