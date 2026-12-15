@@ -249,7 +249,7 @@ fn skip_trace_enabled() -> bool {
 /// terminated; the entropy state is per-slice, so nothing downstream
 /// observes the truncation.
 pub(crate) trait MbWalkSink {
-    fn macroblock(&mut self, mb: Macroblock, mb_field_decoding_flag: bool) -> bool;
+    fn macroblock(&mut self, mb: Macroblock, mb_field_decoding_flag: bool, mb_addr: u32) -> bool;
     /// §7.4.4 NOTE — a pair's bottom MB decoding the real
     /// `mb_field_decoding_flag` retroactively restamps the skipped top
     /// MB's value. Non-MBAFF walks never call this.
@@ -264,7 +264,7 @@ pub(crate) struct CollectMbs {
 }
 
 impl MbWalkSink for CollectMbs {
-    fn macroblock(&mut self, mb: Macroblock, mb_field_decoding_flag: bool) -> bool {
+    fn macroblock(&mut self, mb: Macroblock, mb_field_decoding_flag: bool, _mb_addr: u32) -> bool {
         self.macroblocks.push(mb);
         self.mb_field_decoding_flags.push(mb_field_decoding_flag);
         true
@@ -484,7 +484,11 @@ pub(crate) fn walk_slice_data<S: MbWalkSink>(
                             false
                         }
                     });
-                    if !sink.macroblock(Macroblock::new_skip(slice_header.slice_type), flag) {
+                    if !sink.macroblock(
+                        Macroblock::new_skip(slice_header.slice_type),
+                        flag,
+                        curr_mb_addr,
+                    ) {
                         return Ok(curr_mb_addr);
                     }
                     // §9.2.1.1 step 6 — a P_Skip / B_Skip neighbour
@@ -862,7 +866,7 @@ pub(crate) fn walk_slice_data<S: MbWalkSink>(
                     }
                 };
                 prev_mb_qp_delta_nonzero_slice = next_qp_delta_flag;
-                if !sink.macroblock(mb, flag) {
+                if !sink.macroblock(mb, flag, curr_mb_addr) {
                     return Ok(curr_mb_addr);
                 }
                 // §9.3.3.1.1.2 — record mb_field_decoding_flag in the
@@ -970,7 +974,11 @@ pub(crate) fn walk_slice_data<S: MbWalkSink>(
                             false
                         }
                     });
-                    if !sink.macroblock(Macroblock::new_skip(slice_header.slice_type), flag) {
+                    if !sink.macroblock(
+                        Macroblock::new_skip(slice_header.slice_type),
+                        flag,
+                        curr_mb_addr,
+                    ) {
                         return Ok(curr_mb_addr);
                     }
                     // §9.2.1.1 step 6 — skipped MB contributes nN = 0.
@@ -1066,7 +1074,7 @@ pub(crate) fn walk_slice_data<S: MbWalkSink>(
                 bit,
                 source,
             })?;
-            if !sink.macroblock(mb, flag) {
+            if !sink.macroblock(mb, flag, curr_mb_addr) {
                 return Ok(curr_mb_addr);
             }
             // CAVLC: the per-iteration mb_skip_run update is what

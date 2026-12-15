@@ -911,7 +911,9 @@ pub fn reconstruct_slice_no_deblock<R: RefPicProvider>(
 /// (pass A of [`reconstruct_slice_no_deblock_threaded`]): everything the
 /// sample stage needs besides the parsed macroblock itself.
 pub(crate) struct InterMbJob {
-    /// Index into `SliceData::macroblocks`.
+    /// Index into `SliceData::macroblocks` (the serial sample stage's
+    /// slice-data lookup; unused by the fused walk, which owns the
+    /// macroblock).
     idx: usize,
     /// MB column / row in the picture.
     mb_x: u32,
@@ -13388,29 +13390,7 @@ fn filter_chroma_horizontal_cols(
 // Frame threading (see `crate::frame_thread`)
 // -------------------------------------------------------------------------
 
-/// The sample stage of one slice decoded under frame threading: its
-/// inter macroblocks with their derived motion, and its intra
-/// macroblocks, in decoding order, up to the first macroblock whose
-/// decoding failed.
-#[derive(Default)]
-pub(crate) struct FtSlicePlan {
-    pub(crate) inter: Vec<InterMbJob>,
-    /// `(index into the slice's macroblocks, mbAddr, QP_Y)`.
-    pub(crate) intra: Vec<(usize, u32, i32)>,
-    /// Inter macroblocks whose §8.4.1 motion is still to be derived
-    /// ([`ft_motion_stage`]), as `intra`.
-    pub(crate) pending: Vec<(usize, u32, i32)>,
-    /// Number of the slice's macroblocks the decoding-order pass
-    /// accepted (all before the first failing one).
-    pub(crate) accepted: usize,
-}
-
 impl InterMbJob {
-    /// Macroblock row of the job.
-    pub(crate) fn mb_y(&self) -> u32 {
-        self.mb_y
-    }
-
     /// For every reference sample read of the job's §8.4.2.2
     /// interpolation: `(list, refIdxLX, last macroblock row band of
     /// the reference picture it reaches)` — luma rows up to
@@ -13561,570 +13541,6 @@ pub(crate) fn ft_validate_ref<R: RefPicProvider>(
     Ok(())
 }
 
-/// Frame threading — the decoding-order part of a slice
-/// ([`ft_eligible_slice`]): every macroblock's QP_Y and grid record,
-/// the §8.4.1 motion of the inter macroblocks, and — run on `pic`,
-/// whose samples the sample stage later overwrites — the intra
-/// macroblocks, so every check the single-threaded decoder applies
-/// happens here, at the same macroblock. Returns the sample-stage plan
-/// up to the first failing macroblock, and that failure.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ft_motion_pass<R: RefPicProvider>(
-    slice_data: &SliceData,
-    slice_header: &SliceHeader,
-    sps: &Sps,
-    pps: &Pps,
-    ref_pics: &R,
-    pic: &mut Picture,
-    grid: &mut MbGrid,
-    // `Some`: leave the §8.4.1 derivation of the inter macroblocks to
-    // [`ft_motion_stage`], checking here only what can reject them.
-    mut defer: Option<FtDefer<'_>>,
-) -> (FtSlicePlan, Result<(), ReconstructError>) {
-    let chroma_array_type = sps.chroma_array_type();
-    grid.mbaff_frame_flag = false;
-    let bit_depth_y = 8 + sps.bit_depth_luma_minus8;
-    let bit_depth_c = 8 + sps.bit_depth_chroma_minus8;
-    let slice_qp_y = 26 + pps.pic_init_qp_minus26 + slice_header.slice_qp_delta;
-    let mut prev_qp_y = slice_qp_y;
-    let current_slice_id = slice_header.first_mb_in_slice as i32;
-    let mut plan = FtSlicePlan::default();
-    let addrs = slice_header.first_mb_in_slice..;
-    for (curr_addr, (idx, mb)) in addrs.zip(slice_data.macroblocks.iter().enumerate()) {
-        if curr_addr as usize >= grid.info.len() {
-            break;
-        }
-        let mb_qp_y = if mb.mb_type.is_i_pcm() || mb.is_skip {
-            prev_qp_y
-        } else {
-            next_qp_y(prev_qp_y, mb.mb_qp_delta, sps.bit_depth_luma_minus8)
-        };
-        if mb.mb_type.is_intra() {
-            if let Err(e) = reconstruct_mb_intra(
-                mb,
-                curr_addr,
-                mb_qp_y,
-                chroma_array_type,
-                bit_depth_y,
-                bit_depth_c,
-                sps,
-                pps,
-                pic,
-                grid,
-                false,
-                false,
-                current_slice_id,
-                false,
-                luma_scaling_plane(sps, slice_header),
-                None,
-                IntraPass::Checks,
-            ) {
-                return (plan, Err(e));
-            }
-            plan.intra.push((idx, curr_addr, mb_qp_y));
-        } else if let Some(d) = defer.as_mut() {
-            if let Some(info) = grid.get_mut(curr_addr) {
-                info.slice_id = current_slice_id;
-                info.mb_field_decoding_flag = false;
-            }
-            if let Err(e) = ft_check_inter_mb(
-                mb,
-                curr_addr,
-                slice_header,
-                sps,
-                ref_pics,
-                pic,
-                grid,
-                current_slice_id,
-                d.refs,
-                &mut |list, ref_idx| (d.check_ref)(list, ref_idx, idx),
-            ) {
-                return (plan, Err(e));
-            }
-            plan.pending.push((idx, curr_addr, mb_qp_y));
-        } else {
-            let parts = match derive_mb_inter_motion(
-                mb,
-                curr_addr,
-                slice_header,
-                sps,
-                ref_pics,
-                pic,
-                grid,
-                current_slice_id,
-            ) {
-                Ok(parts) => parts,
-                Err(e) => return (plan, Err(e)),
-            };
-            if let Err(e) = ft_validate_inter_refs(&parts, ref_pics, chroma_array_type) {
-                return (plan, Err(e));
-            }
-            let (mb_x, mb_y) = grid.mb_xy(curr_addr);
-            plan.inter.push(InterMbJob {
-                idx,
-                mb_x,
-                mb_y,
-                qp_y: mb_qp_y,
-                parts,
-            });
-        }
-        if let Some(info) = grid.get_mut(curr_addr) {
-            info.available = true;
-            info.is_intra = mb.mb_type.is_intra();
-            info.in_sp_si_slice = false;
-            info.is_i_pcm = mb.mb_type.is_i_pcm();
-            info.is_intra_nxn = mb.mb_type.is_i_nxn();
-            info.mb_type_raw = mb.mb_type_raw;
-            info.qp_y = mb_qp_y;
-            info.cbp_luma = (mb.coded_block_pattern & 0x0F) as u8;
-            info.cbp_chroma = ((mb.coded_block_pattern >> 4) & 0x03) as u8;
-            info.transform_size_8x8_flag = mb.transform_size_8x8_flag;
-            info.luma_nonzero_4x4 = compute_luma_nonzero_mask(mb);
-            info.chroma_nonzero_4x4 = compute_chroma_nonzero_mask(mb, chroma_array_type);
-            if let Some(pred) = mb.mb_pred.as_ref() {
-                info.intra_chroma_pred_mode = pred.intra_chroma_pred_mode;
-            }
-            info.slice_id = current_slice_id;
-            info.mb_field_decoding_flag = false;
-        }
-        prev_qp_y = mb_qp_y;
-        plan.accepted = idx + 1;
-    }
-    (plan, Ok(()))
-}
-
-/// The deferred mode of [`ft_motion_pass`]: per-mbAddr reference
-/// indices the checks track (spatial direct reads its neighbours'),
-/// and the check of each reference use `(list, refIdx, macroblock
-/// index in the slice)`, in decoding order.
-pub(crate) struct FtDefer<'a> {
-    pub(crate) refs: &'a mut [[[i8; 4]; 2]],
-    pub(crate) check_ref: &'a mut dyn FnMut(u8, u32, usize) -> Result<(), ReconstructError>,
-}
-
-/// Frame threading — the decoding-order checks of one slice
-/// ([`ft_motion_pass`] in deferred mode) run where its slice data is
-/// parsed: they only look at the slice's own macroblocks (§6.4.8 makes
-/// every other slice's macroblocks unavailable), into a grid of their
-/// own. What depends on the reference lists (which picture each
-/// reference index names) is left to [`FtPrecheck::finish`].
-pub(crate) struct FtPrecheck {
-    plan: FtSlicePlan,
-    grid: MbGrid,
-    /// The macroblock at `plan.accepted` failed with this error.
-    error: Option<ReconstructError>,
-    /// Each distinct (list, refIdx) used, with the slice macroblock
-    /// index of its first use, in order of first use.
-    uses: Vec<(u8, u32, usize)>,
-}
-
-/// Whether [`ft_precheck`] applies to a slice: a frame-threading
-/// slice that is not a temporal-direct B slice.
-pub(crate) fn ft_precheck_applies(slice_header: &SliceHeader, sps: &Sps, pps: &Pps) -> bool {
-    ft_eligible_slice(slice_header, sps, pps)
-        && (slice_header.slice_type != SliceType::B || slice_header.direct_spatial_mv_pred_flag)
-}
-
-/// Run the decoding-order checks of a slice on its own (see
-/// [`FtPrecheck`]).
-pub(crate) fn ft_precheck(
-    slice_data: &SliceData,
-    slice_header: &SliceHeader,
-    sps: &Sps,
-    pps: &Pps,
-) -> FtPrecheck {
-    let w = sps.pic_width_in_mbs_minus1 + 1;
-    let h = (sps.pic_height_in_map_units_minus1 + 1) * if sps.frame_mbs_only_flag { 1 } else { 2 };
-    let mut grid = MbGrid::new(w, h);
-    // The intra checks read neighbouring samples' availability only.
-    let mut pic = Picture::new(0, 0, sps.chroma_array_type(), 8, 8);
-    pic.width_in_samples = w * 16;
-    pic.height_in_samples = h * 16;
-    let mut refs = vec![[[-1i8; 4]; 2]; grid.info.len()];
-    let mut uses: Vec<(u8, u32, usize)> = Vec::new();
-    let mut record = |list: u8, idx: u32, mb: usize| {
-        if !uses.iter().any(|&(l, i, _)| l == list && i == idx) {
-            uses.push((list, idx, mb));
-        }
-        Ok(())
-    };
-    let (plan, res) = ft_motion_pass(
-        slice_data,
-        slice_header,
-        sps,
-        pps,
-        &crate::ref_store::NoRefs,
-        &mut pic,
-        &mut grid,
-        Some(FtDefer {
-            refs: &mut refs,
-            check_ref: &mut record,
-        }),
-    );
-    FtPrecheck {
-        plan,
-        grid,
-        error: res.err(),
-        uses,
-    }
-}
-
-impl FtPrecheck {
-    /// Complete the checks against the slice's reference lists
-    /// `ref_pics` and fold the slice into the picture's `grid`: the
-    /// same plan, grid state and result [`ft_motion_pass`] in deferred
-    /// mode gives when run on the picture.
-    pub(crate) fn finish<R: RefPicProvider>(
-        self,
-        slice_header: &SliceHeader,
-        sps: &Sps,
-        ref_pics: &R,
-        grid: &mut MbGrid,
-    ) -> (FtSlicePlan, Result<(), ReconstructError>) {
-        let FtPrecheck {
-            mut plan,
-            grid: src,
-            mut error,
-            uses,
-        } = self;
-        let cat = sps.chroma_array_type();
-        // The first use of a reference the checks reject ends the slice
-        // there (its uses come in decoding order).
-        let mut ref_failure = false;
-        for &(list, idx, mb) in &uses {
-            if mb > plan.accepted || (mb == plan.accepted && error.is_some()) {
-                break;
-            }
-            if let Err(e) = ft_validate_ref(ref_pics, list, idx, cat) {
-                plan.accepted = mb;
-                plan.intra.retain(|&(i, _, _)| i < mb);
-                plan.pending.retain(|&(i, _, _)| i < mb);
-                error = Some(e);
-                ref_failure = true;
-                break;
-            }
-        }
-        let first = slice_header.first_mb_in_slice as usize;
-        let n = grid.info.len().min(src.info.len());
-        let end = (first + plan.accepted).min(n);
-        if first == 0
-            && end == n
-            && error.is_none()
-            && grid.width_in_mbs == src.width_in_mbs
-            && grid.info.iter().all(|i| !i.available && i.slice_id < 0)
-        {
-            *grid = src;
-        } else {
-            if first < end {
-                grid.info[first..end].clone_from_slice(&src.info[first..end]);
-            }
-            // The failing macroblock keeps what was stamped on it before
-            // the failure: by the checks for a rejected reference (an
-            // inter macroblock), all of it for any other failure.
-            if error.is_some() && end < n {
-                if ref_failure {
-                    let info = &mut grid.info[end];
-                    info.slice_id = first as i32;
-                    info.mb_field_decoding_flag = false;
-                } else {
-                    grid.info[end] = src.info[end];
-                }
-            }
-        }
-        grid.mbaff_frame_flag = false;
-        (plan, error.map_or(Ok(()), Err))
-    }
-}
-
-/// Frame threading — the checks [`derive_mb_inter_motion`] +
-/// [`ft_validate_inter_refs`] apply to an inter macroblock, without
-/// deriving motion vectors: the partition structure and every
-/// reference index the partitions use. A spatial-direct (§8.4.1.2.2)
-/// macroblock's reference indices come from its neighbours' (eq.
-/// 8-184), so `refs[mbAddr]` keeps each macroblock's per-8x8 refIdxL0 /
-/// refIdxL1 as §8.4.1 would store them. Temporal direct slices are not
-/// deferred (their reference indices follow the co-located picture's
-/// motion).
-#[allow(clippy::too_many_arguments)]
-fn ft_check_inter_mb<R: RefPicProvider>(
-    mb: &Macroblock,
-    mb_addr: u32,
-    slice_header: &SliceHeader,
-    sps: &Sps,
-    ref_pics: &R,
-    pic: &Picture,
-    grid: &MbGrid,
-    current_slice_id: i32,
-    refs: &mut [[[i8; 4]; 2]],
-    check_ref: &mut dyn FnMut(u8, u32) -> Result<(), ReconstructError>,
-) -> Result<(), ReconstructError> {
-    let direct = |part: (u8, u8, u8), r: (i8, i8)| {
-        let mode = match (r.0 >= 0, r.1 >= 0) {
-            (true, false) => PartMode::L0Only,
-            (false, true) => PartMode::L1Only,
-            _ => PartMode::Direct,
-        };
-        InterPartition {
-            x: part.0,
-            y: part.1,
-            w: part.2,
-            h: part.2,
-            mode,
-            shape: MvpredShape::Default,
-            ref_idx_l0: r.0,
-            ref_idx_l1: r.1,
-            mvd_l0: (0, 0),
-            mvd_l1: (0, 0),
-            is_skip: false,
-            precomputed_mv: None,
-        }
-    };
-    let parts: Vec<InterPartition> = match &mb.mb_type {
-        MbType::BSkip | MbType::BDirect16x16 => {
-            vec![direct(
-                (0, 0, 16),
-                light_spatial_direct_refs(grid, refs, mb_addr, current_slice_id),
-            )]
-        }
-        MbType::B8x8
-            if mb
-                .sub_mb_pred
-                .as_ref()
-                .is_some_and(|sm| sm.sub_mb_type.contains(&SubMbType::BDirect8x8)) =>
-        {
-            let sm = mb.sub_mb_pred.as_ref().expect("checked above");
-            let mut direct_refs = None;
-            let mut parts = Vec::with_capacity(4);
-            for (q, &sub_type) in sm.sub_mb_type.iter().enumerate() {
-                let (x, y) = ((q as u8 % 2) * 8, (q as u8 / 2) * 8);
-                if sub_type == SubMbType::BDirect8x8 {
-                    let r = *direct_refs.get_or_insert_with(|| {
-                        light_spatial_direct_refs(grid, refs, mb_addr, current_slice_id)
-                    });
-                    parts.push(direct((x, y, 8), r));
-                } else {
-                    let (mode, r0, r1) =
-                        b_sub_mode(sub_type, sm.ref_idx_l0[q] as i8, sm.ref_idx_l1[q] as i8);
-                    let mut p = direct((x, y, 8), (r0, r1));
-                    p.mode = mode;
-                    parts.push(p);
-                }
-            }
-            parts
-        }
-        _ => derive_inter_partitions(
-            mb,
-            slice_header,
-            sps,
-            ref_pics,
-            pic,
-            mb_addr,
-            grid,
-            current_slice_id,
-        )?,
-    };
-    for_each_ref_use(parts.iter(), check_ref)?;
-    // The per-8x8 reference indices §8.4.1 stores for the macroblock.
-    let mut r = [[-1i8; 4]; 2];
-    for p in &parts {
-        let (qx0, qy0) = (p.x as usize / 8, p.y as usize / 8);
-        let (qnx, qny) = ((p.w as usize).max(8) / 8, (p.h as usize).max(8) / 8);
-        for qy in qy0..(qy0 + qny).min(2) {
-            for qx in qx0..(qx0 + qnx).min(2) {
-                if p.mode != PartMode::L1Only {
-                    r[0][qy * 2 + qx] = p.ref_idx_l0;
-                }
-                if matches!(
-                    p.mode,
-                    PartMode::L1Only | PartMode::BiPred | PartMode::Direct
-                ) {
-                    r[1][qy * 2 + qx] = p.ref_idx_l1;
-                }
-            }
-        }
-    }
-    if let Some(slot) = refs.get_mut(mb_addr as usize) {
-        *slot = r;
-    }
-    Ok(())
-}
-
-/// §8.4.1.2.2 — the spatial-direct (refIdxL0, refIdxL1) of the
-/// macroblock at `mb_addr` (non-MBAFF raster picture) from the
-/// reference indices `refs` records for its neighbours A, B, C, D
-/// (§8.4.1.3.2 with the whole macroblock as the partition).
-fn light_spatial_direct_refs(
-    grid: &MbGrid,
-    refs: &[[[i8; 4]; 2]],
-    mb_addr: u32,
-    current_slice_id: i32,
-) -> (i8, i8) {
-    let w = grid.width_in_mbs as i32;
-    let (mb_x, mb_y) = grid.mb_xy(mb_addr);
-    let (mb_x, mb_y) = (mb_x as i32, mb_y as i32);
-    let neighbour = |dx: i32, dy: i32, quadrant: usize, list: usize| -> NeighbourMv {
-        let (nx, ny) = (mb_x + dx, mb_y + dy);
-        if nx < 0 || ny < 0 || nx >= w {
-            return NeighbourMv::UNAVAILABLE;
-        }
-        let addr = (ny * w + nx) as u32;
-        let Some(info) = grid.get(addr) else {
-            return NeighbourMv::UNAVAILABLE;
-        };
-        if !info.available
-            || (current_slice_id >= 0 && info.slice_id >= 0 && info.slice_id != current_slice_id)
-        {
-            return NeighbourMv::UNAVAILABLE;
-        }
-        if info.is_intra {
-            return NeighbourMv::intra_but_mb_available();
-        }
-        match refs.get(addr as usize).map(|r| r[list][quadrant]) {
-            Some(r) if r >= 0 => NeighbourMv::new(r as i32, Mv::ZERO),
-            _ => NeighbourMv::intra_but_mb_available(),
-        }
-    };
-    // A = (−1, 0), B = (0, −1), C = (16, −1), D = (−1, −1).
-    let probe = |list: usize| {
-        [
-            neighbour(-1, 0, 1, list),
-            neighbour(0, -1, 2, list),
-            neighbour(1, -1, 2, list),
-            neighbour(-1, -1, 3, list),
-        ]
-    };
-    let (r0, r1, _) = spatial_direct_ref_idx(probe(0), probe(1));
-    (r0, r1)
-}
-
-/// Frame threading — §8.4.1 for the inter macroblocks
-/// [`ft_motion_pass`] deferred: walks every slice's accepted
-/// macroblocks in decoding order (re-establishing the availability the
-/// derivation sees), derives and stores each deferred macroblock's
-/// motion and adds its job to the slice's plan. `pic` carries the
-/// current picture's order counts / coding structure; each slice's
-/// reference lists must have their co-located motion resolved.
-pub(crate) fn ft_motion_stage(
-    works: &mut [crate::frame_thread::FtSliceWork],
-    pic: &Picture,
-    grid: &mut MbGrid,
-) {
-    if works.iter().all(|w| w.plan.pending.is_empty()) {
-        return;
-    }
-    grid.mbaff_frame_flag = false;
-    for info in grid.info.iter_mut() {
-        info.available = false;
-    }
-    for w in works.iter_mut() {
-        let first = w.header.first_mb_in_slice;
-        let current_slice_id = first as i32;
-        let pending = std::mem::take(&mut w.plan.pending);
-        let mut next = pending.iter().peekable();
-        for idx in 0..w.plan.accepted {
-            let addr = first + idx as u32;
-            if let Some(&&(pidx, paddr, qp_y)) = next.peek()
-                && pidx == idx
-            {
-                next.next();
-                match derive_mb_inter_motion(
-                    &w.sd.macroblocks[idx],
-                    paddr,
-                    &w.header,
-                    &w.sps,
-                    &w.refs,
-                    pic,
-                    grid,
-                    current_slice_id,
-                ) {
-                    Ok(parts) => {
-                        let (mb_x, mb_y) = grid.mb_xy(paddr);
-                        w.plan.inter.push(InterMbJob {
-                            idx,
-                            mb_x,
-                            mb_y,
-                            qp_y,
-                            parts,
-                        });
-                    }
-                    // Checked by `ft_check_inter_mb`; a failure here
-                    // ends the slice's sample stage at this macroblock.
-                    Err(_) => {
-                        w.plan.accepted = idx;
-                        w.plan.intra.retain(|&(i, _, _)| i < idx);
-                        break;
-                    }
-                }
-            }
-            if let Some(info) = grid.get_mut(addr) {
-                info.available = true;
-            }
-        }
-    }
-}
-
-/// Frame threading — the §8.4.2 prediction + §8.5 residual of one inter
-/// macroblock of [`ft_motion_pass`]'s plan, written into `pic`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ft_inter_mb<R: RefPicProvider>(
-    slice_data: &SliceData,
-    job: &InterMbJob,
-    slice_header: &SliceHeader,
-    sps: &Sps,
-    pps: &Pps,
-    ref_pics: &R,
-    pic: &mut Picture,
-) -> Result<(), ReconstructError> {
-    let curr_poc = pic.pic_order_cnt;
-    synth_mb_inter(
-        &slice_data.macroblocks[job.idx],
-        job,
-        sps.chroma_array_type(),
-        8 + sps.bit_depth_luma_minus8,
-        8 + sps.bit_depth_chroma_minus8,
-        slice_header,
-        sps,
-        pps,
-        ref_pics,
-        curr_poc,
-        pic,
-        (job.mb_x as i32 * 16, job.mb_y as i32 * 16),
-    )
-}
-
-/// Frame threading — the §8.3 / §8.5 reconstruction of one intra
-/// macroblock of [`ft_motion_pass`]'s plan.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ft_intra_mb(
-    slice_data: &SliceData,
-    (idx, addr, qp_y): (usize, u32, i32),
-    slice_header: &SliceHeader,
-    sps: &Sps,
-    pps: &Pps,
-    pic: &mut Picture,
-    grid: &mut MbGrid,
-) -> Result<(), ReconstructError> {
-    reconstruct_mb_intra(
-        &slice_data.macroblocks[idx],
-        addr,
-        qp_y,
-        sps.chroma_array_type(),
-        8 + sps.bit_depth_luma_minus8,
-        8 + sps.bit_depth_chroma_minus8,
-        sps,
-        pps,
-        pic,
-        grid,
-        false,
-        false,
-        slice_header.first_mb_in_slice as i32,
-        false,
-        luma_scaling_plane(sps, slice_header),
-        None,
-        IntraPass::Samples,
-    )
-}
-
 /// Frame threading — §8.7 deblocking of macroblock row `mb_y` of a
 /// frame picture (non-MBAFF, ChromaArrayType 0 / 1 / 2): the luma and
 /// chroma edges of each macroblock left to right, as the raster walk
@@ -14198,6 +13614,420 @@ pub(crate) fn ft_deblock_row(
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Fused per-macroblock picture decode
+// ---------------------------------------------------------------------
+
+/// One slice of a fused picture job: the entropy-coded payload and the
+/// decoding-order snapshots (header, parameter sets, reference lists)
+/// taken when its NAL unit was handled. The job walks the payload once,
+/// deriving and reconstructing each macroblock as it parses.
+pub(crate) struct FusedSliceInput<R> {
+    pub(crate) rbsp: Vec<u8>,
+    pub(crate) cursor: (usize, u8),
+    pub(crate) header: SliceHeader,
+    pub(crate) sps: Sps,
+    pub(crate) pps: Pps,
+    pub(crate) refs: R,
+}
+
+/// What a fused picture job learned about the picture: the coverage
+/// gates the decoder thread applies to serially decoded pictures,
+/// evaluated where the walk actually ran.
+pub(crate) struct FusedOutcome {
+    /// At least one slice walked without a parse or reconstruction
+    /// failure.
+    pub(crate) any_slice_succeeded: bool,
+    /// The walk covered every macroblock of the picture.
+    pub(crate) full_coverage: bool,
+    /// Slices whose parse or reconstruction failed, for the decoder's
+    /// diagnostic error count.
+    pub(crate) failed_slices: u64,
+}
+
+/// Row-orchestration state of one fused picture: a row is complete
+/// when every macroblock in it is reconstructed, counted exactly so
+/// arbitrary slice orders and multi-slice rows publish neither early
+/// nor twice; completion drains in row order, which is when the
+/// deblock and publication steps of the picture's row loop run here.
+struct FusedDrive<'p> {
+    pic: &'p mut Picture,
+    grid: &'p mut MbGrid,
+    planes: Option<&'p crate::frame_thread::SharedPlanes>,
+    deblock: Option<(i32, i32)>,
+    deblock_sps: &'p Sps,
+    deblock_pps: &'p Pps,
+    mb_field_flags: &'p [bool],
+    mb_w: u32,
+    mb_h: u32,
+    open_row: u32,
+    /// Unreconstructed macroblocks per row; zero marks completion.
+    row_open: Vec<u32>,
+    published: usize,
+    cat: u32,
+    height: u32,
+    chroma_band_rows: u32,
+    /// A reference picture's job failed — the picture cannot be
+    /// reconstructed faithfully; the walk stops.
+    aborted: bool,
+}
+
+impl FusedDrive<'_> {
+    fn publish_upto(&mut self, end: usize) {
+        if let Some(p) = self.planes {
+            while self.published < end.min(self.mb_h as usize) {
+                p.publish(
+                    self.published,
+                    &self.pic.luma,
+                    &self.pic.cb,
+                    &self.pic.cr,
+                );
+                self.published += 1;
+            }
+        }
+    }
+
+    /// The after-row step of the pixel loop: row `y` is reconstructed,
+    /// so row `y - 1` can be deblocked and the rows it finished
+    /// published.
+    fn row_complete(&mut self, y: u32) {
+        match self.deblock {
+            Some((alpha_off, beta_off)) => {
+                if y >= 1 {
+                    ft_deblock_row(
+                        self.pic,
+                        self.grid,
+                        y - 1,
+                        alpha_off,
+                        beta_off,
+                        self.deblock_sps,
+                        self.deblock_pps,
+                        self.mb_field_flags,
+                    );
+                    self.publish_upto(y as usize - 1);
+                }
+            }
+            None => self.publish_upto(y as usize + 1),
+        }
+    }
+
+    /// One macroblock of row `row` reconstructed: when the row is
+    /// covered, drain every newly complete row in order.
+    fn note_mb(&mut self, row: u32) {
+        let Some(open) = self.row_open.get_mut(row as usize) else {
+            return;
+        };
+        if *open > 0 {
+            *open -= 1;
+        }
+        while self.open_row < self.mb_h && self.row_open[self.open_row as usize] == 0 {
+            let y = self.open_row;
+            self.open_row += 1;
+            self.row_complete(y);
+        }
+    }
+
+
+    /// The walk ended with every macroblock covered: filter the last
+    /// row and publish the remainder. An incomplete walk publishes
+    /// nothing more — the rows it never reconstructed must not serve
+    /// the pictures referencing this one.
+    fn finish(&mut self) {
+        if let Some((alpha_off, beta_off)) = self.deblock
+            && self.mb_h > 0
+        {
+            ft_deblock_row(
+                self.pic,
+                self.grid,
+                self.mb_h - 1,
+                alpha_off,
+                beta_off,
+                self.deblock_sps,
+                self.deblock_pps,
+                self.mb_field_flags,
+            );
+        }
+        self.publish_upto(self.mb_h as usize);
+    }
+}
+
+/// The [`MbWalkSink`] reconstructing each macroblock as it parses.
+struct FusedSink<'a, 'p, R: RefPicProvider> {
+    d: &'a mut FusedDrive<'p>,
+    slice: &'a FusedSliceInput<R>,
+    prev_qp_y: i32,
+    /// A macroblock of this slice failed to reconstruct — the slice is
+    /// truncated at it, as the decoding-order pass truncates it.
+    failed: bool,
+    /// The macroblock addresses this slice covered first (no earlier
+    /// slice had reconstructed them). A slice whose parse fails mid-way
+    /// contributes nothing in the serial pipeline — `parse_slice_data`
+    /// propagates the error before any `SliceData` exists — so the
+    /// fused walk revokes exactly these addresses on a parse error.
+    covered: Vec<u32>,
+}
+
+impl<R: RefPicProvider> crate::slice_data::MbWalkSink for FusedSink<'_, '_, R> {
+    fn macroblock(&mut self, mb: Macroblock, _mb_field_decoding_flag: bool, addr: u32) -> bool {
+        if self.failed || self.d.aborted {
+            return false;
+        }
+        let row = addr / self.d.mb_w.max(1);
+        // The reconstruction processes mark the grid entry available
+        // for their own neighbour lookups, so the coverage question —
+        // has this address already been walked, by an overlapping
+        // slice — is settled before they run.
+        let was_available = self.d.grid.get(addr).is_some_and(|info| info.available);
+        let header = &self.slice.header;
+        let sps = &self.slice.sps;
+        let pps = &self.slice.pps;
+        let cat = self.d.cat;
+        let bit_depth_y = 8 + sps.bit_depth_luma_minus8;
+        let bit_depth_c = 8 + sps.bit_depth_chroma_minus8;
+        let current_slice_id = header.first_mb_in_slice as i32;
+        let mb_qp_y = if mb.mb_type.is_i_pcm() || mb.is_skip {
+            self.prev_qp_y
+        } else {
+            next_qp_y(self.prev_qp_y, mb.mb_qp_delta, sps.bit_depth_luma_minus8)
+        };
+        self.prev_qp_y = mb_qp_y;
+        let d = &mut *self.d;
+        let res = if mb.mb_type.is_intra() {
+            reconstruct_mb_intra(
+                &mb,
+                addr,
+                mb_qp_y,
+                cat,
+                bit_depth_y,
+                bit_depth_c,
+                sps,
+                pps,
+                d.pic,
+                d.grid,
+                false,
+                false,
+                current_slice_id,
+                false,
+                luma_scaling_plane(sps, header),
+                None,
+                IntraPass::Samples,
+            )
+        } else {
+            let parts = match derive_mb_inter_motion(
+                &mb,
+                addr,
+                header,
+                sps,
+                &self.slice.refs,
+                d.pic,
+                d.grid,
+                current_slice_id,
+            ) {
+                Ok(parts) => parts,
+                Err(_) => {
+                    self.failed = true;
+                    return false;
+                }
+            };
+            if ft_validate_inter_refs(&parts, &self.slice.refs, cat).is_err() {
+                self.failed = true;
+                return false;
+            }
+            let (mb_x, mb_y) = d.grid.mb_xy(addr);
+            let job = InterMbJob {
+                idx: 0,
+                mb_x,
+                mb_y,
+                qp_y: mb_qp_y,
+                parts,
+            };
+            // Wait for the reference rows this macroblock's motion
+            // reaches (duplicated waits on one picture are cheap: the
+            // published fast path is one lock).
+            let mut wait_failed = false;
+            job.ref_bands(cat, d.height, d.chroma_band_rows, |list, ref_idx, band| {
+                if wait_failed {
+                    return;
+                }
+                if let Some(p) = self.slice.refs.ref_planes(list, ref_idx as u32)
+                    && !p.wait_band(band)
+                {
+                    wait_failed = true;
+                }
+            });
+            if wait_failed {
+                d.aborted = true;
+                self.failed = true;
+                return false;
+            }
+            synth_mb_inter(
+                &mb,
+                &job,
+                cat,
+                bit_depth_y,
+                bit_depth_c,
+                header,
+                sps,
+                pps,
+                &self.slice.refs,
+                d.pic.pic_order_cnt,
+                d.pic,
+                (mb_x as i32 * 16, mb_y as i32 * 16),
+            )
+        };
+        if res.is_err() {
+            self.failed = true;
+            return false;
+        }
+        if let Some(info) = self.d.grid.get_mut(addr) {
+            info.available = true;
+            info.is_intra = mb.mb_type.is_intra();
+            info.in_sp_si_slice = false;
+            info.is_i_pcm = mb.mb_type.is_i_pcm();
+            info.is_intra_nxn = mb.mb_type.is_i_nxn();
+            info.mb_type_raw = mb.mb_type_raw;
+            info.qp_y = mb_qp_y;
+            info.cbp_luma = (mb.coded_block_pattern & 0x0F) as u8;
+            info.cbp_chroma = ((mb.coded_block_pattern >> 4) & 0x03) as u8;
+            info.transform_size_8x8_flag = mb.transform_size_8x8_flag;
+            info.luma_nonzero_4x4 = compute_luma_nonzero_mask(&mb);
+            info.chroma_nonzero_4x4 = compute_chroma_nonzero_mask(&mb, cat);
+            if let Some(pred) = mb.mb_pred.as_ref() {
+                info.intra_chroma_pred_mode = pred.intra_chroma_pred_mode;
+            }
+            info.slice_id = current_slice_id;
+            info.mb_field_decoding_flag = false;
+        }
+        if !was_available {
+            self.covered.push(addr);
+            self.d.note_mb(row);
+        }
+        true
+    }
+
+    fn restamp_last_field_flag(&mut self, _flag: bool) {
+        // Frame pictures never carry the MBAFF pair flag.
+    }
+}
+
+/// Reconstruct one frame-thread-eligible picture in a single fused
+/// walk per slice: entropy parsing, §8.4.1 motion derivation, §8.4.2 /
+/// §8.5 sample reconstruction, §8.7 deblocking and row-band publication
+/// interleaved per macroblock, so nothing per-macroblock is
+/// materialised beyond the walker's own hand-off. Publishes the
+/// picture's motion once every slice walked and covered.
+pub(crate) fn fused_decode_picture<R: RefPicProvider>(
+    pic: &mut Picture,
+    grid: &mut MbGrid,
+    slices: &[FusedSliceInput<R>],
+    deblock: Option<(i32, i32)>,
+    deblock_sps: &Sps,
+    deblock_pps: &Pps,
+    mb_field_flags: &[bool],
+    planes: Option<&crate::frame_thread::SharedPlanes>,
+) -> FusedOutcome {
+    let cat = pic.chroma_array_type;
+    let height = pic.height_in_samples;
+    let mb_w = grid.width_in_mbs;
+    let mb_h = grid.height_in_mbs;
+    grid.mbaff_frame_flag = false;
+    let chroma_band_rows: u32 = match cat {
+        1 => 8,
+        2 => 16,
+        _ => 0,
+    };
+    let mut d = FusedDrive {
+        pic,
+        grid,
+        planes,
+        deblock,
+        deblock_sps,
+        deblock_pps,
+        mb_field_flags,
+        mb_w,
+        mb_h,
+        open_row: 0,
+        row_open: vec![mb_w.max(1); mb_h as usize],
+        published: 0,
+        cat,
+        height,
+        chroma_band_rows,
+        aborted: false,
+    };
+    let mut any_slice_succeeded = false;
+    let mut failed_slices = 0u64;
+    for slice in slices {
+        if d.aborted {
+            break;
+        }
+        let slice_qp_y = 26 + slice.pps.pic_init_qp_minus26 + slice.header.slice_qp_delta;
+        let mut sink = FusedSink {
+            d: &mut d,
+            slice,
+            prev_qp_y: slice_qp_y,
+            failed: false,
+            covered: Vec::new(),
+        };
+        let parsed = crate::slice_data::walk_slice_data(
+            &slice.rbsp,
+            slice.cursor.0,
+            slice.cursor.1,
+            None,
+            None,
+            &slice.header,
+            &slice.sps,
+            &slice.pps,
+            &mut sink,
+        );
+        let slice_failed = parsed.is_err() || sink.failed;
+        let covered = std::mem::take(&mut sink.covered);
+        if parsed.is_err() {
+            // The serial pipeline parses the whole slice before any
+            // of it reconstructs, so a parse error discards the slice
+            // entire. The fused walk has already reconstructed the
+            // macroblocks it parsed; revoke exactly the coverage this
+            // slice contributed so the availability question at the
+            // end matches the serial answer. Rows the partial coverage
+            // completed may already be deblocked and published; their
+            // consumers cannot finish before this picture resolves,
+            // so the speculation never surfaces as output.
+            for addr in covered {
+                if let Some(info) = d.grid.get_mut(addr) {
+                    info.available = false;
+                }
+                let row = addr / mb_w.max(1);
+                if let Some(open) = d.row_open.get_mut(row as usize) {
+                    *open += 1;
+                }
+            }
+        }
+        if slice_failed {
+            failed_slices += 1;
+        } else {
+            any_slice_succeeded = true;
+        }
+    }
+    let full_coverage = !d.aborted && d.grid.info.iter().all(|m| m.available);
+    if full_coverage {
+        // §8.4.1 — the derived motion is complete once every slice
+        // walked; publish it before the final rows' deblock so
+        // temporal-direct dependents unblock as early as the walk
+        // allows. An incomplete picture publishes neither motion nor
+        // its missing rows: what never reconstructed must not serve
+        // the pictures referencing this one, and their waits fail
+        // when the job's failure lands instead of deadlocking.
+        if let Some(p) = planes {
+            p.set_motion(crate::picture::MotionGrids::from_grid(d.grid));
+        }
+        d.finish();
+    }
+    FusedOutcome {
+        any_slice_succeeded,
+        full_coverage,
+        failed_slices,
     }
 }
 
@@ -17634,5 +17464,162 @@ mod tests {
                 assert_eq!(pic.cr_at(x, y), 70, "Cr 4:4:4 bipred avg at ({x},{y})");
             }
         }
+    }
+
+    // ----- fused-walk slice atomicity --------------------------------
+
+    struct SliceBits {
+        bytes: Vec<u8>,
+        bit_pos: u8,
+    }
+
+    impl SliceBits {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_pos: 0,
+            }
+        }
+        fn u(&mut self, bits: u32, value: u32) {
+            for i in (0..bits).rev() {
+                let bit = ((value >> i) & 1) as u8;
+                if self.bit_pos == 0 {
+                    self.bytes.push(0);
+                }
+                let idx = self.bytes.len() - 1;
+                self.bytes[idx] |= bit << (7 - self.bit_pos);
+                self.bit_pos = (self.bit_pos + 1) % 8;
+            }
+        }
+        fn ue(&mut self, value: u32) {
+            let v = value + 1;
+            let leading = 31 - v.leading_zeros();
+            for _ in 0..leading {
+                self.u(1, 0);
+            }
+            self.u(leading + 1, v);
+        }
+        fn trailing(&mut self) {
+            self.u(1, 1);
+            while self.bit_pos != 0 {
+                self.u(1, 0);
+            }
+        }
+    }
+
+    /// Append a minimal CAVLC I_NxN macroblock (all-zero residual,
+    /// cbp=0, no mb_qp_delta) — the same encoding the slice_data tests
+    /// use.
+    fn i_nxn_mb_bits(w: &mut SliceBits) {
+        w.ue(0); // mb_type = I_NxN
+        for _ in 0..16 {
+            w.u(1, 1); // prev_intra4x4_pred_mode_flag
+        }
+        w.ue(0); // intra_chroma_pred_mode
+        w.ue(3); // coded_block_pattern codeNum=3 → CBP=0
+    }
+
+    fn fused_i_slice(first_mb: u32, bits: SliceBits) -> FusedSliceInput<NoRefs> {
+        let mut header = make_slice_header();
+        header.slice_type = SliceType::I;
+        header.slice_type_raw = 2;
+        header.first_mb_in_slice = first_mb;
+        FusedSliceInput {
+            rbsp: bits.bytes,
+            cursor: (0, 0),
+            header,
+            sps: make_sps(2, 2),
+            pps: make_pps(),
+            refs: NoRefs,
+        }
+    }
+
+    /// §7.4.2.1 — the serial pipeline parses a slice entire before any
+    /// of it reconstructs, so a slice whose parse fails mid-way
+    /// contributes no coverage at all. The fused walk must answer the
+    /// coverage question the same way even though it has already
+    /// reconstructed the macroblocks it parsed before the error.
+    ///
+    /// The fixture is a 2x2-macroblock picture in two slices: slice A
+    /// (first_mb 0) carries one valid I_NxN macroblock and then an
+    /// out-of-range mb_type, so its parse fails at macroblock 1;
+    /// slice B (first_mb 1) validly covers macroblocks 1..=3. The
+    /// serial pipeline covers only 1..=3 and drops the picture for
+    /// short coverage; the fused walk must not let slice A's partial
+    /// reconstruction of macroblock 0 tip the coverage gate.
+    #[test]
+    fn fused_parse_failed_slice_contributes_no_coverage() {
+        let mut a = SliceBits::new();
+        i_nxn_mb_bits(&mut a);
+        a.ue(30); // out-of-range I-slice mb_type — parse error at MB 1
+        a.trailing();
+
+        let mut b = SliceBits::new();
+        for _ in 0..3 {
+            i_nxn_mb_bits(&mut b);
+        }
+        b.trailing();
+
+        let mut pic = Picture::new(32, 32, 1, 8, 8);
+        let mut grid = MbGrid::new(2, 2);
+        let flags = vec![false; 4];
+        let outcome = fused_decode_picture(
+            &mut pic,
+            &mut grid,
+            &[fused_i_slice(0, a), fused_i_slice(1, b)],
+            None,
+            &make_sps(2, 2),
+            &make_pps(),
+            &flags,
+            None,
+        );
+        assert_eq!(outcome.failed_slices, 1, "slice A counted failed");
+        assert!(outcome.any_slice_succeeded, "slice B succeeded");
+        assert!(
+            !outcome.full_coverage,
+            "macroblock 0 must stay uncovered: slice A's parse failure discards it entirely"
+        );
+        assert!(
+            !grid.get(0).is_some_and(|info| info.available),
+            "macroblock 0 availability revoked"
+        );
+        for addr in 1..4 {
+            assert!(
+                grid.get(addr).is_some_and(|info| info.available),
+                "macroblock {addr} covered by slice B"
+            );
+        }
+    }
+
+    /// The control: when slice A's parse succeeds after covering only
+    /// macroblock 0, its coverage counts — the two slices together
+    /// reach full coverage.
+    #[test]
+    fn fused_successful_slice_coverage_counts() {
+        let mut a = SliceBits::new();
+        i_nxn_mb_bits(&mut a);
+        a.trailing();
+
+        let mut b = SliceBits::new();
+        for _ in 0..3 {
+            i_nxn_mb_bits(&mut b);
+        }
+        b.trailing();
+
+        let mut pic = Picture::new(32, 32, 1, 8, 8);
+        let mut grid = MbGrid::new(2, 2);
+        let flags = vec![false; 4];
+        let outcome = fused_decode_picture(
+            &mut pic,
+            &mut grid,
+            &[fused_i_slice(0, a), fused_i_slice(1, b)],
+            None,
+            &make_sps(2, 2),
+            &make_pps(),
+            &flags,
+            None,
+        );
+        assert!(outcome.full_coverage, "both slices valid — full coverage");
+        assert_eq!(outcome.failed_slices, 0);
     }
 }

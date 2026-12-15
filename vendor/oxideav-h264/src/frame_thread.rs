@@ -4,18 +4,18 @@
 //! several pictures (§8 decoding process, applied per picture in
 //! decoding order):
 //!
-//! * the §7.3.4 slice data of every slice is parsed (entropy decoded)
-//!   on the worker pool as soon as its NAL unit arrives — the parse
-//!   depends only on the slice header and the active parameter sets;
 //! * the decoder thread runs everything that later pictures' decoding
 //!   depends on in decoding order — §8.2.1 POC, §8.2.4 reference lists,
-//!   the §8.4.1 motion derivation of every macroblock, §8.2.5 marking,
-//!   §C.4 output ordering;
-//! * the §8.4.2 / §8.5 sample reconstruction and §8.7 deblocking of a
-//!   picture then run as one job on the pool, macroblock row by row.
-//!   A finished row band is published ([`SharedPlanes`]) for the
-//!   pictures that reference it: a row of a later picture waits only
-//!   for the reference rows its motion vectors actually reach.
+//!   §8.2.5 marking, §C.4 output ordering — and inserts each picture
+//!   into the reference store as its slices finish arriving, so later
+//!   decoding-order work proceeds while samples complete;
+//! * the picture's job on the pool then runs one fused walk per slice:
+//!   the §7.3.4 entropy parse of each macroblock, its §8.4.1 motion
+//!   derivation, its §8.4.2 / §8.5 reconstruction and the §8.7
+//!   deblocking, row band by row band. A finished row band is
+//!   published ([`SharedPlanes`]) for the pictures that reference it:
+//!   a row of a later picture waits only for the reference rows its
+//!   motion vectors actually reach.
 //!
 //! Every picture is reconstructed by the same per-macroblock processes
 //! as the single-threaded decoder, so the output is identical for every
@@ -56,6 +56,9 @@ pub struct SharedPlanes {
     /// The picture's §8.4.1 motion, set once the job derived it (the
     /// co-located motion of later B slices).
     motion: OnceLock<Arc<MotionGrids>>,
+    /// Slices whose parse or reconstruction failed in the job, for the
+    /// decoder's diagnostic error count.
+    slice_errors: std::sync::atomic::AtomicU64,
 }
 
 impl SharedPlanes {
@@ -83,7 +86,19 @@ impl SharedPlanes {
             output: Mutex::new(None),
             done: OnceLock::new(),
             motion: OnceLock::new(),
+            slice_errors: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Record failed slices of the picture's job.
+    pub(crate) fn add_slice_errors(&self, n: u64) {
+        self.slice_errors
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Failed slices recorded by the job.
+    pub(crate) fn slice_errors(&self) -> u64 {
+        self.slice_errors.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Publish the picture's motion.
@@ -178,6 +193,17 @@ impl SharedPlanes {
         self.cond.notify_all();
     }
 
+    /// The picture's content could not be fully reconstructed (a slice
+    /// or a reference picture failed): every waiter fails as with
+    /// [`Self::abort`], but the output verdict is the coverage drop
+    /// serial pictures apply at finalize — the picture is skipped
+    /// silently rather than reported as a reconstruction error.
+    pub(crate) fn fail_content(&self) {
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = usize::MAX;
+        let _ = self.done.set(true);
+        self.cond.notify_all();
+    }
+
     /// Store the finished output frame and mark the picture done.
     #[cfg(feature = "registry")]
     pub(crate) fn finish(&self, frame: Option<VideoFrame>) {
@@ -258,10 +284,8 @@ impl JobsFinished {
 type Task = Box<dyn FnOnce() + Send>;
 
 struct PoolQueue {
-    /// Short tasks the decoder thread waits on (slice-data parsing).
-    high: VecDeque<Task>,
     /// Picture reconstruction jobs.
-    low: VecDeque<Task>,
+    tasks: VecDeque<Task>,
     shutdown: bool,
 }
 
@@ -270,10 +294,9 @@ struct PoolShared {
     cond: Condvar,
 }
 
-/// A fixed set of worker threads running queued tasks, high-priority
-/// tasks first, each kind in submission order. A task only ever waits
-/// on work submitted before it (or runs it inline), so the pool cannot
-/// deadlock.
+/// A fixed set of worker threads running queued tasks in submission
+/// order. A picture job only ever waits on pictures submitted before
+/// it, so the pool cannot deadlock.
 pub(crate) struct Pool {
     shared: Arc<PoolShared>,
     workers: Vec<std::thread::JoinHandle<()>>,
@@ -290,8 +313,7 @@ impl Pool {
     pub(crate) fn new(threads: usize) -> Self {
         let shared = Arc::new(PoolShared {
             queue: Mutex::new(PoolQueue {
-                high: VecDeque::new(),
-                low: VecDeque::new(),
+                tasks: VecDeque::new(),
                 shutdown: false,
             }),
             cond: Condvar::new(),
@@ -306,10 +328,7 @@ impl Pool {
                             let task = {
                                 let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
                                 loop {
-                                    if let Some(t) = q.high.pop_front() {
-                                        break Some(t);
-                                    }
-                                    if let Some(t) = q.low.pop_front() {
+                                    if let Some(t) = q.tasks.pop_front() {
                                         break Some(t);
                                     }
                                     if q.shutdown {
@@ -334,44 +353,12 @@ impl Pool {
         self.workers.len()
     }
 
-    fn push(&self, task: Task, high: bool) {
+    /// Queue a picture job.
+    pub(crate) fn spawn(&self, f: impl FnOnce() + Send + 'static) {
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if high {
-            q.high.push_back(task);
-        } else {
-            q.low.push_back(task);
-        }
+        q.tasks.push_back(Box::new(f));
         drop(q);
         self.shared.cond.notify_one();
-    }
-
-    /// Run one queued short (slice-data parse) task on the calling
-    /// thread; `false` when there is none. A short task waits on
-    /// nothing, and the caller is back within one parse (picture jobs
-    /// are left to the workers: a decoder thread inside one would hold
-    /// back the next pictures for its whole duration).
-    pub(crate) fn help_one(&self) -> bool {
-        let task = {
-            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.high.pop_front()
-        };
-        match task {
-            Some(t) => {
-                t();
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Queue a picture job.
-    pub(crate) fn spawn_low(&self, f: impl FnOnce() + Send + 'static) {
-        self.push(Box::new(f), false);
-    }
-
-    /// Queue a short task.
-    pub(crate) fn spawn_high(&self, f: impl FnOnce() + Send + 'static) {
-        self.push(Box::new(f), true);
     }
 }
 
@@ -389,70 +376,6 @@ impl Drop for Pool {
     }
 }
 
-enum Lazy<I, O> {
-    Pending(I),
-    Running,
-    /// `None` when the computation panicked.
-    Done(Option<O>),
-    Taken,
-}
-
-/// A computation that runs once, on whichever thread gets to it first:
-/// a pool worker, or the consumer itself if no worker started it yet.
-pub(crate) struct Deferred<I, O> {
-    state: Mutex<Lazy<I, O>>,
-    cond: Condvar,
-    run: fn(I) -> O,
-}
-
-impl<I: Send + 'static, O: Send + 'static> Deferred<I, O> {
-    /// Queue `run(input)` on `pool` as a high-priority task.
-    pub(crate) fn spawn(pool: &Pool, input: I, run: fn(I) -> O) -> Arc<Self> {
-        let d = Arc::new(Self {
-            state: Mutex::new(Lazy::Pending(input)),
-            cond: Condvar::new(),
-            run,
-        });
-        let task = d.clone();
-        pool.spawn_high(move || task.try_run());
-        d
-    }
-
-    fn try_run(&self) {
-        let input = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match std::mem::replace(&mut *s, Lazy::Running) {
-                Lazy::Pending(i) => i,
-                other => {
-                    *s = other;
-                    return;
-                }
-            }
-        };
-        let run = self.run;
-        let out = catch_unwind(AssertUnwindSafe(move || run(input))).ok();
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Lazy::Done(out);
-        self.cond.notify_all();
-    }
-
-    /// The result: computed inline when no worker started it, else
-    /// waited for; `None` when it panicked. Must be called at most once.
-    pub(crate) fn take(&self) -> Option<O> {
-        self.try_run();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match std::mem::replace(&mut *s, Lazy::Taken) {
-                Lazy::Done(o) => return o,
-                Lazy::Running => {
-                    *s = Lazy::Running;
-                    s = self.cond.wait(s).unwrap_or_else(|e| e.into_inner());
-                }
-                _ => panic!("deferred result taken twice"),
-            }
-        }
-    }
-}
-
 /// Run `f` as the job producing `planes`: a panic marks the planes
 /// failed (waking their waiters) instead of leaving them hanging.
 pub(crate) fn run_job(planes: &SharedPlanes, f: impl FnOnce()) {
@@ -465,14 +388,8 @@ pub(crate) fn run_job(planes: &SharedPlanes, f: impl FnOnce()) {
 // The sample stage of a picture
 // ---------------------------------------------------------------------
 
-use crate::mb_grid::MbGrid;
 use crate::picture::Picture;
-use crate::pps::Pps;
-use crate::reconstruct::{self, FtSlicePlan};
 use crate::ref_store::RefPicProvider;
-use crate::slice_data::SliceData;
-use crate::slice_header::SliceHeader;
-use crate::sps::Sps;
 
 /// One reference-list entry for the sample stage: the picture (its
 /// metadata, and its samples unless `planes` is set) and, for a
@@ -591,158 +508,4 @@ impl RefPicProvider for FtProvider {
             .as_ref()?;
         Some(if bottom { bot } else { top })
     }
-}
-
-/// One slice of a frame-threaded picture: its parsed data, the
-/// parameter sets and reference lists it decodes with, and the plan
-/// [`reconstruct::ft_motion_pass`] made.
-pub(crate) struct FtSliceWork {
-    pub(crate) sd: SliceData,
-    pub(crate) header: SliceHeader,
-    pub(crate) sps: Sps,
-    pub(crate) pps: Pps,
-    pub(crate) refs: FtProvider,
-    pub(crate) plan: FtSlicePlan,
-}
-
-/// The §8.7 deblocking parameters of a picture.
-pub(crate) struct FtDeblock<'a> {
-    pub(crate) alpha_off: i32,
-    pub(crate) beta_off: i32,
-    pub(crate) sps: &'a Sps,
-    pub(crate) pps: &'a Pps,
-    pub(crate) mb_field_flags: &'a [bool],
-}
-
-/// Reconstruct the samples of a frame-threaded picture into `pic`:
-/// macroblock row by macroblock row, the inter macroblocks (each once
-/// the reference rows it reads are published), then the intra
-/// macroblocks in decoding order; with `deblock`, row `r − 1` is
-/// filtered once row `r` is reconstructed. With `publish`, every band
-/// is published as soon as it is final. `false` when a reference
-/// picture's job failed.
-pub(crate) fn run_pixels(
-    pic: &mut Picture,
-    grid: &mut MbGrid,
-    works: &[FtSliceWork],
-    deblock: Option<FtDeblock<'_>>,
-    publish: Option<&SharedPlanes>,
-) -> bool {
-    let mb_w = grid.width_in_mbs as usize;
-    let mb_h = grid.height_in_mbs as usize;
-    let mut rows_inter: Vec<Vec<(usize, usize)>> = vec![Vec::new(); mb_h];
-    let mut rows_intra: Vec<Vec<(usize, usize)>> = vec![Vec::new(); mb_h];
-    for (si, w) in works.iter().enumerate() {
-        for (ji, j) in w.plan.inter.iter().enumerate() {
-            if let Some(r) = rows_inter.get_mut(j.mb_y() as usize) {
-                r.push((si, ji));
-            }
-        }
-        for (ii, &(_, addr, _)) in w.plan.intra.iter().enumerate() {
-            if let Some(r) = rows_intra.get_mut(addr as usize / mb_w.max(1)) {
-                r.push((si, ii));
-            }
-        }
-    }
-    let cat = pic.chroma_array_type;
-    let height = pic.height_in_samples;
-    let chroma_band_rows: u32 = match cat {
-        1 => 8,
-        2 => 16,
-        _ => 0,
-    };
-    let mut published = 0usize;
-    let publish_upto = |pic: &Picture, published: &mut usize, end: usize| {
-        if let Some(p) = publish {
-            while *published < end.min(mb_h) {
-                p.publish(*published, &pic.luma, &pic.cb, &pic.cr);
-                *published += 1;
-            }
-        }
-    };
-    let mut needs: Vec<(*const SharedPlanes, usize, &SharedPlanes)> = Vec::new();
-    for y in 0..mb_h {
-        // Wait for the reference rows this row's motion reaches.
-        needs.clear();
-        for &(si, ji) in &rows_inter[y] {
-            let w = &works[si];
-            w.plan.inter[ji].ref_bands(cat, height, chroma_band_rows, |list, ref_idx, band| {
-                if let Some(p) = w.refs.ref_planes(list, ref_idx as u32) {
-                    let key = p as *const SharedPlanes;
-                    match needs.iter_mut().find(|n| n.0 == key) {
-                        Some(n) => n.1 = n.1.max(band),
-                        None => needs.push((key, band, p)),
-                    }
-                }
-            });
-        }
-        for &(_, band, p) in &needs {
-            if !p.wait_band(band) {
-                return false;
-            }
-        }
-        for &(si, ji) in &rows_inter[y] {
-            let w = &works[si];
-            if let Err(e) = reconstruct::ft_inter_mb(
-                &w.sd,
-                &w.plan.inter[ji],
-                &w.header,
-                &w.sps,
-                &w.pps,
-                &w.refs,
-                pic,
-            ) {
-                eprintln!("h264 frame thread: inter macroblock skipped: {e}");
-            }
-        }
-        for &(si, ii) in &rows_intra[y] {
-            let w = &works[si];
-            if let Err(e) = reconstruct::ft_intra_mb(
-                &w.sd,
-                w.plan.intra[ii],
-                &w.header,
-                &w.sps,
-                &w.pps,
-                pic,
-                grid,
-            ) {
-                eprintln!("h264 frame thread: intra macroblock skipped: {e}");
-            }
-        }
-        match &deblock {
-            Some(d) => {
-                if y >= 1 {
-                    reconstruct::ft_deblock_row(
-                        pic,
-                        grid,
-                        y as u32 - 1,
-                        d.alpha_off,
-                        d.beta_off,
-                        d.sps,
-                        d.pps,
-                        d.mb_field_flags,
-                    );
-                    // Row y − 1's top edges were the last to touch row y − 2.
-                    publish_upto(pic, &mut published, y - 1);
-                }
-            }
-            None => publish_upto(pic, &mut published, y + 1),
-        }
-    }
-    if let Some(d) = &deblock
-        && mb_h > 0
-    {
-        reconstruct::ft_deblock_row(
-            pic,
-            grid,
-            mb_h as u32 - 1,
-            d.alpha_off,
-            d.beta_off,
-            d.sps,
-            d.pps,
-            d.mb_field_flags,
-        );
-    }
-    publish_upto(pic, &mut published, mb_h);
-    true
 }

@@ -53,7 +53,7 @@ use oxideav_core::{
 
 use crate::decoder::{Decoder as H264Driver, Event};
 use crate::dpb_output::{DpbOutput, OutputEntry, max_dpb_mbs_for_level};
-use crate::frame_thread::{Deferred, FtProvider, FtRef, FtSliceWork, Pool, SharedPlanes};
+use crate::frame_thread::{FtProvider, FtRef, Pool, SharedPlanes};
 use crate::mb_grid::MbGrid;
 use crate::out_shape::{OutShape, ShapeTraits};
 use crate::picture::Picture;
@@ -82,45 +82,9 @@ struct OutFrame {
     shape: OutShape,
 }
 
-/// The inputs of one §7.3.4 slice-data parse.
-struct SdInput {
-    rbsp: Vec<u8>,
-    cursor: (usize, u8),
-    header: SliceHeader,
-    sps: Sps,
-    pps: crate::pps::Pps,
-}
-
-/// The parsed slice data, with the slice's decoding-order checks when
-/// it may decode under frame threading ([`reconstruct::FtPrecheck`]).
-type SdResult =
-    std::result::Result<(slice_data::SliceData, Option<reconstruct::FtPrecheck>), String>;
-
-/// A slice-data parse queued on the pool when its NAL unit arrived.
-type SdTask = Deferred<SdInput, SdResult>;
-
-fn parse_sd(i: SdInput) -> SdResult {
-    let sd =
-        slice_data::parse_slice_data(&i.rbsp, i.cursor.0, i.cursor.1, &i.header, &i.sps, &i.pps)
-            .map_err(|e| e.to_string())?;
-    let pre = reconstruct::ft_precheck_applies(&i.header, &i.sps, &i.pps)
-        .then(|| reconstruct::ft_precheck(&sd, &i.header, &i.sps, &i.pps));
-    Ok((sd, pre))
-}
-
-/// An input event held back so the slice-data parses of the next few
-/// slices run ahead on the pool. Replayed in arrival order.
-enum Queued {
-    /// `send_packet` of a packet with this pts / time base.
-    Packet(Option<i64>, TimeBase),
-    Event(Box<Event>, Option<Arc<SdTask>>),
-}
-
 /// Frame-threading state (worker budget above one).
 struct FtState {
     pool: Pool,
-    queue: VecDeque<Queued>,
-    queued_slices: usize,
     /// The planes of reference pictures (by DPB key) reconstructed on
     /// the pool; their `ref_store` entries carry no samples.
     slots: HashMap<u32, Arc<SharedPlanes>>,
@@ -130,14 +94,12 @@ struct FtState {
     finished: Arc<crate::frame_thread::JobsFinished>,
 }
 
-/// A picture decoded under frame threading: the slices whose decoding
-/// order part ran on the decoder thread, awaiting the sample stage.
+/// A picture decoded under frame threading: the slices the pool job
+/// walks, each with the decoding-order snapshots taken when its NAL
+/// unit was handled.
 #[derive(Default)]
 struct FtPicture {
-    works: Vec<FtSliceWork>,
-    /// Per-macroblock refIdxL0 / refIdxL1 (per 8x8) the decoding-order
-    /// checks of deferred inter macroblocks track.
-    refs: Vec<[[i8; 4]; 2]>,
+    works: Vec<reconstruct::FusedSliceInput<crate::frame_thread::FtProvider>>,
 }
 
 /// §7.4.1.2 / §7.4.1.2.4 — state carried forward across slices that
@@ -465,8 +427,6 @@ pub struct H264CodecDecoder {
     /// Frame-threading state, created with the first packet decoded
     /// under a budget above one.
     ft: Option<FtState>,
-    /// The queued slice-data parse of the slice event being handled.
-    pending_sd: Option<Arc<SdTask>>,
     /// The parameter-set NAL units of the `avcC` record, replayed into
     /// the fresh NAL driver of a `reset` (a seek keeps the stream's
     /// out-of-band SPS / PPS).
@@ -522,7 +482,6 @@ impl H264CodecDecoder {
             avcc_bit_depth_chroma: None,
             threads: 1,
             ft: None,
-            pending_sd: None,
             extradata_nals: Vec::new(),
             emitted_shape: None,
             params_generation: 0,
@@ -535,23 +494,23 @@ impl H264CodecDecoder {
     ///
     /// With a budget above one, frame pictures (neither PAFF fields nor
     /// MBAFF, ChromaArrayType 0 / 1 / 2, no SP / SI slices or slice
-    /// groups) are frame-threaded: slice data is parsed on a pool of
-    /// `threads` workers as it arrives, the decoding-order work (§8.2
-    /// POC, reference lists and marking, §8.4.1 motion) runs on the
-    /// calling thread, and each picture's samples are reconstructed and
-    /// deblocked on the pool while later pictures start, row by row as
+    /// groups) are frame-threaded: the decoding-order work (§8.2 POC,
+    /// reference lists and marking) runs on the calling thread, and
+    /// each picture's slices are entropy-parsed, derived and
+    /// reconstructed in one fused per-macroblock walk inside the
+    /// picture's pool job while later pictures start, row by row as
     /// their references' rows complete. Frames come out in the same
     /// order with identical samples; `receive_frame` reports
     /// `NeedMore` while the next frame is still being reconstructed
-    /// (and waits for it after `flush`), and the per-NAL bookkeeping
-    /// ([`Self::decode_error_count`], `last_slice`) trails the input by
-    /// up to a budget's worth of slices until `flush`.
+    /// (and waits for it after `flush`). Per-NAL bookkeeping
+    /// ([`Self::decode_error_count`], `last_slice`) is updated as the
+    /// input events are handled; a picture job's slice failures join
+    /// the count when the output queue resolves the picture.
     pub fn set_threads(&mut self, threads: usize) {
         let threads = threads.max(1);
         if threads != self.threads {
-            // Finish the work of the old budget first: replay held-back
-            // events and let in-flight pictures complete.
-            self.ft_pump(true);
+            // Finish the work of the old budget first: in-flight
+            // pictures complete before the pool is dropped.
             self.ft_shutdown();
         }
         self.threads = threads;
@@ -1441,13 +1400,7 @@ impl H264CodecDecoder {
 
         // Reconstruct this slice into the in-progress picture.
         self.reconstruct_slice_into_in_progress(
-            nal_ref_idc,
-            &header,
-            &rbsp,
-            cursor,
-            &sps,
-            &pps,
-            dp,
+            nal_ref_idc, &header, rbsp, cursor, &sps, &pps, dp,
         )?;
 
         Ok(())
@@ -1463,7 +1416,7 @@ impl H264CodecDecoder {
         &mut self,
         nal_ref_idc: u8,
         header: &SliceHeader,
-        rbsp: &[u8],
+        rbsp: Vec<u8>,
         cursor: (usize, u8),
         sps: &Sps,
         pps: &crate::pps::Pps,
@@ -1485,32 +1438,6 @@ impl H264CodecDecoder {
         if ft_picture && !ft_slice {
             self.ft_convert_in_progress();
         }
-        // The slice-data parse queued when the NAL unit arrived (frame
-        // threading) is the same §7.3.4 parse of the same inputs.
-        let queued = self.pending_sd.take();
-        let (sd, precheck) = match (&dp, queued) {
-            (None, Some(task)) => task
-                .take()
-                .unwrap_or_else(|| Err("slice data parser panicked".to_string())),
-            (None, None) => {
-                slice_data::parse_slice_data(rbsp, cursor.0, cursor.1, header, sps, pps)
-                    .map(|sd| (sd, None))
-                    .map_err(|e| e.to_string())
-            }
-            (Some((b, c)), _) => slice_data::parse_slice_data_partitioned(
-                rbsp,
-                cursor.0,
-                cursor.1,
-                b.as_ref().map(|(buf, cur)| (&buf[..], cur.0, cur.1)),
-                c.as_ref().map(|(buf, cur)| (&buf[..], cur.0, cur.1)),
-                header,
-                sps,
-                pps,
-            )
-            .map(|sd| (sd, None))
-            .map_err(|e| e.to_string()),
-        }
-        .map_err(|e| Error::invalid(format!("h264 slice_data: {e}")))?;
 
         let in_progress = self
             .in_progress
@@ -1912,23 +1839,6 @@ impl H264CodecDecoder {
             in_progress.pic.ref_list_1_unit_keys = l1_unit_keys.clone();
         }
         let _ = list_1_pocs;
-        // Frame threading — the §8.4.1 motion of P and spatial-direct B
-        // slices is derived on the pool; a temporal-direct B slice
-        // derives it here, from the co-located picture's motion (which
-        // the pool derives for its own pictures).
-        let defer_motion =
-            ft_slice && (header.slice_type != SliceType::B || header.direct_spatial_mv_pred_flag);
-        if ft_slice
-            && !defer_motion
-            && let (Some(&key), Some(ft)) = (list1.first(), self.ft.as_ref())
-            && let Some(planes) = ft.slots.get(&key)
-            && let Some(m) = planes.wait_motion()
-            && let Some(shell) = self.ref_store.get_by_key(key)
-        {
-            let mut p = shell.clone();
-            p.set_motion(&m);
-            self.ref_store.insert(key, p);
-        }
         let provider = BorrowedRefProvider {
             store: &self.ref_store,
             list_0: &list0,
@@ -1955,68 +1865,60 @@ impl H264CodecDecoder {
             list_0_pair_keys: l0_pair_keys,
             list_1_pair_keys: l1_pair_keys,
         };
-        let recon = if ft_slice {
-            // Frame threading — the decoding-order part now; the sample
-            // stage later, on the pool, with owned reference handles.
-            let (plan, res) = match precheck {
-                // The checks ran with the parse; complete them here.
-                Some(pre) if defer_motion => {
-                    pre.finish(header, sps, &provider, &mut in_progress.grid)
-                }
-                _ => {
-                    let ftp = in_progress.ft.as_mut().expect("frame-threaded picture");
-                    if ftp.refs.len() != in_progress.grid.info.len() {
-                        ftp.refs = vec![[[-1; 4]; 2]; in_progress.grid.info.len()];
-                    }
-                    let cat = sps.chroma_array_type();
-                    let mut check = |list: u8, idx: u32, _mb: usize| {
-                        reconstruct::ft_validate_ref(&provider, list, idx, cat)
-                    };
-                    reconstruct::ft_motion_pass(
-                        &sd,
-                        header,
-                        sps,
-                        pps,
-                        &provider,
-                        &mut in_progress.pic,
-                        &mut in_progress.grid,
-                        defer_motion.then_some(reconstruct::FtDefer {
-                            refs: &mut ftp.refs[..],
-                            check_ref: &mut check,
-                        }),
-                    )
-                }
-            };
+        if ft_slice {
+            // Frame threading — the slice's entropy decode, motion
+            // derivation and sample reconstruction all run in its
+            // picture's job; the decoder thread hands over the payload
+            // and the reference-list snapshot.
             let ft = self.ft.as_ref().expect("frame threading active");
             let refs = ft_provider(provider, &self.ref_store, &ft.slots);
-            let mb_field_decoding_flags = sd.mb_field_decoding_flags.clone();
             in_progress
                 .ft
                 .as_mut()
                 .expect("frame-threaded picture")
                 .works
-                .push(FtSliceWork {
-                    sd,
+                .push(reconstruct::FusedSliceInput {
+                    rbsp,
+                    cursor,
                     header: header.clone(),
                     sps: sps.clone(),
                     pps: pps.clone(),
                     refs,
-                    plan,
                 });
-            res.map(|()| mb_field_decoding_flags)
-        } else {
-            reconstruct::reconstruct_slice_no_deblock_threaded(
-                &sd,
+            return Ok(());
+        }
+
+        // §7.3.4 — serial reconstruction parses the slice data here. A
+        // §7.3.2.9 data-partitioned slice routes its residual reads to
+        // the partition-B/C payloads.
+        let sd = match &dp {
+            None => slice_data::parse_slice_data(&rbsp, cursor.0, cursor.1, header, sps, pps)
+                .map_err(|e| e.to_string()),
+            Some((b, c)) => slice_data::parse_slice_data_partitioned(
+                &rbsp,
+                cursor.0,
+                cursor.1,
+                b.as_ref().map(|(buf, cur)| (&buf[..], cur.0, cur.1)),
+                c.as_ref().map(|(buf, cur)| (&buf[..], cur.0, cur.1)),
                 header,
                 sps,
                 pps,
-                &provider,
-                &mut in_progress.pic,
-                &mut in_progress.grid,
-                self.threads,
             )
-            .map(|()| sd.mb_field_decoding_flags)
-        };
+            .map_err(|e| e.to_string()),
+        }
+        .map_err(|e| Error::invalid(format!("h264 slice_data: {e}")))?;
+
+        let recon = reconstruct::reconstruct_slice_no_deblock_threaded(
+            &sd,
+            header,
+            sps,
+            pps,
+            &provider,
+            &mut in_progress.pic,
+            &mut in_progress.grid,
+            self.threads,
+        )
+        .map(|()| sd.mb_field_decoding_flags);
         let mb_field_decoding_flags =
             recon.map_err(|e| Error::invalid(format!("h264 reconstruct: {e}")))?;
 
@@ -2159,7 +2061,7 @@ impl H264CodecDecoder {
         // access unit outright when every slice fails. Caught by
         // fuzz oracle on `crash-2ad9589f…` (3 non-IDR slices, all
         // fail "CABAC read past end of bitstream").
-        if !in_progress.any_slice_succeeded {
+        if in_progress.ft.is_none() && !in_progress.any_slice_succeeded {
             return Ok(());
         }
         // §7.4.2.1 / Annex A — a coded picture must cover every
@@ -2180,7 +2082,7 @@ impl H264CodecDecoder {
         // walked ~4 MBs before CABAC-end then handed off to the next
         // slice — total coverage ≪ PicSizeInMbs, leaving most of the
         // luma + chroma planes zero on output.
-        if in_progress.grid.info.iter().any(|m| !m.available) {
+        if in_progress.ft.is_none() && in_progress.grid.info.iter().any(|m| !m.available) {
             return Ok(());
         }
         let PictureInProgress {
@@ -3276,17 +3178,10 @@ impl Decoder for H264CodecDecoder {
     fn send_packet(&mut self, packet: &Packet) -> Result<()> {
         if self.threads > 1 {
             self.ft_ensure();
-            if let Some(ft) = self.ft.as_mut() {
-                ft.queue
-                    .push_back(Queued::Packet(packet.pts, packet.time_base));
-            }
-        } else {
-            self.pending_pts = packet.pts;
-            self.pending_time_base = packet.time_base;
         }
-        let res = self.send_packet_nals(packet);
-        self.ft_pump(false);
-        res
+        self.pending_pts = packet.pts;
+        self.pending_time_base = packet.time_base;
+        self.send_packet_nals(packet)
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
@@ -3329,19 +3224,12 @@ impl Decoder for H264CodecDecoder {
     }
 
     fn flush(&mut self) -> Result<()> {
-        // Frame threading — replay every held-back event first.
-        self.ft_pump(true);
         self.flush_inner()
     }
 
     fn reset(&mut self) -> Result<()> {
-        // Frame threading — drop held-back input, let in-flight
-        // pictures finish (nothing reads them any more).
-        if let Some(ft) = self.ft.as_mut() {
-            ft.queue.clear();
-            ft.queued_slices = 0;
-        }
-        self.pending_sd = None;
+        // Frame threading — let in-flight pictures finish (nothing
+        // reads them any more).
         self.in_progress = None;
         self.ft_shutdown();
         self.reset_inner()
@@ -3377,14 +3265,23 @@ impl H264CodecDecoder {
                         return Err(Error::NeedMore);
                     }
                     let ok = planes.wait_done();
+                    self.decode_errors += planes.slice_errors();
                     let frame = if ok { planes.take_output() } else { None };
                     let shape = front.shape;
                     self.ready.pop_front();
-                    return match frame {
-                        Some(vf) => Ok((vf, shape)),
-                        None => Err(Error::invalid(
-                            "h264: frame-threaded reconstruction of a picture failed",
-                        )),
+                    match frame {
+                        Some(vf) => return Ok((vf, shape)),
+                        // The job dropped the picture (a slice walk
+                        // that failed or stopped short — the coverage
+                        // gates serial pictures apply at finalize).
+                        None if ok => continue,
+                        // The job itself failed — a worker panic, not
+                        // stream content.
+                        None => {
+                            return Err(Error::invalid(
+                                "h264: frame-threaded reconstruction of a picture failed",
+                            ));
+                        }
                     };
                 }
                 if let Some(OutFrame {
@@ -3420,37 +3317,11 @@ impl H264CodecDecoder {
 }
 
 impl H264CodecDecoder {
-    /// Handle one parsed NAL event — directly, or (frame threading)
-    /// queued behind the slice-data parses running ahead on the pool.
+    /// Handle one parsed NAL event.
     fn dispatch_event(&mut self, ev: Event) {
-        if let Some(ft) = self.ft.as_mut() {
-            let task = match &ev {
-                Event::Slice {
-                    header,
-                    rbsp,
-                    slice_data_cursor,
-                    pps,
-                    sps,
-                    ..
-                } if !sps.separate_colour_plane_flag && header.redundant_pic_cnt == 0 => {
-                    ft.queued_slices += 1;
-                    Some(Deferred::spawn(
-                        &ft.pool,
-                        SdInput {
-                            rbsp: rbsp.clone(),
-                            cursor: *slice_data_cursor,
-                            header: header.clone(),
-                            sps: sps.clone(),
-                            pps: pps.clone(),
-                        },
-                        parse_sd as fn(SdInput) -> SdResult,
-                    ))
-                }
-                _ => None,
-            };
-            ft.queue.push_back(Queued::Event(Box::new(ev), task));
-            return;
-        }
+        // Frame threading queues no events: a slice's entropy decode
+        // happens inside its picture's job, so handling an event is
+        // decoding-order bookkeeping only.
         self.handle_event_logged(ev);
     }
 
@@ -3460,7 +3331,6 @@ impl H264CodecDecoder {
         if self.handle_event(ev).is_err() {
             self.decode_errors += 1;
         }
-        self.pending_sd = None;
     }
 
     /// Frame threading — create the worker pool for the budget.
@@ -3468,42 +3338,10 @@ impl H264CodecDecoder {
         if self.ft.is_none() && self.threads > 1 {
             self.ft = Some(FtState {
                 pool: Pool::new(self.threads),
-                queue: VecDeque::new(),
-                queued_slices: 0,
                 slots: HashMap::new(),
                 inflight: VecDeque::new(),
                 finished: Arc::default(),
             });
-        }
-    }
-
-    /// Frame threading — replay held-back events in arrival order until
-    /// at most a budget's worth of slices is held back (`all`: every
-    /// one).
-    fn ft_pump(&mut self, all: bool) {
-        loop {
-            let Some(ft) = self.ft.as_mut() else {
-                return;
-            };
-            if !all && ft.queued_slices <= ft.pool.threads() {
-                return;
-            }
-            let Some(q) = ft.queue.pop_front() else {
-                return;
-            };
-            match q {
-                Queued::Packet(pts, tb) => {
-                    self.pending_pts = pts;
-                    self.pending_time_base = tb;
-                }
-                Queued::Event(ev, task) => {
-                    if task.is_some() {
-                        ft.queued_slices -= 1;
-                    }
-                    self.pending_sd = task;
-                    self.handle_event_logged(*ev);
-                }
-            }
         }
     }
 
@@ -3558,9 +3396,9 @@ impl H264CodecDecoder {
     }
 
     /// Frame threading — turn the frame-threaded picture in progress
-    /// into a serially decoded one: reconstruct the samples its slices
-    /// planned so far into its picture (deblocking stays with
-    /// finalization, as for any serial picture).
+    /// into a serially decoded one: walk the slices collected so far
+    /// into its picture right here (deblocking stays with finalization,
+    /// as for any serial picture).
     fn ft_convert_in_progress(&mut self) {
         let Some(ip) = self.in_progress.as_mut() else {
             return;
@@ -3568,11 +3406,30 @@ impl H264CodecDecoder {
         let Some(mut ftp) = ip.ft.take() else {
             return;
         };
+        let mut colocated_failed = false;
         for w in ftp.works.iter_mut() {
-            w.refs.resolve_colocated_motion();
+            // As in the pool job, a failed co-located reference is
+            // fatal: without its motion the temporal-direct slices
+            // cannot derive faithfully, and the uncovered picture
+            // drops at finalize.
+            colocated_failed |= !w.refs.resolve_colocated_motion();
         }
-        reconstruct::ft_motion_stage(&mut ftp.works, &ip.pic, &mut ip.grid);
-        crate::frame_thread::run_pixels(&mut ip.pic, &mut ip.grid, &ftp.works, None, None);
+        if colocated_failed {
+            self.ft_materialize();
+            return;
+        }
+        let outcome = reconstruct::fused_decode_picture(
+            &mut ip.pic,
+            &mut ip.grid,
+            &ftp.works,
+            None,
+            &ip.sps,
+            &ip.pps,
+            &ip.mb_field_flags,
+            None,
+        );
+        ip.any_slice_succeeded |= outcome.any_slice_succeeded;
+        self.decode_errors += outcome.failed_slices;
         self.ft_materialize();
     }
 
@@ -3596,22 +3453,18 @@ impl H264CodecDecoder {
             return;
         };
         // Bound the pictures in flight by the budget (plus two queued,
-        // so a worker that finishes finds the next picture ready): wait
-        // for any of them to finish, helping with queued parses
-        // meanwhile.
+        // so a worker that finishes finds the next picture ready).
         loop {
             let seen = ft.finished.get();
             ft.inflight.retain(|p| p.is_done().is_none());
             if ft.inflight.len() < ft.pool.threads() + 2 {
                 break;
             }
-            if !ft.pool.help_one() {
-                ft.finished.wait_past(seen);
-            }
+            ft.finished.wait_past(seen);
         }
         ft.inflight.push_back(planes.clone());
         let finished = ft.finished.clone();
-        ft.pool.spawn_low(move || {
+        ft.pool.spawn(move || {
             let job_planes = planes.clone();
             let mut ftp = ftp;
             // However the job ends, it frees its slot.
@@ -3623,36 +3476,40 @@ impl H264CodecDecoder {
             }
             let _done = Done(finished);
             crate::frame_thread::run_job(&job_planes, move || {
-                // §8.4.1 — the deferred motion, published for the B
-                // slices that take this picture as co-located picture.
+                // §8.4.1 — the co-located motion of the references the
+                // temporal-direct slices derive from.
                 for w in ftp.works.iter_mut() {
                     if !w.refs.resolve_colocated_motion() {
                         planes.abort();
                         return;
                     }
                 }
-                reconstruct::ft_motion_stage(&mut ftp.works, &samples, &mut grid);
-                planes.set_motion(crate::picture::MotionGrids::from_grid(&grid));
-                let db = deblock.map(|(alpha_off, beta_off)| crate::frame_thread::FtDeblock {
-                    alpha_off,
-                    beta_off,
-                    sps: &sps,
-                    pps: &pps,
-                    mb_field_flags: &mb_field_flags,
-                });
-                if crate::frame_thread::run_pixels(
+                let outcome = reconstruct::fused_decode_picture(
                     &mut samples,
                     &mut grid,
                     &ftp.works,
-                    db,
+                    deblock,
+                    &sps,
+                    &pps,
+                    &mb_field_flags,
                     Some(&planes),
-                ) {
-                    drop(ftp);
-                    drop(grid);
+                );
+                drop(ftp);
+                drop(grid);
+                planes.add_slice_errors(outcome.failed_slices);
+                // §7.4.1.2.4 / §7.4.2.1 — the coverage gates of
+                // `finalize_in_progress_picture`, evaluated where the
+                // walk ran: a picture whose slices all failed, or whose
+                // walk stopped short of full coverage — including a
+                // walk a failed reference aborted — is dropped rather
+                // than emitted, and the pictures referencing it fail
+                // their waits instead of reading rows that never
+                // reconstructed.
+                if outcome.any_slice_succeeded && outcome.full_coverage {
                     let vf = picture_to_video_frame_owned(samples, pts, crop);
                     planes.finish(Some(vf));
                 } else {
-                    planes.abort();
+                    planes.fail_content();
                 }
             });
         });

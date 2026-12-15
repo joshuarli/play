@@ -42,11 +42,11 @@ use crate::bitstream::{BitError, BitReader};
 use crate::cabac::{CabacDecoder, CabacError};
 use crate::cabac_ctx::{
     BlockType, CabacContexts, MvdComponent, NeighbourCtx, SliceKind, decode_coded_block_flag,
-    decode_coded_block_pattern, decode_coeff_abs_level_minus1, decode_coeff_sign_flag,
-    decode_intra_chroma_pred_mode, decode_last_significant_coeff_flag, decode_mb_qp_delta,
+    decode_coded_block_pattern, decode_coeff_sign_flag,
+    decode_intra_chroma_pred_mode, decode_mb_qp_delta,
     decode_mb_type_b, decode_mb_type_i, decode_mb_type_p, decode_mvd_lx,
     decode_prev_intra_pred_mode_flag, decode_ref_idx_lx, decode_rem_intra_pred_mode,
-    decode_significant_coeff_flag, decode_transform_size_8x8_flag,
+    decode_transform_size_8x8_flag,
     abs_level_ctx_base, decode_coeff_abs_level_minus1_with_base,
     decode_last_significant_coeff_flag_with_base,
     decode_significant_coeff_flag_with_base, last_flag_ctx_base, sig_flag_ctx_base,
