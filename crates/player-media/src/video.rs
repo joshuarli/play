@@ -810,18 +810,24 @@ impl VideoSession {
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
         if self.rav1d.is_some() {
             if self.rav1d_pending.is_some() {
-                let decoder = self.rav1d.as_mut().expect("rav1d session");
+                let Some(decoder) = self.rav1d.as_mut() else {
+                    return Err("rav1d session missing decoder".to_string());
+                };
                 match decoder.send_pending_data() {
                     Ok(()) => {}
                     Err(rav1d::Rav1dError::TryAgain) => return Ok(false),
                     Err(error) => return Err(format!("rav1d send failed: {error}")),
                 }
-                let (pending_data, pending_pts) = self.rav1d_pending.take().expect("pending packet");
+                let Some((pending_data, pending_pts)) = self.rav1d_pending.take() else {
+                    return Err("rav1d pending packet missing".to_string());
+                };
                 if pending_data == data && pending_pts == pts_ticks {
                     return Ok(true);
                 }
             }
-            let decoder = self.rav1d.as_mut().expect("rav1d session");
+            let Some(decoder) = self.rav1d.as_mut() else {
+                return Err("rav1d session missing decoder".to_string());
+            };
             return match decoder.send_data(Box::from(data), None, pts_ticks, None) {
                 Ok(()) => Ok(true),
                 Err(rav1d::Rav1dError::TryAgain) => {
@@ -905,7 +911,9 @@ impl VideoSession {
 
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
         if self.rav1d.is_some() {
-            let decoder = self.rav1d.as_mut().expect("rav1d session");
+            let Some(decoder) = self.rav1d.as_mut() else {
+                return Err("rav1d session missing decoder".to_string());
+            };
             return match decoder.get_picture() {
                 Ok(picture) => Ok(Some(self.rav1d_frame(picture)?)),
                 Err(rav1d::Rav1dError::TryAgain) => Ok(None),
