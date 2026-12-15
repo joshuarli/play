@@ -874,6 +874,14 @@ fn mpeg4_decoder(extradata: &[u8]) -> Result<oxideav_mpeg4video::decoder::Mpeg4V
     Ok(decoder)
 }
 
+fn vp9_decoder() -> oxideav_vp9::Vp9SequenceDecoder {
+    let mut decoder = oxideav_vp9::Vp9SequenceDecoder::new();
+    decoder.set_execution_context(&oxideav_h264::oxideav_core::ExecutionContext::with_threads(
+        usize::try_from(thread_count()).unwrap_or(1),
+    ));
+    decoder
+}
+
 fn rav1d_decoder() -> Result<rav1d::rust_api::Decoder, String> {
     let mut settings = rav1d::rust_api::Settings::new();
     settings.set_n_threads(u32::try_from(thread_count()).unwrap_or(1));
@@ -1074,7 +1082,7 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                decoder: Decoder::Vp9(Vp9State { decoder: oxideav_vp9::Vp9SequenceDecoder::new(), ready: std::collections::VecDeque::new() }),
+                decoder: Decoder::Vp9(Vp9State { decoder: vp9_decoder(), ready: std::collections::VecDeque::new() }),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
@@ -2159,7 +2167,7 @@ impl VideoSession {
             };
         }
         if let Decoder::Vp9(state) = &mut self.decoder {
-            state.decoder = oxideav_vp9::Vp9SequenceDecoder::new();
+            state.decoder = vp9_decoder();
             state.ready.clear();
             return Ok(());
         }
