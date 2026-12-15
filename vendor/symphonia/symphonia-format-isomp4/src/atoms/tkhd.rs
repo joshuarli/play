@@ -31,6 +31,12 @@ pub struct TkhdAtom {
     pub alternate_group: u16,
     /// Preferred volume for track playback.
     pub volume: FpU8,
+    /// Transformation matrix (9 values, 16.16 fixed point, row-major).
+    pub matrix: [i32; 9],
+    /// Track width in 16.16 fixed point.
+    pub width: u32,
+    /// Track height in 16.16 fixed point.
+    pub height: u32,
 }
 
 impl Atom for TkhdAtom {
@@ -46,6 +52,9 @@ impl Atom for TkhdAtom {
             layer: 0,
             alternate_group: 0,
             volume: Default::default(),
+            matrix: [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000],
+            width: 0,
+            height: 0,
         };
 
         // Version 0 uses 32-bit time values, verion 1 used 64-bit values.
@@ -74,7 +83,15 @@ impl Atom for TkhdAtom {
         tkhd.alternate_group = it.read_u16()?;
         tkhd.volume = FpU8::parse_raw(it.read_u16()?);
 
-        // The remainder of the header is only useful for video tracks.
+        // Reserved, then the transformation matrix and display size. These
+        // follow the volume in both versions; the atom iterator bounds the
+        // read to the remaining atom payload (audio tracks carry zeros).
+        let _ = it.read_u16()?;
+        for value in &mut tkhd.matrix {
+            *value = it.read_i32()?;
+        }
+        tkhd.width = it.read_u32()?;
+        tkhd.height = it.read_u32()?;
 
         Ok(tkhd)
     }

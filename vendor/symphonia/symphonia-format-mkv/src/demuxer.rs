@@ -371,6 +371,7 @@ impl<'s> MkvReader<'s> {
 
     fn seek_track_by_ts_atomic(
         &mut self,
+        mode: SeekMode,
         id: u32,
         tb: TimeBase,
         ts: Timestamp,
@@ -379,7 +380,7 @@ impl<'s> MkvReader<'s> {
         let iter_state = self.iter.save_state();
         let cluster_state = self.current_cluster;
 
-        match self.seek_track_by_ts(id, tb, ts) {
+        match self.seek_track_by_ts(mode, id, tb, ts) {
             Err(err) => {
                 // Restore saved iterator and cluster states.
                 self.iter.restore_state(iter_state)?;
@@ -390,8 +391,9 @@ impl<'s> MkvReader<'s> {
         }
     }
 
-    fn seek_track_by_ts(&mut self, id: u32, tb: TimeBase, ts: Timestamp) -> Result<SeekedTo> {
+    fn seek_track_by_ts(&mut self, mode: SeekMode, id: u32, tb: TimeBase, ts: Timestamp) -> Result<SeekedTo> {
         log::debug!("seeking track_id={id} to ts={ts}");
+        let mut cue_time: u64 = 0;
 
         // If cues exist, seek to the nearest cue point.
         if let Some(cues) = &self.cues {
@@ -455,6 +457,16 @@ impl<'s> MkvReader<'s> {
             if let Some(cluster_rel_pos) = target_cue_point.positions.cluster_rel_pos {
                 self.iter.seek_to_child(cluster_rel_pos)?;
             }
+            cue_time = target_cue_point.time.get();
+        }
+
+        if mode == SeekMode::Coarse {
+            // Land on the cue point's cluster so decoding starts at a keyframe.
+            let actual_ts = {
+                let factor = (1_000_000_000 * u64::from(tb.numer.get())) / u64::from(tb.denom.get());
+                Timestamp::new((cue_time / factor) as i64)
+            };
+            return Ok(SeekedTo { track_id: id, required_ts: ts, actual_ts });
         }
 
         // Seek to exact block.
@@ -592,7 +604,7 @@ impl FormatReader for MkvReader<'_> {
         self.metadata.metadata()
     }
 
-    fn seek(&mut self, _mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
+    fn seek(&mut self, mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
         if self.tracks.is_empty() {
             return seek_error(SeekErrorKind::Unseekable);
         }
@@ -613,13 +625,13 @@ impl FormatReader for MkvReader<'_> {
                     }
                 };
                 let track_id = track.id;
-                self.seek_track_by_ts_atomic(track_id, tb, ts)
+                self.seek_track_by_ts_atomic(mode, track_id, tb, ts)
             }
             SeekTo::Timestamp { ts, track_id } => {
                 match self.tracks.iter().find(|t| t.id == track_id) {
                     Some(track) => {
                         let tb = track.time_base.expect("track always has a timebase");
-                        self.seek_track_by_ts_atomic(track_id, tb, ts)
+                        self.seek_track_by_ts_atomic(mode, track_id, tb, ts)
                     }
                     None => seek_error(SeekErrorKind::InvalidTrack),
                 }

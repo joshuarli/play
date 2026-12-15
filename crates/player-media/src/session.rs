@@ -101,6 +101,7 @@ pub struct StreamInfo {
     pub color_space: i32,
     pub chroma_location: i32,
     pub video_delay: i32,
+    pub rotation: i32,
     pub attached: bool,
     pub default: bool,
     pub forced: bool,
@@ -137,6 +138,7 @@ impl Default for StreamInfo {
             color_space: 0,
             chroma_location: 0,
             video_delay: 0,
+            rotation: 0,
             attached: false,
             default: false,
             forced: false,
@@ -181,6 +183,8 @@ pub struct MediaSession {
     reader: *mut ReaderState,
     time_bases: Vec<(i32, i32)>,
     symphonia: Option<std::cell::RefCell<Box<dyn symphonia::core::formats::FormatReader>>>,
+    symphonia_path: Option<std::path::PathBuf>,
+    symphonia_eof: bool,
     _no_send: PhantomData<*mut ()>,
 }
 
@@ -354,11 +358,45 @@ fn audio_codec_name(codec: symphonia::core::codecs::audio::AudioCodecId) -> Stri
         CODEC_ID_MP1 => "mp1",
         CODEC_ID_MP2 => "mp2",
         CODEC_ID_MP3 => "mp3",
+        CODEC_ID_AAC => "aac",
         CODEC_ID_VORBIS => "vorbis",
         CODEC_ID_OPUS => "opus",
         _ => return format!("unknown-{codec:?}"),
     };
     name.to_string()
+}
+
+fn video_codec_name(codec: symphonia::core::codecs::video::VideoCodecId) -> Option<&'static str> {
+    use symphonia::core::codecs::video::well_known::*;
+    let name = match codec {
+        CODEC_ID_H264 => "h264",
+        CODEC_ID_HEVC => "hevc",
+        CODEC_ID_AV1 => "av1",
+        CODEC_ID_VP9 => "vp9",
+        CODEC_ID_VP8 => "vp8",
+        CODEC_ID_MPEG4 => "mpeg4",
+        CODEC_ID_MJPEG => "mjpeg",
+        _ => return None,
+    };
+    Some(name)
+}
+
+fn subtitle_codec_name(codec: symphonia::core::codecs::subtitle::SubtitleCodecId) -> Option<&'static str> {
+    use symphonia::core::codecs::subtitle::well_known::*;
+    match codec {
+        CODEC_ID_SRT | CODEC_ID_TEXT_UTF8 => Some("subrip"),
+        _ => None,
+    }
+}
+
+fn pilot_track_supported(params: &Option<symphonia::core::codecs::CodecParameters>) -> bool {
+    use symphonia::core::codecs::CodecParameters;
+    match params {
+        Some(CodecParameters::Audio(audio)) => !audio_codec_name(audio.codec).starts_with("unknown"),
+        Some(CodecParameters::Video(video)) => video_codec_name(video.codec).is_some(),
+        Some(CodecParameters::Subtitle(subtitle)) => subtitle_codec_name(subtitle.codec).is_some(),
+        _ => false,
+    }
 }
 
 fn symphonia_pilot_open(path: &std::path::Path) -> Option<Box<dyn symphonia::core::formats::FormatReader>> {
@@ -373,11 +411,11 @@ fn symphonia_pilot_open(path: &std::path::Path) -> Option<Box<dyn symphonia::cor
     let reader = symphonia::default::get_probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .ok()?;
-    if !matches!(reader.format_info().short_name, "wave" | "flac" | "mp1" | "mp2" | "mp3" | "ogg") {
+    if !matches!(reader.format_info().short_name, "wave" | "flac" | "mp1" | "mp2" | "mp3" | "ogg" | "isomp4" | "matroska") {
         return None;
     }
     if reader.tracks().is_empty()
-        || reader.tracks().iter().any(|track| !matches!(track.codec_params, Some(CodecParameters::Audio(_))))
+        || reader.tracks().iter().any(|track| !pilot_track_supported(&track.codec_params))
     {
         return None;
     }
@@ -423,49 +461,98 @@ fn pilot_visuals(reader: &mut Box<dyn symphonia::core::formats::FormatReader>) -
     }
 }
 
+fn video_extradata(params: &symphonia::core::codecs::video::VideoCodecParameters) -> Vec<u8> {
+    use symphonia::core::codecs::video::well_known::extra_data::*;
+    use symphonia::core::codecs::video::well_known::*;
+    let wanted = match params.codec {
+        CODEC_ID_H264 => Some(VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG),
+        CODEC_ID_HEVC => Some(VIDEO_EXTRA_DATA_ID_HEVC_DECODER_CONFIG),
+        CODEC_ID_AV1 => Some(VIDEO_EXTRA_DATA_ID_AV1_DECODER_CONFIG),
+        CODEC_ID_VP9 | CODEC_ID_VP8 | CODEC_ID_MJPEG => return Vec::new(),
+        _ => None,
+    };
+    if let Some(id) = wanted
+        && let Some(item) = params.extra_data.iter().find(|item| item.id == id)
+    {
+        return item.data.to_vec();
+    }
+    params.extra_data.first().map_or_else(Vec::new, |item| item.data.to_vec())
+}
+
 fn pilot_streams(reader: &Box<dyn symphonia::core::formats::FormatReader>, visuals: &[symphonia::core::meta::Visual]) -> Vec<StreamInfo> {
     use symphonia::core::audio::Channels;
     use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::TrackFlags;
     let mut out = Vec::new();
     for (index, track) in reader.tracks().iter().enumerate() {
-        let Some(CodecParameters::Audio(params)) = &track.codec_params else {
-            continue;
-        };
         let time_base = track_time_base(track);
-        let channel_mask = match &params.channels {
-            Some(Channels::Positioned(positions)) => positions.bits(),
-            _ => 0,
-        };
+        let duration_seconds = track.duration.and_then(|duration| {
+            if time_base.1 == 0 {
+                None
+            } else {
+                Some(duration.get() as f64 * time_base.0 as f64 / time_base.1 as f64)
+            }
+        });
         let flags = track.flags;
-        out.push(StreamInfo {
+        let base = StreamInfo {
             index,
-            kind: StreamKind::Audio,
-            codec_name: audio_codec_name(params.codec),
-            profile: -99,
-            width: 0,
-            height: 0,
-            sample_rate: params.sample_rate.map_or(0, |rate| i32::try_from(rate).unwrap_or(0)),
-            channels: params.channels.as_ref().map_or(0, |channels| i32::try_from(channels.count()).unwrap_or(0)),
-            channel_mask,
             time_base,
-            duration_seconds: track.duration.and_then(|duration| {
-                if time_base.1 == 0 {
-                    None
-                } else {
-                    Some(duration.get() as f64 * time_base.0 as f64 / time_base.1 as f64)
-                }
-            }),
-            extradata: params.extra_data.as_ref().map_or_else(Vec::new, |data| data.to_vec()),
-            sample_aspect_ratio: (0, 0),
-            framerate: (0, 0),
-            attached: false,
+            duration_seconds,
             default: flags.contains(TrackFlags::DEFAULT),
             forced: flags.contains(TrackFlags::FORCED),
             language: track.language.clone(),
-            title: None,
             ..Default::default()
-        });
+        };
+        match &track.codec_params {
+            Some(CodecParameters::Audio(params)) => {
+                let channel_mask = match &params.channels {
+                    Some(Channels::Positioned(positions)) => positions.bits(),
+                    Some(Channels::Discrete(count)) => symphonia::core::audio::Position::from_count(u32::from(*count)).map_or(0, |positions| positions.bits()),
+                    _ => 0,
+                };
+                let extradata = params.extra_data.as_ref().map_or_else(Vec::new, |data| data.to_vec());
+                out.push(StreamInfo {
+                    kind: StreamKind::Audio,
+                    codec_name: audio_codec_name(params.codec),
+                    profile: if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_AAC {
+                        aac_profile_from_extradata(&extradata).unwrap_or(-99)
+                    } else {
+                        -99
+                    },
+                    sample_rate: params.sample_rate.map_or(0, |rate| i32::try_from(rate).unwrap_or(0)),
+                    channels: params.channels.as_ref().map_or(0, |channels| i32::try_from(channels.count()).unwrap_or(0)),
+                    channel_mask,
+                    extradata: params.extra_data.as_ref().map_or_else(Vec::new, |data| data.to_vec()),
+                    ..base
+                });
+            }
+            Some(CodecParameters::Video(params)) => {
+                out.push(StreamInfo {
+                    kind: StreamKind::Video,
+                    codec_name: video_codec_name(params.codec).unwrap_or("unknown").to_string(),
+                    level: params.level.and_then(|level| i32::try_from(level).ok()).unwrap_or(-99),
+                    width: params.width.map_or(0, i32::from),
+                    height: params.height.map_or(0, i32::from),
+                    color_range: 0,
+                    color_primaries: 2,
+                    color_trc: 2,
+                    color_space: 2,
+                    sample_aspect_ratio: params.sample_aspect_ratio.map_or((0, 0), |(num, den)| (num as i32, den as i32)),
+                    rotation: params.rotation.unwrap_or(0),
+                    extradata: video_extradata(params),
+                    ..base
+                });
+            }
+            Some(CodecParameters::Subtitle(params)) => {
+                out.push(StreamInfo {
+                    kind: StreamKind::Subtitle,
+                    codec_name: subtitle_codec_name(params.codec).unwrap_or("unknown").to_string(),
+                    extradata: params.extra_data.as_ref().map_or_else(Vec::new, |data| data.to_vec()),
+                    ..base
+                });
+            }
+            _ => {}
+        }
     }
     let audio_count = out.len();
     for (offset, visual) in visuals.iter().enumerate() {
@@ -563,6 +650,8 @@ impl MediaSession {
                 reader: ptr::null_mut(),
                 time_bases,
                 symphonia: Some(std::cell::RefCell::new(pilot)),
+                symphonia_path: Some(local.clone()),
+                symphonia_eof: false,
                 _no_send: PhantomData,
             });
         }
@@ -674,6 +763,8 @@ impl MediaSession {
             reader,
             time_bases,
             symphonia: None,
+            symphonia_path: None,
+            symphonia_eof: false,
             _no_send: PhantomData,
         })
     }
@@ -797,6 +888,7 @@ impl MediaSession {
                 color_space: params.color_space,
                 chroma_location: params.chroma_location,
                 video_delay: params.video_delay,
+                rotation: 0,
                 // SAFETY: ch_layout is plain data set by the probe.
                 channels,
                 channel_mask,
@@ -891,7 +983,24 @@ impl MediaSession {
     /// probe's average rate, falling back to the raw rate when the average is
     /// unset. None when no video stream exists or neither rate is known.
     pub fn video_frame_rate(&self) -> Option<f64> {
-        if self.symphonia.is_some() {
+        if let Some(reader) = &self.symphonia {
+            let reader = reader.borrow();
+            for (index, track) in reader.tracks().iter().enumerate() {
+                if !matches!(track.codec_params, Some(symphonia::core::codecs::CodecParameters::Video(_))) {
+                    continue;
+                }
+                let (Some(duration), Some(frames)) = (track.duration, track.num_frames) else {
+                    continue;
+                };
+                let time_base = self.time_bases.get(index).copied().unwrap_or((0, 0));
+                if time_base.1 == 0 || frames == 0 {
+                    continue;
+                }
+                let seconds = duration.get() as f64 * time_base.0 as f64 / time_base.1 as f64;
+                if seconds > 0.0 {
+                    return Some(frames as f64 / seconds);
+                }
+            }
             return None;
         }
         // SAFETY: streams/nb_streams are valid for the open session.
@@ -1034,10 +1143,15 @@ impl MediaSession {
     fn read_packet_symphonia(&mut self) -> Result<Packet, MediaError> {
         let reader = self.symphonia.as_ref().expect("symphonia session");
         let mut reader = reader.borrow_mut();
-        let packet = reader
-            .next_packet()
-            .map_err(|error| MediaError::Format(error.to_string()))?
-            .ok_or(MediaError::Eof)?;
+        let packet = match reader.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => {
+                drop(reader);
+                self.symphonia_eof = true;
+                return Err(MediaError::Eof);
+            }
+            Err(error) => return Err(MediaError::Format(error.to_string())),
+        };
         let stream_index = reader
             .tracks()
             .iter()
@@ -1163,6 +1277,24 @@ impl MediaSession {
         if !seconds.is_finite() || seconds < 0.0 {
             return Err(MediaError::Seek("invalid seek target".to_owned()));
         }
+        if self.symphonia.is_some() && self.symphonia_eof {
+            // The fork's isomp4 reader does not re-prime its atom iterator
+            // when seeking out of EOF; reopening is the pilot workaround.
+            let path = self.symphonia_path.clone().expect("pilot path");
+            let reopened = symphonia_pilot_open(&path)
+                .ok_or_else(|| MediaError::Seek("pilot reopen failed".to_string()))?;
+            *self.symphonia.as_ref().expect("symphonia session").borrow_mut() = reopened;
+            self.symphonia_eof = false;
+            self.time_bases = self
+                .symphonia
+                .as_ref()
+                .expect("symphonia session")
+                .borrow()
+                .tracks()
+                .iter()
+                .map(track_time_base)
+                .collect();
+        }
         if let Some(reader) = &self.symphonia {
             use symphonia::core::formats::{SeekMode, SeekTo};
             use symphonia::core::units::Timestamp;
@@ -1177,7 +1309,7 @@ impl MediaSession {
             }
             let ts = Timestamp::new((seconds * time_base.1 as f64 / time_base.0 as f64).round() as i64);
             reader
-                .seek(SeekMode::Accurate, SeekTo::Timestamp { track_id, ts })
+                .seek(SeekMode::Coarse, SeekTo::Timestamp { track_id, ts })
                 .map_err(|error| MediaError::Seek(error.to_string()))?;
             return Ok(());
         }
@@ -1194,7 +1326,17 @@ impl MediaSession {
 
     pub fn video_geometry(&self, stream_index: usize) -> crate::VideoGeometry {
         if self.symphonia.is_some() {
-            return crate::VideoGeometry::default();
+            let mut geometry = crate::VideoGeometry::default();
+            if let Some(info) = self.streams().into_iter().find(|stream| stream.index == stream_index && stream.kind == StreamKind::Video) {
+                let (num, den) = info.sample_aspect_ratio;
+                if num > 0 && den > 0 {
+                    geometry.pixel_aspect = num as f64 / den as f64;
+                }
+                if (0..360).contains(&info.rotation) {
+                    geometry.rotation = info.rotation as u16;
+                }
+            }
+            return geometry;
         }
         let mut geometry = crate::VideoGeometry::default();
         // SAFETY: the format context owns the stream array and codec parameters during this call.
@@ -1570,6 +1712,108 @@ mod tests {
             let pilot_payload = packet_payload(&mut pilot, pilot_audio.index);
             assert_eq!(pilot_payload, reference_payload, "{name} packet payload bytes");
         }
+    }
+
+    fn stream_payloads(session: &mut MediaSession, streams: &[StreamInfo]) -> Vec<Vec<u8>> {
+        let mut payloads = vec![Vec::new(); streams.len()];
+        loop {
+            match session.read_packet() {
+                Ok(packet) => {
+                    if let Some(slot) = payloads.get_mut(packet.stream_index) {
+                        slot.extend_from_slice(&packet.data);
+                    }
+                }
+                Err(MediaError::Eof) => return payloads,
+                Err(error) => panic!("read packet: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn symphonia_pilot_matches_ffmpeg_video_packets() {
+        for name in ["h264.mp4", "hevc.mkv", "av1.webm", "vp9.webm", "h264-embedded-srt.mkv"] {
+            let path = fixture(name);
+            let mut reference = MediaSession::open_inner(&path, false).expect("ffmpeg session opens");
+            let reference_streams = reference.streams();
+            let reference_payloads = stream_payloads(&mut reference, &reference_streams);
+
+            let mut pilot = MediaSession::open_inner(&path, true).expect("pilot session opens");
+            assert!(pilot.symphonia.is_some(), "{name} should use the Symphonia pilot");
+            let pilot_streams = pilot.streams();
+            let describe = |streams: &[StreamInfo]| Vec::from_iter(streams.iter().map(|stream| (stream.kind, stream.codec_name.clone())));
+            assert_eq!(describe(&pilot_streams), describe(&reference_streams), "{name} stream list");
+            let pilot_payloads = stream_payloads(&mut pilot, &pilot_streams);
+            assert_eq!(pilot_payloads.len(), reference_payloads.len(), "{name} payload count");
+            for (index, (got, want)) in pilot_payloads.iter().zip(reference_payloads.iter()).enumerate() {
+                assert_eq!(got, want, "{name} stream {index} payload bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn symphonia_pilot_seeks_mp4_and_reads_packets() {
+        let path = fixture("h264.mp4");
+        let mut pilot = MediaSession::open_inner(&path, true).expect("pilot session opens");
+        assert!(pilot.symphonia.is_some(), "mp4 should use the Symphonia pilot");
+        for target in [0.0, 1.5, 2.7, 0.0, 1.5] {
+            pilot.seek_seconds(target).expect("pilot seeks");
+            for _ in 0..10 {
+                pilot.read_packet().expect("packets flow after seek");
+            }
+        }
+        loop {
+            match pilot.read_packet() {
+                Ok(_) => {}
+                Err(MediaError::Eof) => break,
+                Err(error) => panic!("read to eof: {error}"),
+            }
+        }
+        pilot.seek_seconds(0.0).expect("seek from eof");
+        for _ in 0..10 {
+            pilot.read_packet().expect("packets flow after eof seek");
+        }
+        pilot.seek_seconds(1.0).expect("keyframe seek after eof seek");
+        let mut count = 0;
+        loop {
+            match pilot.read_packet() {
+                Ok(_) => count += 1,
+                Err(MediaError::Eof) => break,
+                Err(error) => panic!("read after seek: {error}"),
+            }
+        }
+        assert!(count > 0, "packets flow after seek");
+    }
+
+    #[test]
+    fn symphonia_pilot_seeks_webm_to_the_target() {
+        let path = fixture("vp9.webm");
+        let mut pilot = MediaSession::open_inner(&path, true).expect("pilot session opens");
+        assert!(pilot.symphonia.is_some(), "webm should use the Symphonia pilot");
+        for _ in 0..50 {
+            pilot.read_packet().expect("packets flow before seek");
+        }
+        pilot.seek_seconds(0.5).expect("pilot seeks");
+        let mut first_video_pts = None;
+        for _ in 0..20 {
+            let packet = pilot.read_packet().expect("packets flow after seek");
+            if pilot.streams()[packet.stream_index].kind == StreamKind::Video {
+                first_video_pts = packet.pts_seconds;
+                break;
+            }
+        }
+        let pts = first_video_pts.expect("video packet after seek");
+        assert!(pts <= 0.5, "coarse seek lands at or before the target: {pts}");
+        let mut reached = pts >= 0.4;
+        for _ in 0..200 {
+            if reached {
+                break;
+            }
+            let packet = pilot.read_packet().expect("packets flow after seek");
+            if pilot.streams()[packet.stream_index].kind == StreamKind::Video {
+                reached = packet.pts_seconds.unwrap_or(0.0) >= 0.4;
+            }
+        }
+        assert!(reached, "playback reaches the seek target after coarse landing");
     }
 
     #[test]

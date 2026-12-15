@@ -48,12 +48,53 @@ pub struct TrackState {
     next_sample_pos: u64,
 }
 
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn rotation_degrees(a: f64, b: f64) -> Option<i32> {
+    let degrees = b.atan2(a).to_degrees();
+    let rounded = degrees.round();
+    if (degrees - rounded).abs() > 1.0 {
+        return None;
+    }
+    let normalized = ((rounded as i32) % 360 + 360) % 360;
+    Some(normalized)
+}
+
 impl TrackState {
     pub fn make(track_num: usize, trak: &TrakAtom, timespan: &TimeSpan) -> (Self, Track) {
         let mut track = Track::new(trak.tkhd.id);
 
         // Create the codec parameters using the sample description atom.
-        if let Some(codec_params) = trak.mdia.minf.stbl.stsd.make_codec_params() {
+        if let Some(mut codec_params) = trak.mdia.minf.stbl.stsd.make_codec_params() {
+            if let CodecParameters::Video(video) = &mut codec_params {
+                let display_w = trak.tkhd.width >> 16;
+                let display_h = trak.tkhd.height >> 16;
+                if display_w > 0 && display_h > 0 {
+                    if let (Some(coded_w), Some(coded_h)) = (video.width, video.height)
+                        && coded_w > 0
+                        && coded_h > 0
+                    {
+                        let num = u64::from(display_w) * u64::from(coded_h);
+                        let den = u64::from(display_h) * u64::from(coded_w);
+                        let gcd = gcd(num, den);
+                        video.with_sample_aspect_ratio(((num / gcd) as u32, (den / gcd) as u32));
+                    }
+                }
+                let a = f64::from(trak.tkhd.matrix[0]) / 65536.0;
+                let b = f64::from(trak.tkhd.matrix[1]) / 65536.0;
+                if (a.abs() > 0.5 || b.abs() > 0.5)
+                    && let Some(degrees) = rotation_degrees(a, b)
+                {
+                    video.with_rotation(degrees);
+                }
+            }
             track.with_codec_params(codec_params);
         }
 
@@ -66,6 +107,10 @@ impl TrackState {
         // number of frames is equal to the duration. This is the case for almost all audio tracks.
         // If not, there is no generic, low overhead, & precise way to determine the number of
         // frames.
+        if matches!(track.codec_params, Some(CodecParameters::Video(_))) {
+            track.with_num_frames(u64::from(trak.mdia.minf.stbl.stsz.sample_count));
+        }
+
         if let Some(CodecParameters::Audio(audio)) = &track.codec_params {
             if let Some(sample_rate) = audio.sample_rate {
                 if sample_rate == timespan.timescale.get() {

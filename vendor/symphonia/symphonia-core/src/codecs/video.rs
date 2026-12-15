@@ -93,6 +93,10 @@ pub struct VideoCodecParameters {
     pub height: Option<u16>,
     /// Extra data (defined by the codec).
     pub extra_data: Vec<VideoExtraData>,
+    /// Sample aspect ratio (numerator, denominator), if the container signals one.
+    pub sample_aspect_ratio: Option<(u32, u32)>,
+    /// Display rotation in clockwise degrees normalized to 0..360, if signalled.
+    pub rotation: Option<i32>,
 }
 
 impl VideoCodecParameters {
@@ -115,6 +119,16 @@ impl VideoCodecParameters {
     }
 
     /// Provide video width.
+    pub fn with_sample_aspect_ratio(&mut self, sar: (u32, u32)) -> &mut Self {
+        self.sample_aspect_ratio = Some(sar);
+        self
+    }
+
+    pub fn with_rotation(&mut self, rotation: i32) -> &mut Self {
+        self.rotation = Some(rotation);
+        self
+    }
+
     pub fn with_width(&mut self, width: u16) -> &mut Self {
         self.width = Some(width);
         self

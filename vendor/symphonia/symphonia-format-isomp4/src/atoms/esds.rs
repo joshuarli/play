@@ -5,6 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use symphonia_core::audio::{Channels, Position};
 use symphonia_core::codecs::CodecId;
 use symphonia_core::codecs::video::{VIDEO_EXTRA_DATA_ID_NULL, VideoExtraData};
 use symphonia_core::errors::Error;
@@ -79,7 +80,15 @@ impl EsdsAtom {
             // Try to read the audio specific configuration and populate the audio sample entry.
             if let Ok(asc) = AudioSpecificConfig::read(&ds_config.extra_data) {
                 entry.profile = get_audio_codec_profile(&asc);
-                entry.channels = asc.channels;
+                // Implicit HE-AAC signals a mono core configuration while the
+                // container declares the full channel count; the container wins.
+                let asc_count = asc.channels.as_ref().map_or(0, |channels| channels.count());
+                if asc_count >= entry.num_channels as usize || entry.num_channels == 0 {
+                    entry.channels = asc.channels;
+                }
+                else if let Some(positions) = Position::from_count(entry.num_channels) {
+                    entry.channels = Some(Channels::Positioned(positions));
+                }
             }
 
             entry.extra_data = Some(ds_config.extra_data);
