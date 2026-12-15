@@ -39,6 +39,9 @@ fn main() {
     }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         ffmpeg_runtime::emit_macos_dev_rpath("player-media", &manifest_dir);
+        for framework in ["VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
     }
 
     println!("cargo:rerun-if-env-changed={}", ffmpeg_runtime::PREFIX_ENV);

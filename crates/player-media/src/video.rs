@@ -219,6 +219,7 @@ pub struct VideoFrame {
     frame: *mut AvFrame,
     rav1d: Option<rav1d::rust_api::Picture>,
     owned_planes: Option<OwnedPlanes>,
+    vt_buffer: *mut c_void,
     owned_width: i32,
     owned_height: i32,
     owned_format: c_int,
@@ -234,6 +235,7 @@ impl VideoFrame {
             frame,
             rav1d: None,
             owned_planes: None,
+            vt_buffer: ptr::null_mut(),
             owned_width: 0,
             owned_height: 0,
             owned_format: 0,
@@ -258,7 +260,7 @@ impl VideoFrame {
     pub fn geometry(&self) -> VideoGeometry { self.geometry }
 
     pub fn width(&self) -> i32 {
-        if self.rav1d.is_some() || self.owned_planes.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() || !self.vt_buffer.is_null() {
             return self.owned_width;
         }
         // SAFETY: the frame is live.
@@ -266,7 +268,7 @@ impl VideoFrame {
     }
 
     pub fn height(&self) -> i32 {
-        if self.rav1d.is_some() || self.owned_planes.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() || !self.vt_buffer.is_null() {
             return self.owned_height;
         }
         // SAFETY: the frame is live.
@@ -274,7 +276,7 @@ impl VideoFrame {
     }
 
     pub fn format(&self) -> c_int {
-        if self.rav1d.is_some() || self.owned_planes.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() || !self.vt_buffer.is_null() {
             return self.owned_format;
         }
         // SAFETY: the frame is live.
@@ -282,12 +284,15 @@ impl VideoFrame {
     }
 
     pub fn is_hardware(&self) -> bool {
+        if !self.vt_buffer.is_null() {
+            return true;
+        }
         let format = self.format();
         format == AV_PIX_FMT_VAAPI || format == AV_PIX_FMT_VIDEOTOOLBOX
     }
 
     pub fn best_effort_ticks(&self) -> i64 {
-        if self.rav1d.is_some() || self.owned_planes.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() || !self.vt_buffer.is_null() {
             return self.owned_pts;
         }
         // SAFETY: the frame is live.
@@ -295,7 +300,7 @@ impl VideoFrame {
     }
 
     pub fn pts_ticks(&self) -> i64 {
-        if self.rav1d.is_some() || self.owned_planes.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() || !self.vt_buffer.is_null() {
             return self.owned_pts;
         }
         // SAFETY: the frame is live.
@@ -303,7 +308,7 @@ impl VideoFrame {
     }
 
     pub fn color_space(&self) -> c_int {
-        if self.rav1d.is_some() || self.owned_planes.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() || !self.vt_buffer.is_null() {
             return self.owned_colorspace;
         }
         // SAFETY: the frame is live.
@@ -311,7 +316,7 @@ impl VideoFrame {
     }
 
     pub fn color_range(&self) -> c_int {
-        if self.rav1d.is_some() || self.owned_planes.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() || !self.vt_buffer.is_null() {
             return self.owned_color_range;
         }
         // SAFETY: the frame is live.
@@ -319,6 +324,9 @@ impl VideoFrame {
     }
 
     pub fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
+        if !self.vt_buffer.is_null() {
+            return None;
+        }
         if let Some(planes) = &self.owned_planes {
             let (row_bytes, rows) = owned_plane_dims(self.owned_format, self.owned_width, self.owned_height, index)?;
             if row_bytes == 0 {
@@ -383,7 +391,7 @@ impl VideoFrame {
 
     #[cfg(target_os = "macos")]
     pub fn iosurface(&self) -> Option<IoSurfacePlanes> {
-        if self.format() != AV_PIX_FMT_VIDEOTOOLBOX {
+        if self.format() != AV_PIX_FMT_VIDEOTOOLBOX && self.vt_buffer.is_null() {
             return None;
         }
         let buffer = self.native_handle()?;
@@ -408,6 +416,9 @@ impl VideoFrame {
     }
 
     pub fn native_handle(&self) -> Option<*mut c_void> {
+        if !self.vt_buffer.is_null() {
+            return Some(self.vt_buffer);
+        }
         if !self.is_hardware() {
             return None;
         }
@@ -529,9 +540,63 @@ impl VideoFrame {
         Ok(pixels)
     }
 
+    #[cfg(target_os = "macos")]
+    fn vt_transfer_to_software(&self) -> Result<VideoFrame, String> {
+        let buffer = self.vt_buffer;
+        crate::vt::lock_buffer(buffer)?;
+        let result = (|| {
+            let bytes = if self.owned_format == AV_PIX_FMT_P010LE { 2 } else { 1 };
+            let width = crate::vt::plane_width(buffer, 0);
+            let height = crate::vt::plane_height(buffer, 0);
+            let chroma_width = (width + 1) / 2;
+            let chroma_height = (height + 1) / 2;
+            let mut y = Vec::with_capacity(width * height * bytes);
+            for row in 0..height {
+                // SAFETY: buffer is locked; rows lie within the plane allocation.
+                let base = crate::vt::plane_base(buffer, 0);
+                let stride = crate::vt::plane_stride(buffer, 0);
+                // SAFETY: row offset is within the locked plane.
+                y.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(row * stride), width * bytes) });
+            }
+            let mut u = Vec::with_capacity(chroma_width * chroma_height * bytes);
+            let mut v = Vec::with_capacity(chroma_width * chroma_height * bytes);
+            for row in 0..chroma_height {
+                // SAFETY: buffer is locked; rows lie within the plane allocation.
+                let base = crate::vt::plane_base(buffer, 1);
+                let stride = crate::vt::plane_stride(buffer, 1);
+                // SAFETY: row offset is within the locked plane; NV12 chroma
+                // rows hold interleaved U/V sample pairs.
+                let line = unsafe { std::slice::from_raw_parts(base.add(row * stride), width * bytes) };
+                for x in 0..chroma_width {
+                    u.extend_from_slice(&line[2 * x * bytes..(2 * x + 1) * bytes]);
+                    v.extend_from_slice(&line[(2 * x + 1) * bytes..(2 * x + 2) * bytes]);
+                }
+            }
+            Ok(VideoFrame {
+                frame: ptr::null_mut(),
+                rav1d: None,
+                owned_planes: Some(OwnedPlanes { y, u, v }),
+                vt_buffer: ptr::null_mut(),
+                owned_width: i32::try_from(width).unwrap_or(0),
+                owned_height: i32::try_from(height).unwrap_or(0),
+                owned_format: if bytes == 2 { AV_PIX_FMT_YUV420P10LE } else { AV_PIX_FMT_YUV420P },
+                owned_pts: self.owned_pts,
+                owned_colorspace: self.owned_colorspace,
+                owned_color_range: self.owned_color_range,
+                geometry: self.geometry,
+            })
+        })();
+        crate::vt::unlock_buffer(buffer);
+        result
+    }
+
     pub fn transfer_to_software(&self) -> Result<VideoFrame, String> {
         if !self.is_hardware() {
             return Err("frame is already software".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        if !self.vt_buffer.is_null() {
+            return self.vt_transfer_to_software();
         }
         // SAFETY: a fresh frame receives the transfer.
         let dst = unsafe { av_frame_alloc() };
@@ -571,6 +636,11 @@ impl std::fmt::Debug for VideoFrame {
 
 impl Drop for VideoFrame {
     fn drop(&mut self) {
+        if !self.vt_buffer.is_null() {
+            #[cfg(target_os = "macos")]
+            crate::vt::release_buffer(self.vt_buffer);
+            return;
+        }
         if self.rav1d.is_some() || self.owned_planes.is_some() {
             return;
         }
@@ -599,6 +669,12 @@ pub struct VideoSession {
     hevc_buffer: std::collections::BTreeMap<(u32, i32), oxideav_h265::sequence::DecodedFrame>,
     hevc_pts: Vec<i64>,
     hevc_ready: std::collections::VecDeque<VideoFrame>,
+    #[cfg(target_os = "macos")]
+    vt: Option<crate::vt::VtDecoder>,
+    #[cfg(target_os = "macos")]
+    vt_extradata: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    vt_ten_bit: bool,
     vp9_ready: std::collections::VecDeque<(oxideav_vp9::Vp9DecodedFrame, Option<i64>)>,
     native_colorspace: c_int,
     native_color_range: c_int,
@@ -829,7 +905,13 @@ impl VideoSession {
                     native_colorspace: info.color_space,
                     native_color_range: info.color_range,
                     time_base: info.time_base,
-                    geometry,
+                #[cfg(target_os = "macos")]
+                vt: None,
+                #[cfg(target_os = "macos")]
+                vt_extradata: Vec::new(),
+                #[cfg(target_os = "macos")]
+                vt_ten_bit: false,
+                geometry,
                 });
             }
         }
@@ -856,6 +938,12 @@ impl VideoSession {
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
+                #[cfg(target_os = "macos")]
+                vt: None,
+                #[cfg(target_os = "macos")]
+                vt_extradata: Vec::new(),
+                #[cfg(target_os = "macos")]
+                vt_ten_bit: false,
                 geometry,
             });
         }
@@ -880,6 +968,12 @@ impl VideoSession {
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
+                #[cfg(target_os = "macos")]
+                vt: None,
+                #[cfg(target_os = "macos")]
+                vt_extradata: Vec::new(),
+                #[cfg(target_os = "macos")]
+                vt_ten_bit: false,
                 geometry,
             });
         }
@@ -904,8 +998,47 @@ impl VideoSession {
                 native_colorspace: 0,
                 native_color_range: 0,
                 time_base: info.time_base,
+                #[cfg(target_os = "macos")]
+                vt: None,
+                #[cfg(target_os = "macos")]
+                vt_extradata: Vec::new(),
+                #[cfg(target_os = "macos")]
+                vt_ten_bit: false,
                 geometry,
             });
+        }
+        #[cfg(target_os = "macos")]
+        if hw == HwRequest::VideoToolbox && info.codec_name == "h264" && !info.attached {
+            if let Some((_, _, _, profile)) = crate::vt::parse_avcc_extradata(&info.extradata) {
+                let ten_bit = profile == 110;
+                if let Ok(decoder) = crate::vt::VtDecoder::new(&info.extradata, ten_bit) {
+                    return Ok(VideoSession {
+                        session,
+                        stream_index,
+                        context: ptr::null_mut(),
+                        wanted: ptr::null_mut(),
+                        rav1d: None,
+                        rav1d_pending: None,
+                        vp9: None,
+                        h264: None,
+                        h264_extradata: Vec::new(),
+                        hevc: None,
+                        hevc_params: Vec::new(),
+                        hevc_nal_len: 4,
+                        hevc_buffer: std::collections::BTreeMap::new(),
+                        hevc_pts: Vec::new(),
+                        hevc_ready: std::collections::VecDeque::new(),
+                        vt: Some(decoder),
+                        vt_extradata: info.extradata.clone(),
+                        vt_ten_bit: ten_bit,
+                        vp9_ready: std::collections::VecDeque::new(),
+                        native_colorspace: info.color_space,
+                        native_color_range: info.color_range,
+                        time_base: info.time_base,
+                        geometry,
+                    });
+                }
+            }
         }
         let codec_id = codec_id_for_name(&info.codec_name)?;
         // SAFETY: codec_id names a decoder in the pinned closure.
@@ -956,6 +1089,12 @@ impl VideoSession {
             native_colorspace: 0,
             native_color_range: 0,
             time_base: info.time_base,
+            #[cfg(target_os = "macos")]
+            vt: None,
+            #[cfg(target_os = "macos")]
+            vt_extradata: Vec::new(),
+            #[cfg(target_os = "macos")]
+            vt_ten_bit: false,
             geometry,
         })
     }
@@ -1020,6 +1159,10 @@ impl VideoSession {
     }
 
     pub fn negotiated_format(&self) -> c_int {
+        #[cfg(target_os = "macos")]
+        if self.vt.is_some() {
+            return AV_PIX_FMT_VIDEOTOOLBOX;
+        }
         if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() {
             return AV_PIX_FMT_NONE;
         }
@@ -1085,6 +1228,7 @@ impl VideoSession {
                 u: pack(Plane::Cb),
                 v: pack(Plane::Cr),
             }),
+            vt_buffer: ptr::null_mut(),
             owned_width: i32::try_from(picture.width_luma()).unwrap_or(0),
             owned_height: i32::try_from(picture.height_luma()).unwrap_or(0),
             owned_format: format,
@@ -1122,6 +1266,21 @@ impl VideoSession {
     }
 
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        if self.vt.is_some() {
+            let seconds = pts_ticks.map(|ticks| {
+                if self.time_base.1 == 0 {
+                    0.0
+                } else {
+                    ticks as f64 * self.time_base.0 as f64 / self.time_base.1 as f64
+                }
+            });
+            let Some(decoder) = self.vt.as_mut() else {
+                return Err("vt session missing decoder".to_string());
+            };
+            decoder.send(data, seconds)?;
+            return Ok(true);
+        }
         if self.hevc.is_some() {
             if let Some(pts) = pts_ticks {
                 let at = self.hevc_pts.partition_point(|&value| value < pts);
@@ -1262,6 +1421,7 @@ impl VideoSession {
         Ok(VideoFrame {
             frame: ptr::null_mut(),
             owned_planes: None,
+            vt_buffer: ptr::null_mut(),
             owned_width: i32::try_from(picture.width()).unwrap_or(0),
             owned_height: i32::try_from(picture.height()).unwrap_or(0),
             owned_format: format,
@@ -1294,6 +1454,7 @@ impl VideoSession {
                 u: pack(&decoded.u),
                 v: pack(&decoded.v),
             }),
+            vt_buffer: ptr::null_mut(),
             owned_width: i32::try_from(decoded.width).unwrap_or(0),
             owned_height: i32::try_from(decoded.height).unwrap_or(0),
             owned_format: format,
@@ -1345,6 +1506,7 @@ impl VideoSession {
                 u: packed[1].clone(),
                 v: packed[2].clone(),
             }),
+            vt_buffer: ptr::null_mut(),
             owned_width: width,
             owned_height: height,
             owned_format: format,
@@ -1355,7 +1517,50 @@ impl VideoSession {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    fn vt_frame(&self, output: crate::vt::VtOutput) -> Result<VideoFrame, String> {
+        let buffer = output.buffer;
+        let format = match crate::vt::pixel_format_type(buffer) {
+            n if n == u32::from_be_bytes(*b"420v") || n == u32::from_be_bytes(*b"420f") => AV_PIX_FMT_NV12,
+            n if n == u32::from_be_bytes(*b"x420") || n == u32::from_be_bytes(*b"xf20") => AV_PIX_FMT_P010LE,
+            other => {
+                crate::vt::release_buffer(buffer);
+                return Err(format!("unsupported VideoToolbox pixel format {other:#x}"));
+            }
+        };
+        let pts = output.pts_seconds.map(|seconds| {
+            if self.time_base.0 == 0 {
+                AV_NOPTS_VALUE
+            } else {
+                (seconds * self.time_base.1 as f64 / self.time_base.0 as f64).round() as i64
+            }
+        });
+        Ok(VideoFrame {
+            frame: ptr::null_mut(),
+            rav1d: None,
+            owned_planes: None,
+            vt_buffer: buffer,
+            owned_width: i32::try_from(crate::vt::buffer_width(buffer)).unwrap_or(0),
+            owned_height: i32::try_from(crate::vt::buffer_height(buffer)).unwrap_or(0),
+            owned_format: format,
+            owned_pts: pts.unwrap_or(AV_NOPTS_VALUE),
+            owned_colorspace: self.native_colorspace,
+            owned_color_range: self.native_color_range,
+            geometry: self.geometry,
+        })
+    }
+
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
+        #[cfg(target_os = "macos")]
+        if self.vt.is_some() {
+            let Some(decoder) = self.vt.as_mut() else {
+                return Err("vt session missing decoder".to_string());
+            };
+            return match decoder.receive()? {
+                Some(output) => Ok(Some(self.vt_frame(output)?)),
+                None => Ok(None),
+            };
+        }
         if self.hevc.is_some() {
             return Ok(self.hevc_ready.pop_front());
         }
@@ -1429,6 +1634,13 @@ impl VideoSession {
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if self.vt.is_some() {
+            let Some(decoder) = self.vt.as_mut() else {
+                return Err("vt session missing decoder".to_string());
+            };
+            return decoder.drain();
+        }
         if self.hevc.is_some() {
             let taken = {
                 let Some(decoder) = self.hevc.as_mut() else {
@@ -1473,6 +1685,15 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.vt.is_some() {
+            if !self.vt_extradata.is_empty()
+                && let Ok(fresh) = crate::vt::VtDecoder::new(&self.vt_extradata.clone(), self.vt_ten_bit)
+            {
+                self.vt = Some(fresh);
+            }
+            return;
+        }
         if self.hevc.is_some() {
             let mut decoder = oxideav_h265::sequence::SequenceDecoder::new();
             decoder.set_threads(thread_count() as usize);
@@ -1835,7 +2056,11 @@ mod tests {
         planes
     }
 
-    fn decode_forced(name: &str, allow_rav1d: bool) -> Vec<VideoFrame> {
+    fn decode_forced(name: &str, allow_native: bool) -> Vec<VideoFrame> {
+        decode_loop(name, HwRequest::None, allow_native)
+    }
+
+    fn decode_loop(name: &str, hw: HwRequest, allow_native: bool) -> Vec<VideoFrame> {
         let path = fixture(name);
         let mut media = MediaSession::open(&path).expect("fixture opens");
         let info = media
@@ -1845,7 +2070,7 @@ mod tests {
             .expect("video stream");
         let index = info.index;
         let geometry = media.video_geometry(index);
-        let mut session = VideoSession::open_decoder_choice(None, index, &info, HwRequest::None, geometry, allow_rav1d)
+        let mut session = VideoSession::open_decoder_choice(None, index, &info, hw, geometry, allow_native)
             .expect("decoder opens");
         let mut frames = Vec::new();
         loop {
@@ -1941,6 +2166,40 @@ mod tests {
             assert_eq!(got.format(), want.format());
             assert_eq!(got.best_effort_ticks(), want.best_effort_ticks());
             assert_eq!(trimmed_planes(got), trimmed_planes(want), "frame planes at ticks {}", want.best_effort_ticks());
+        }
+    }
+
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_decodes_h264_like_software() {
+        let reference = decode_loop("h264.mp4", HwRequest::None, false);
+        let frames = decode_loop("h264.mp4", HwRequest::VideoToolbox, true);
+        assert!(!reference.is_empty(), "reference frames");
+        assert_eq!(frames.len(), reference.len(), "frame count");
+        for (got, want) in frames.iter().zip(reference.iter()) {
+            assert!(got.is_hardware(), "VT frame is hardware");
+            assert!(got.iosurface().is_some(), "VT frame exposes an IOSurface");
+            assert_eq!((got.width(), got.height()), (want.width(), want.height()));
+            let soft = got.transfer_to_software().expect("transfer");
+            assert_eq!(soft.format(), AV_PIX_FMT_YUV420P);
+            assert_eq!(soft.width(), want.width());
+            assert_eq!(soft.height(), want.height());
+            assert!(
+                (i128::from(soft.best_effort_ticks()) - i128::from(want.best_effort_ticks())).abs() <= 1,
+                "ticks {} vs {}",
+                soft.best_effort_ticks(),
+                want.best_effort_ticks()
+            );
+            let (got_planes, want_planes) = (trimmed_planes(&soft), trimmed_planes(want));
+            let mut max_delta = 0u8;
+            for (a, b) in got_planes.iter().zip(want_planes.iter()) {
+                assert_eq!(a.len(), b.len(), "plane size");
+                for (x, y) in a.iter().zip(b.iter()) {
+                    max_delta = max_delta.max(x.abs_diff(*y));
+                }
+            }
+            assert!(max_delta <= 2, "VT planes within 2 LSB of software decode (got {max_delta})");
         }
     }
 
