@@ -1,0 +1,11 @@
+# Upstream pin
+
+rav1d 1.1.1 from https://github.com/memorysafety/rav1d at commit `1cdd04065421c51acf1900a5fbb03dcd4da344ed`. BSD-2-Clause; license kept as `COPYING`.
+
+Vendored as plain source for the RUST-4 AV1 software decoder. Local modifications after vendoring:
+
+- `tools/`, `tests/`, `doc/`, `examples/`, `package/` and meson files not vendored.
+- The C reference sources (`src/**/*.c`, `src/**/*.h`) removed except `src/arm/asm-offsets.h`, which the ARM assembly includes.
+- `Cargo.toml`: workspace table and profile overrides removed (the tools member is not vendored); dependency versions resolve from the fleet registry.
+
+`git log -- vendor/rav1d` lists every local change.

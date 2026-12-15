@@ -192,7 +192,30 @@ pub type IoSurfacePlanes = (*mut c_void, i32, [(i32, i32); 2]);
 
 pub struct VideoFrame {
     frame: *mut AvFrame,
+    rav1d: Option<rav1d::rust_api::Picture>,
+    rav1d_width: i32,
+    rav1d_height: i32,
+    rav1d_format: c_int,
+    rav1d_pts: i64,
+    rav1d_colorspace: c_int,
+    rav1d_color_range: c_int,
     geometry: VideoGeometry,
+}
+
+impl VideoFrame {
+    fn from_av(frame: *mut AvFrame, geometry: VideoGeometry) -> Self {
+        Self {
+            frame,
+            rav1d: None,
+            rav1d_width: 0,
+            rav1d_height: 0,
+            rav1d_format: 0,
+            rav1d_pts: 0,
+            rav1d_colorspace: 0,
+            rav1d_color_range: 0,
+            geometry,
+        }
+    }
 }
 
 // SAFETY: a VideoFrame owns its AvFrame exclusively and holds no reference to
@@ -208,16 +231,25 @@ impl VideoFrame {
     pub fn geometry(&self) -> VideoGeometry { self.geometry }
 
     pub fn width(&self) -> i32 {
+        if self.rav1d.is_some() {
+            return self.rav1d_width;
+        }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).width }
     }
 
     pub fn height(&self) -> i32 {
+        if self.rav1d.is_some() {
+            return self.rav1d_height;
+        }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).height }
     }
 
     pub fn format(&self) -> c_int {
+        if self.rav1d.is_some() {
+            return self.rav1d_format;
+        }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).format }
     }
@@ -228,26 +260,53 @@ impl VideoFrame {
     }
 
     pub fn best_effort_ticks(&self) -> i64 {
+        if self.rav1d.is_some() {
+            return self.rav1d_pts;
+        }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).best_effort_timestamp }
     }
 
     pub fn pts_ticks(&self) -> i64 {
+        if self.rav1d.is_some() {
+            return self.rav1d_pts;
+        }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).pts }
     }
 
     pub fn color_space(&self) -> c_int {
+        if self.rav1d.is_some() {
+            return self.rav1d_colorspace;
+        }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).colorspace }
     }
 
     pub fn color_range(&self) -> c_int {
+        if self.rav1d.is_some() {
+            return self.rav1d_color_range;
+        }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).color_range }
     }
 
     pub fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
+        if let Some(picture) = &self.rav1d {
+            use rav1d::rust_api::PlanarImageComponent;
+            let component = match index {
+                0 => PlanarImageComponent::Y,
+                1 => PlanarImageComponent::U,
+                2 => PlanarImageComponent::V,
+                _ => return None,
+            };
+            let stride = picture.stride(component) as usize;
+            if stride == 0 {
+                return None;
+            }
+            let len = stride.checked_mul(self.plane_height(index))?;
+            return picture.plane(component).get(..len).map(|data| (data, stride));
+        }
         if index >= AV_NUM_DATA_POINTERS {
             return None;
         }
@@ -454,7 +513,7 @@ impl VideoFrame {
             }
             return Err(format!("hardware frame transfer or metadata copy failed: {status}"));
         }
-        Ok(VideoFrame { frame: dst, geometry: self.geometry })
+        Ok(VideoFrame::from_av(dst, self.geometry))
     }
 }
 
@@ -471,6 +530,9 @@ impl std::fmt::Debug for VideoFrame {
 
 impl Drop for VideoFrame {
     fn drop(&mut self) {
+        if self.rav1d.is_some() {
+            return;
+        }
         // SAFETY: the frame is owned here.
         unsafe {
             av_frame_unref(self.frame);
@@ -485,8 +547,16 @@ pub struct VideoSession {
     stream_index: usize,
     context: *mut AvCodecContext,
     wanted: *mut c_int,
+    rav1d: Option<rav1d::rust_api::Decoder>,
+    rav1d_pending: Option<(Vec<u8>, Option<i64>)>,
     time_base: (i32, i32),
     geometry: VideoGeometry,
+}
+
+fn rav1d_decoder() -> Result<rav1d::rust_api::Decoder, String> {
+    let mut settings = rav1d::rust_api::Settings::new();
+    settings.set_n_threads(u32::try_from(thread_count()).unwrap_or(1));
+    rav1d::rust_api::Decoder::with_settings(&settings).map_err(|error| format!("rav1d open failed: {error}"))
 }
 
 impl VideoSession {
@@ -584,6 +654,29 @@ impl VideoSession {
         hw: HwRequest,
         geometry: VideoGeometry,
     ) -> Result<Self, String> {
+        Self::open_decoder_choice(session, stream_index, info, hw, geometry, true)
+    }
+
+    fn open_decoder_choice(
+        session: Option<MediaSession>,
+        stream_index: usize,
+        info: &StreamInfo,
+        hw: HwRequest,
+        geometry: VideoGeometry,
+        allow_rav1d: bool,
+    ) -> Result<Self, String> {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "av1" && !info.attached {
+            return Ok(VideoSession {
+                session,
+                stream_index,
+                context: ptr::null_mut(),
+                wanted: ptr::null_mut(),
+                rav1d: Some(rav1d_decoder()?),
+                rav1d_pending: None,
+                time_base: info.time_base,
+                geometry,
+            });
+        }
         let codec_id = codec_id_for_name(&info.codec_name)?;
         // SAFETY: codec_id names a decoder in the pinned closure.
         let codec = unsafe { avcodec_find_decoder(codec_id) };
@@ -618,6 +711,8 @@ impl VideoSession {
             stream_index,
             context,
             wanted,
+            rav1d: None,
+            rav1d_pending: None,
             time_base: info.time_base,
             geometry,
         })
@@ -683,6 +778,9 @@ impl VideoSession {
     }
 
     pub fn negotiated_format(&self) -> c_int {
+        if self.rav1d.is_some() {
+            return AV_PIX_FMT_NONE;
+        }
         // SAFETY: the context is live.
         unsafe { (*self.context).pix_fmt }
     }
@@ -710,6 +808,29 @@ impl VideoSession {
     }
 
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
+        if self.rav1d.is_some() {
+            if self.rav1d_pending.is_some() {
+                let decoder = self.rav1d.as_mut().expect("rav1d session");
+                match decoder.send_pending_data() {
+                    Ok(()) => {}
+                    Err(rav1d::Rav1dError::TryAgain) => return Ok(false),
+                    Err(error) => return Err(format!("rav1d send failed: {error}")),
+                }
+                let (pending_data, pending_pts) = self.rav1d_pending.take().expect("pending packet");
+                if pending_data == data && pending_pts == pts_ticks {
+                    return Ok(true);
+                }
+            }
+            let decoder = self.rav1d.as_mut().expect("rav1d session");
+            return match decoder.send_data(Box::from(data), None, pts_ticks, None) {
+                Ok(()) => Ok(true),
+                Err(rav1d::Rav1dError::TryAgain) => {
+                    self.rav1d_pending = Some((data.to_vec(), pts_ticks));
+                    Ok(false)
+                }
+                Err(error) => Err(format!("rav1d send failed: {error}")),
+            };
+        }
         // SAFETY: a packet carries one compressed frame.
         let packet = unsafe { av_packet_alloc() };
         if packet.is_null() {
@@ -747,7 +868,50 @@ impl VideoSession {
         }
     }
 
+    fn rav1d_frame(&self, picture: rav1d::rust_api::Picture) -> Result<VideoFrame, String> {
+        use rav1d::rust_api::PixelLayout;
+        let format = match (
+            picture.pixel_layout(),
+            picture.bit_depth(),
+            picture.bits_per_component().map_or(8, |bits| bits.0),
+        ) {
+            (PixelLayout::I420, 8, _) => AV_PIX_FMT_YUV420P,
+            (PixelLayout::I422, 8, _) => AV_PIX_FMT_YUV422P,
+            (PixelLayout::I444, 8, _) => AV_PIX_FMT_YUV444P,
+            (PixelLayout::I400, 8, _) => AV_PIX_FMT_GRAY8,
+            (PixelLayout::I420, 16, 10) => AV_PIX_FMT_YUV420P10LE,
+            (PixelLayout::I422, 16, 10) => AV_PIX_FMT_YUV422P10LE,
+            (PixelLayout::I444, 16, 10) => AV_PIX_FMT_YUV444P10LE,
+            (layout, depth, bits) => {
+                return Err(format!("unsupported AV1 pixel format {layout:?} depth {depth} bits {bits}"));
+            }
+        };
+        let color_range = match picture.color_range() {
+            rav1d::rust_api::pixel::YUVRange::Full => AVCOL_RANGE_JPEG,
+            rav1d::rust_api::pixel::YUVRange::Limited => AVCOL_RANGE_MPEG,
+        };
+        Ok(VideoFrame {
+            frame: ptr::null_mut(),
+            rav1d_width: i32::try_from(picture.width()).unwrap_or(0),
+            rav1d_height: i32::try_from(picture.height()).unwrap_or(0),
+            rav1d_format: format,
+            rav1d_pts: picture.timestamp().unwrap_or(AV_NOPTS_VALUE),
+            rav1d_colorspace: picture.matrix_coefficients() as c_int,
+            rav1d_color_range: color_range,
+            rav1d: Some(picture),
+            geometry: self.geometry,
+        })
+    }
+
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
+        if self.rav1d.is_some() {
+            let decoder = self.rav1d.as_mut().expect("rav1d session");
+            return match decoder.get_picture() {
+                Ok(picture) => Ok(Some(self.rav1d_frame(picture)?)),
+                Err(rav1d::Rav1dError::TryAgain) => Ok(None),
+                Err(error) => Err(format!("rav1d receive failed: {error}")),
+            };
+        }
         // SAFETY: a fresh frame receives the decoded output.
         let frame = unsafe { av_frame_alloc() };
         if frame.is_null() {
@@ -784,10 +948,13 @@ impl VideoSession {
                 geometry.rotation = value;
             }
         }
-        Ok(Some(VideoFrame { frame, geometry }))
+        Ok(Some(VideoFrame::from_av(frame, geometry)))
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
+        if self.rav1d.is_some() {
+            return Ok(());
+        }
         // SAFETY: a NULL packet drains the decoder.
         let status = unsafe { avcodec_send_packet(self.context, ptr::null()) };
         if status < 0 && status != AVERROR_EOF {
@@ -797,6 +964,13 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) {
+        if let Some(decoder) = &mut self.rav1d {
+            if let Ok(fresh) = rav1d_decoder() {
+                *decoder = fresh;
+            }
+            self.rav1d_pending = None;
+            return;
+        }
         // SAFETY: the context is live.
         unsafe { avcodec_flush_buffers(self.context) };
     }
@@ -865,11 +1039,13 @@ pub enum PumpResult {
 
 impl Drop for VideoSession {
     fn drop(&mut self) {
-        // SAFETY: the context was opened here; free_context releases the
-        // hardware device reference lavc owns.
-        unsafe {
-            let mut context = self.context;
-            avcodec_free_context(&mut context);
+        if !self.context.is_null() {
+            // SAFETY: the context was opened here; free_context releases the
+            // hardware device reference lavc owns.
+            unsafe {
+                let mut context = self.context;
+                avcodec_free_context(&mut context);
+            }
         }
         if !self.wanted.is_null() {
             // SAFETY: the box was created at open and outlives decoding.
@@ -1104,6 +1280,89 @@ mod tests {
             assert!(frame.native_handle().is_none());
         }
         assert!(last_ticks > 0);
+    }
+
+
+    fn trimmed_planes(frame: &VideoFrame) -> Vec<Vec<u8>> {
+        let (width, height) = (frame.width().max(0) as usize, frame.height().max(0) as usize);
+        let (bytes, chroma_width, chroma_height) = match frame.format() {
+            AV_PIX_FMT_YUV420P => (1, (width + 1) / 2, (height + 1) / 2),
+            AV_PIX_FMT_YUV420P10LE => (2, (width + 1) / 2, (height + 1) / 2),
+            _ => panic!("unexpected format {}", frame.format()),
+        };
+        let dims = [(width, height), (chroma_width, chroma_height), (chroma_width, chroma_height)];
+        let mut planes = Vec::new();
+        for (index, (plane_width, plane_height)) in dims.iter().enumerate() {
+            let (data, stride) = frame.plane(index).expect("plane");
+            let mut trimmed = Vec::with_capacity(plane_width * plane_height * bytes);
+            for row in 0..*plane_height {
+                let start = row * stride;
+                trimmed.extend_from_slice(&data[start..start + plane_width * bytes]);
+            }
+            planes.push(trimmed);
+        }
+        planes
+    }
+
+    fn decode_forced(name: &str, allow_rav1d: bool) -> Vec<VideoFrame> {
+        let path = fixture(name);
+        let mut media = MediaSession::open(&path).expect("fixture opens");
+        let info = media
+            .streams()
+            .into_iter()
+            .find(|stream| stream.kind == StreamKind::Video)
+            .expect("video stream");
+        let index = info.index;
+        let geometry = media.video_geometry(index);
+        let mut session = VideoSession::open_decoder_choice(None, index, &info, HwRequest::None, geometry, allow_rav1d)
+            .expect("decoder opens");
+        let mut frames = Vec::new();
+        loop {
+            match media.read_packet() {
+                Ok(packet) => {
+                    if packet.stream_index != index {
+                        continue;
+                    }
+                    let mut sent = session.send_ticks(&packet.data, packet.pts_ticks).expect("send");
+                    while !sent {
+                        match session.receive().expect("receive") {
+                            Some(frame) => frames.push(frame),
+                            None => panic!("decoder stalled"),
+                        }
+                        sent = session.send_ticks(&packet.data, packet.pts_ticks).expect("resend");
+                    }
+                }
+                Err(crate::MediaError::Eof) => {
+                    session.drain().expect("drain");
+                    break;
+                }
+                Err(error) => panic!("read packet: {error}"),
+            }
+            while let Some(frame) = session.receive().expect("harvest") {
+                frames.push(frame);
+            }
+        }
+        while let Some(frame) = session.receive().expect("final harvest") {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    #[test]
+    fn rav1d_matches_dav1d_on_av1_fixture() {
+        let reference = decode_forced("av1.webm", false);
+        let candidate = decode_forced("av1.webm", true);
+        assert!(!reference.is_empty(), "reference frames");
+        assert_eq!(candidate.len(), reference.len(), "frame count");
+        for (got, want) in candidate.iter().zip(reference.iter()) {
+            assert_eq!(got.width(), want.width());
+            assert_eq!(got.height(), want.height());
+            assert_eq!(got.format(), want.format());
+            assert_eq!(got.best_effort_ticks(), want.best_effort_ticks());
+            assert_eq!(got.color_space(), want.color_space());
+            assert_eq!(got.color_range(), want.color_range());
+            assert_eq!(trimmed_planes(got), trimmed_planes(want), "frame planes at ticks {}", want.best_effort_ticks());
+        }
     }
 
     #[test]
