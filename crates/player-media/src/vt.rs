@@ -332,6 +332,39 @@ pub(crate) fn parse_hvcc_extradata(extradata: &[u8]) -> Option<(Vec<Vec<u8>>, us
     Some((vec![vps, sps, pps], nal_len, profile_idc))
 }
 
+pub(crate) fn reorder_depth(extradata: &[u8], hevc: bool) -> usize {
+    const FALLBACK: usize = 16;
+    if hevc {
+        let Some((params, _, _)) = parse_hvcc_extradata(extradata) else {
+            return FALLBACK;
+        };
+        if params.len() < 2 || params[1].len() < 3 {
+            return FALLBACK;
+        }
+        let rbsp = oxideav_h265::nal::strip_emulation_prevention(&params[1][2..]);
+        let Ok(sps) = oxideav_h265::sps::SeqParameterSet::parse(&rbsp) else {
+            return FALLBACK;
+        };
+        if sps.sub_layer_ordering_info.is_empty() {
+            return FALLBACK;
+        }
+        let idx = usize::from(sps.max_sub_layers_minus1).min(sps.sub_layer_ordering_info.len() - 1);
+        return (sps.sub_layer_ordering_info[idx].max_num_reorder_pics as usize).min(FALLBACK);
+    }
+    let Some((sps_nal, _, _, _)) = parse_avcc_extradata(extradata) else {
+        return FALLBACK;
+    };
+    let Ok(nal) = oxideav_h264::nal::parse_nal_unit(&sps_nal) else {
+        return FALLBACK;
+    };
+    let Ok(sps) = oxideav_h264::sps::Sps::parse(&nal.rbsp) else {
+        return FALLBACK;
+    };
+    sps.vui
+        .and_then(|vui| vui.bitstream_restriction)
+        .map_or(FALLBACK, |restriction| (restriction.max_num_reorder_frames as usize).min(FALLBACK))
+}
+
 impl VtDecoder {
     pub(crate) fn new_hevc(extradata: &[u8], ten_bit: bool) -> Result<Self, String> {
         let (params, nal_len, _profile) =

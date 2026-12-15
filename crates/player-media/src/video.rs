@@ -738,6 +738,7 @@ struct VtState {
     ten_bit: bool,
     hevc: bool,
     reorder: std::collections::BTreeMap<(i64, u64), crate::vt::VtOutput>,
+    reorder_depth: usize,
     ready: std::collections::VecDeque<VideoFrame>,
     drained: bool,
     seq: u64,
@@ -1126,7 +1127,7 @@ impl VideoSession {
                         stream_index,
                         context: ptr::null_mut(),
                         wanted: ptr::null_mut(),
-                        decoder: Decoder::Vt(VtState { decoder: Some(decoder), extradata: info.extradata.clone(), ten_bit, hevc: is_hevc, reorder: std::collections::BTreeMap::new(), ready: std::collections::VecDeque::new(), drained: false, seq: 0 }),
+                        decoder: Decoder::Vt(VtState { decoder: Some(decoder), extradata: info.extradata.clone(), ten_bit, hevc: is_hevc, reorder: std::collections::BTreeMap::new(), reorder_depth: crate::vt::reorder_depth(&info.extradata, is_hevc), ready: std::collections::VecDeque::new(), drained: false, seq: 0 }),
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
                         time_base: info.time_base,
@@ -1820,7 +1821,7 @@ impl VideoSession {
         loop {
             let output = {
                 let Decoder::Vt(state) = &mut self.decoder else { return Ok(()) };
-                if state.reorder.is_empty() || !(flush_all || state.drained || state.reorder.len() > 16) {
+                if state.reorder.is_empty() || !(flush_all || state.drained || state.reorder.len() > state.reorder_depth) {
                     break;
                 }
                 let Some((&key, _)) = state.reorder.iter().next() else { break };
@@ -2903,6 +2904,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vt_reorder_depth_derives_from_stream_sps() {
+        for (name, hevc) in [("h264.mp4", false), ("hevc.mkv", true)] {
+            let path = fixture(name);
+            let mut session = MediaSession::open(&path).expect("fixture opens");
+            let info = session
+                .streams()
+                .into_iter()
+                .find(|stream| stream.kind == StreamKind::Video)
+                .expect("video stream");
+            let depth = crate::vt::reorder_depth(&info.extradata, hevc);
+            assert!(depth < 16, "{name} reorder depth derived from SPS (got {depth})");
+        }
+        assert_eq!(crate::vt::reorder_depth(&[0u8; 4], false), 16, "malformed avcC falls back");
+        assert_eq!(crate::vt::reorder_depth(&[0u8; 4], true), 16, "malformed hvcC falls back");
     }
 
     #[test]
