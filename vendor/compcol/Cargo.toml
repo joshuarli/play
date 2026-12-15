@@ -24,7 +24,7 @@ features = ["all"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["alloc", "rle", "deflate", "zlib", "gzip", "factory"]
+default = ["alloc", "deflate", "zlib"]
 # Convenience meta-feature: every algorithm compiled in; useful in downstream
 # Cargo.toml entries (`features = ["all"]`) instead of a 20-item list. Not
 # `embed`, which is a mode rather than an algorithm: `--all-features` turns
