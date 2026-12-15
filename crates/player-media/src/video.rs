@@ -190,13 +190,13 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 pub type IoSurfacePlanes = (*mut c_void, i32, [(i32, i32); 2]);
 
-pub struct Vp9Planes {
+pub struct OwnedPlanes {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
 }
 
-fn vp9_plane_dims(format: c_int, width: i32, height: i32, index: usize) -> Option<(usize, usize)> {
+fn owned_plane_dims(format: c_int, width: i32, height: i32, index: usize) -> Option<(usize, usize)> {
     let (width, height) = (width.max(0) as usize, height.max(0) as usize);
     let bytes = match format {
         AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV444P | AV_PIX_FMT_GRAY8 => 1,
@@ -218,7 +218,7 @@ fn vp9_plane_dims(format: c_int, width: i32, height: i32, index: usize) -> Optio
 pub struct VideoFrame {
     frame: *mut AvFrame,
     rav1d: Option<rav1d::rust_api::Picture>,
-    vp9: Option<Vp9Planes>,
+    owned_planes: Option<OwnedPlanes>,
     owned_width: i32,
     owned_height: i32,
     owned_format: c_int,
@@ -233,7 +233,7 @@ impl VideoFrame {
         Self {
             frame,
             rav1d: None,
-            vp9: None,
+            owned_planes: None,
             owned_width: 0,
             owned_height: 0,
             owned_format: 0,
@@ -258,7 +258,7 @@ impl VideoFrame {
     pub fn geometry(&self) -> VideoGeometry { self.geometry }
 
     pub fn width(&self) -> i32 {
-        if self.rav1d.is_some() || self.vp9.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() {
             return self.owned_width;
         }
         // SAFETY: the frame is live.
@@ -266,7 +266,7 @@ impl VideoFrame {
     }
 
     pub fn height(&self) -> i32 {
-        if self.rav1d.is_some() || self.vp9.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() {
             return self.owned_height;
         }
         // SAFETY: the frame is live.
@@ -274,7 +274,7 @@ impl VideoFrame {
     }
 
     pub fn format(&self) -> c_int {
-        if self.rav1d.is_some() || self.vp9.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() {
             return self.owned_format;
         }
         // SAFETY: the frame is live.
@@ -287,7 +287,7 @@ impl VideoFrame {
     }
 
     pub fn best_effort_ticks(&self) -> i64 {
-        if self.rav1d.is_some() || self.vp9.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() {
             return self.owned_pts;
         }
         // SAFETY: the frame is live.
@@ -295,7 +295,7 @@ impl VideoFrame {
     }
 
     pub fn pts_ticks(&self) -> i64 {
-        if self.rav1d.is_some() || self.vp9.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() {
             return self.owned_pts;
         }
         // SAFETY: the frame is live.
@@ -303,7 +303,7 @@ impl VideoFrame {
     }
 
     pub fn color_space(&self) -> c_int {
-        if self.rav1d.is_some() || self.vp9.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() {
             return self.owned_colorspace;
         }
         // SAFETY: the frame is live.
@@ -311,7 +311,7 @@ impl VideoFrame {
     }
 
     pub fn color_range(&self) -> c_int {
-        if self.rav1d.is_some() || self.vp9.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() {
             return self.owned_color_range;
         }
         // SAFETY: the frame is live.
@@ -319,8 +319,8 @@ impl VideoFrame {
     }
 
     pub fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
-        if let Some(planes) = &self.vp9 {
-            let (row_bytes, rows) = vp9_plane_dims(self.owned_format, self.owned_width, self.owned_height, index)?;
+        if let Some(planes) = &self.owned_planes {
+            let (row_bytes, rows) = owned_plane_dims(self.owned_format, self.owned_width, self.owned_height, index)?;
             if row_bytes == 0 {
                 return None;
             }
@@ -571,7 +571,7 @@ impl std::fmt::Debug for VideoFrame {
 
 impl Drop for VideoFrame {
     fn drop(&mut self) {
-        if self.rav1d.is_some() || self.vp9.is_some() {
+        if self.rav1d.is_some() || self.owned_planes.is_some() {
             return;
         }
         // SAFETY: the frame is owned here.
@@ -591,9 +591,17 @@ pub struct VideoSession {
     rav1d: Option<rav1d::rust_api::Decoder>,
     rav1d_pending: Option<(Vec<u8>, Option<i64>)>,
     vp9: Option<oxideav_vp9::Vp9SequenceDecoder>,
+    h264: Option<oxideav_h264::h264_decoder::H264CodecDecoder>,
+    h264_extradata: Vec<u8>,
+    hevc: Option<oxideav_h265::sequence::SequenceDecoder>,
+    hevc_params: Vec<u8>,
+    hevc_nal_len: usize,
+    hevc_buffer: std::collections::BTreeMap<(u32, i32), oxideav_h265::sequence::DecodedFrame>,
+    hevc_pts: Vec<i64>,
+    hevc_ready: std::collections::VecDeque<VideoFrame>,
     vp9_ready: std::collections::VecDeque<(oxideav_vp9::Vp9DecodedFrame, Option<i64>)>,
-    vp9_colorspace: c_int,
-    vp9_color_range: c_int,
+    native_colorspace: c_int,
+    native_color_range: c_int,
     time_base: (i32, i32),
     geometry: VideoGeometry,
 }
@@ -614,6 +622,73 @@ fn vp9_format(decoded: &oxideav_vp9::Vp9DecodedFrame) -> Result<c_int, String> {
         (10, false, false) => Ok(AV_PIX_FMT_YUV444P10LE),
         (bits, sx, sy) => Err(format!("unsupported VP9 pixel format depth {bits} subsampling {sx}/{sy}")),
     }
+}
+
+fn hevc_hvcc_params(extradata: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if extradata.len() < 23 {
+        return None;
+    }
+    let nal_len = (usize::from(extradata[21] & 0x03)) + 1;
+    let arrays = usize::from(extradata[22]);
+    let mut pos = 23usize;
+    let mut params = Vec::new();
+    for _ in 0..arrays {
+        if pos + 3 > extradata.len() {
+            return None;
+        }
+        let count = usize::from(u16::from_be_bytes([extradata[pos + 1], extradata[pos + 2]]));
+        pos += 3;
+        for _ in 0..count {
+            if pos + 2 > extradata.len() {
+                return None;
+            }
+            let len = usize::from(u16::from_be_bytes([extradata[pos], extradata[pos + 1]]));
+            pos += 2;
+            if pos + len > extradata.len() {
+                return None;
+            }
+            params.extend_from_slice(&[0, 0, 0, 1]);
+            params.extend_from_slice(&extradata[pos..pos + len]);
+            pos += len;
+        }
+    }
+    if params.is_empty() {
+        None
+    } else {
+        Some((params, nal_len))
+    }
+}
+
+fn hevc_annexb(data: &[u8], nal_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 16);
+    let mut pos = 0usize;
+    while pos + nal_len <= data.len() {
+        let len = match nal_len {
+            1 => usize::from(data[pos]),
+            2 => usize::from(u16::from_be_bytes([data[pos], data[pos + 1]])),
+            _ => u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize,
+        };
+        pos += nal_len;
+        if len == 0 || pos + len > data.len() {
+            break;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&data[pos..pos + len]);
+        pos += len;
+    }
+    out
+}
+
+fn h264_decoder(extradata: &[u8]) -> Result<oxideav_h264::h264_decoder::H264CodecDecoder, String> {
+    use oxideav_h264::oxideav_core::CodecId;
+    let mut decoder = oxideav_h264::h264_decoder::H264CodecDecoder::new(CodecId::new("h264"));
+    decoder.set_threads(thread_count() as usize);
+    if !extradata.is_empty() {
+        decoder
+            .consume_extradata(extradata)
+            .map_err(|error| format!("h264 extradata priming failed: {error}"))?;
+    }
+    Ok(decoder)
 }
 
 fn rav1d_decoder() -> Result<rav1d::rust_api::Decoder, String> {
@@ -728,6 +803,62 @@ impl VideoSession {
         geometry: VideoGeometry,
         allow_rav1d: bool,
     ) -> Result<Self, String> {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "hevc" && !info.attached
+            && let Some((params, nal_len)) = hevc_hvcc_params(&info.extradata)
+        {
+            let mut decoder = oxideav_h265::sequence::SequenceDecoder::new();
+            decoder.set_threads(thread_count() as usize);
+            if decoder.push_annexb(&params).is_ok() {
+                return Ok(VideoSession {
+                    session,
+                    stream_index,
+                    context: ptr::null_mut(),
+                    wanted: ptr::null_mut(),
+                    rav1d: None,
+                    rav1d_pending: None,
+                    vp9: None,
+                    h264: None,
+                    h264_extradata: Vec::new(),
+                    hevc: Some(decoder),
+                    hevc_params: params,
+                    hevc_nal_len: nal_len,
+                    hevc_buffer: std::collections::BTreeMap::new(),
+                    hevc_pts: Vec::new(),
+                    hevc_ready: std::collections::VecDeque::new(),
+                    vp9_ready: std::collections::VecDeque::new(),
+                    native_colorspace: info.color_space,
+                    native_color_range: info.color_range,
+                    time_base: info.time_base,
+                    geometry,
+                });
+            }
+        }
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "h264" && !info.attached
+            && let Ok(decoder) = h264_decoder(&info.extradata)
+        {
+            return Ok(VideoSession {
+                session,
+                stream_index,
+                context: ptr::null_mut(),
+                wanted: ptr::null_mut(),
+                rav1d: None,
+                rav1d_pending: None,
+                vp9: None,
+                h264: Some(decoder),
+                h264_extradata: info.extradata.clone(),
+                hevc: None,
+                hevc_params: Vec::new(),
+                hevc_nal_len: 4,
+                hevc_buffer: std::collections::BTreeMap::new(),
+                hevc_pts: Vec::new(),
+                hevc_ready: std::collections::VecDeque::new(),
+                vp9_ready: std::collections::VecDeque::new(),
+                native_colorspace: info.color_space,
+                native_color_range: info.color_range,
+                time_base: info.time_base,
+                geometry,
+            });
+        }
         if allow_rav1d && hw == HwRequest::None && info.codec_name == "vp9" && !info.attached {
             return Ok(VideoSession {
                 session,
@@ -737,9 +868,17 @@ impl VideoSession {
                 rav1d: None,
                 rav1d_pending: None,
                 vp9: Some(oxideav_vp9::Vp9SequenceDecoder::new()),
+                h264: None,
+                h264_extradata: Vec::new(),
+                hevc: None,
+                hevc_params: Vec::new(),
+                hevc_nal_len: 4,
+                hevc_buffer: std::collections::BTreeMap::new(),
+                hevc_pts: Vec::new(),
+                hevc_ready: std::collections::VecDeque::new(),
                 vp9_ready: std::collections::VecDeque::new(),
-                vp9_colorspace: info.color_space,
-                vp9_color_range: info.color_range,
+                native_colorspace: info.color_space,
+                native_color_range: info.color_range,
                 time_base: info.time_base,
                 geometry,
             });
@@ -753,9 +892,17 @@ impl VideoSession {
                 rav1d: Some(rav1d_decoder()?),
                 rav1d_pending: None,
                 vp9: None,
+                h264: None,
+                h264_extradata: Vec::new(),
+                hevc: None,
+                hevc_params: Vec::new(),
+                hevc_nal_len: 4,
+                hevc_buffer: std::collections::BTreeMap::new(),
+                hevc_pts: Vec::new(),
+                hevc_ready: std::collections::VecDeque::new(),
                 vp9_ready: std::collections::VecDeque::new(),
-                vp9_colorspace: 0,
-                vp9_color_range: 0,
+                native_colorspace: 0,
+                native_color_range: 0,
                 time_base: info.time_base,
                 geometry,
             });
@@ -797,9 +944,17 @@ impl VideoSession {
             rav1d: None,
             rav1d_pending: None,
             vp9: None,
+            h264: None,
+            h264_extradata: Vec::new(),
+            hevc: None,
+            hevc_params: Vec::new(),
+            hevc_nal_len: 4,
+            hevc_buffer: std::collections::BTreeMap::new(),
+            hevc_pts: Vec::new(),
+            hevc_ready: std::collections::VecDeque::new(),
             vp9_ready: std::collections::VecDeque::new(),
-            vp9_colorspace: 0,
-            vp9_color_range: 0,
+            native_colorspace: 0,
+            native_color_range: 0,
             time_base: info.time_base,
             geometry,
         })
@@ -865,7 +1020,7 @@ impl VideoSession {
     }
 
     pub fn negotiated_format(&self) -> c_int {
-        if self.rav1d.is_some() || self.vp9.is_some() {
+        if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() {
             return AV_PIX_FMT_NONE;
         }
         // SAFETY: the context is live.
@@ -894,7 +1049,115 @@ impl VideoSession {
         self.send_ticks(data, ticks)
     }
 
+    fn hevc_frame(&self, decoded: oxideav_h265::sequence::DecodedFrame, pts_ticks: Option<i64>) -> Result<VideoFrame, String> {
+        use oxideav_h265::picture::Plane;
+        let picture = decoded.output_picture();
+        let bit_depth = picture.bit_depth(Plane::Luma);
+        let format = match (picture.chroma_array_type(), bit_depth) {
+            (1, 8) => AV_PIX_FMT_YUV420P,
+            (1, 10) => AV_PIX_FMT_YUV420P10LE,
+            (2, 8) => AV_PIX_FMT_YUV422P,
+            (2, 10) => AV_PIX_FMT_YUV422P10LE,
+            (3, 8) => AV_PIX_FMT_YUV444P,
+            (3, 10) => AV_PIX_FMT_YUV444P10LE,
+            (0, 8) => AV_PIX_FMT_GRAY8,
+            (chroma, bits) => return Err(format!("unsupported HEVC pixel format chroma {chroma} bits {bits}")),
+        };
+        let pack = |plane: Plane| -> Vec<u8> {
+            let (width, height) = picture.plane_dims(plane);
+            let mut packed = Vec::with_capacity(width * height * if bit_depth == 8 { 1 } else { 2 });
+            for y in 0..height {
+                for sample in picture.row(plane, y) {
+                    if bit_depth == 8 {
+                        packed.push((*sample).min(255) as u8);
+                    } else {
+                        packed.extend_from_slice(&sample.to_le_bytes());
+                    }
+                }
+            }
+            packed
+        };
+        Ok(VideoFrame {
+            frame: ptr::null_mut(),
+            rav1d: None,
+            owned_planes: Some(OwnedPlanes {
+                y: pack(Plane::Luma),
+                u: pack(Plane::Cb),
+                v: pack(Plane::Cr),
+            }),
+            owned_width: i32::try_from(picture.width_luma()).unwrap_or(0),
+            owned_height: i32::try_from(picture.height_luma()).unwrap_or(0),
+            owned_format: format,
+            owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
+            owned_colorspace: self.native_colorspace,
+            owned_color_range: self.native_color_range,
+            geometry: self.geometry,
+        })
+    }
+
+    fn hevc_emit_ready(&mut self) -> Result<(), String> {
+        while let Some((&key, _)) = self.hevc_buffer.iter().next() {
+            let depth = self
+                .hevc
+                .as_ref()
+                .and_then(|decoder| decoder.max_num_reorder_pics())
+                .map_or(0, |depth| depth as usize);
+            let drained_all = self.hevc_buffer.len() <= depth;
+            if drained_all && !self.hevc_pts.is_empty() {
+                // keep buffering until the reorder window is exceeded or drain
+                break;
+            }
+            let Some(frame) = self.hevc_buffer.remove(&key) else { break };
+            let pts = match self.hevc_pts.iter().min().copied() {
+                Some(smallest) => {
+                    self.hevc_pts.retain(|&value| value != smallest);
+                    Some(smallest)
+                }
+                None => None,
+            };
+            let converted = self.hevc_frame(frame, pts)?;
+            self.hevc_ready.push_back(converted);
+        }
+        Ok(())
+    }
+
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
+        if self.hevc.is_some() {
+            if let Some(pts) = pts_ticks {
+                let at = self.hevc_pts.partition_point(|&value| value < pts);
+                self.hevc_pts.insert(at, pts);
+            }
+            let annexb = hevc_annexb(data, self.hevc_nal_len);
+            let taken = {
+                let Some(decoder) = self.hevc.as_mut() else {
+                    return Err("hevc session missing decoder".to_string());
+                };
+                decoder
+                    .push_annexb(&annexb)
+                    .map_err(|error| format!("hevc decode failed: {error}"))?;
+                decoder.take_decoded()
+            };
+            for frame in taken.into_iter().filter(|frame| frame.output) {
+                self.hevc_buffer.insert((frame.cvs_index, frame.poc), frame);
+            }
+            self.hevc_emit_ready()?;
+            return Ok(true);
+        }
+        if self.h264.is_some() {
+            use oxideav_h264::oxideav_core::{Decoder as _, Packet, TimeBase};
+            let time_base = TimeBase::new(i64::from(self.time_base.0), i64::from(self.time_base.1));
+            let mut packet = Packet::new(0, time_base, data.to_vec());
+            packet.pts = pts_ticks;
+            packet.dts = pts_ticks;
+            let Some(decoder) = self.h264.as_mut() else {
+                return Err("h264 session missing decoder".to_string());
+            };
+            return match decoder.send_packet(&packet) {
+                Ok(()) => Ok(true),
+                Err(error) if error.is_starved() || error.is_need_more() => Ok(false),
+                Err(error) => Err(format!("h264 send failed: {error}")),
+            };
+        }
         if self.vp9.is_some() {
             for part in oxideav_vp9::split_superframe(data) {
                 let Some(decoder) = self.vp9.as_mut() else {
@@ -998,7 +1261,7 @@ impl VideoSession {
         };
         Ok(VideoFrame {
             frame: ptr::null_mut(),
-            vp9: None,
+            owned_planes: None,
             owned_width: i32::try_from(picture.width()).unwrap_or(0),
             owned_height: i32::try_from(picture.height()).unwrap_or(0),
             owned_format: format,
@@ -1026,7 +1289,7 @@ impl VideoSession {
         Ok(VideoFrame {
             frame: ptr::null_mut(),
             rav1d: None,
-            vp9: Some(Vp9Planes {
+            owned_planes: Some(OwnedPlanes {
                 y: pack(&decoded.y),
                 u: pack(&decoded.u),
                 v: pack(&decoded.v),
@@ -1035,13 +1298,81 @@ impl VideoSession {
             owned_height: i32::try_from(decoded.height).unwrap_or(0),
             owned_format: format,
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
-            owned_colorspace: self.vp9_colorspace,
-            owned_color_range: self.vp9_color_range,
+            owned_colorspace: self.native_colorspace,
+            owned_color_range: self.native_color_range,
+            geometry: self.geometry,
+        })
+    }
+
+    fn h264_frame(&self, frame: oxideav_h264::oxideav_core::VideoFrame) -> Result<VideoFrame, String> {
+        let Some(decoder) = self.h264.as_ref() else {
+            return Err("h264 session missing decoder".to_string());
+        };
+        let sps = decoder.active_sps().ok_or("h264 frame without active SPS")?;
+        let (width, height) = sps.cropped_dimensions();
+        let bit_depth = sps.bit_depth_luma_minus8 + 8;
+        let format = match (sps.chroma_format_idc, bit_depth) {
+            (1, 8) => AV_PIX_FMT_YUV420P,
+            (1, 10) => AV_PIX_FMT_YUV420P10LE,
+            (2, 8) => AV_PIX_FMT_YUV422P,
+            (2, 10) => AV_PIX_FMT_YUV422P10LE,
+            (3, 8) => AV_PIX_FMT_YUV444P,
+            (3, 10) => AV_PIX_FMT_YUV444P10LE,
+            (0, 8) => AV_PIX_FMT_GRAY8,
+            (chroma, bits) => return Err(format!("unsupported H.264 pixel format chroma {chroma} bits {bits}")),
+        };
+        let width = i32::try_from(width).unwrap_or(0);
+        let height = i32::try_from(height).unwrap_or(0);
+        let mut packed = [Vec::new(), Vec::new(), Vec::new()];
+        for (index, plane) in frame.image_planes().iter().enumerate() {
+            let Some(slot) = packed.get_mut(index) else { break };
+            let (row_bytes, rows) = owned_plane_dims(format, width, height, index)
+                .ok_or("unsupported H.264 plane shape")?;
+            if plane.stride == row_bytes {
+                slot.extend_from_slice(&plane.data[..row_bytes.saturating_mul(rows).min(plane.data.len())]);
+            } else {
+                for row in 0..rows {
+                    let start = row * plane.stride;
+                    slot.extend_from_slice(&plane.data[start..start + row_bytes]);
+                }
+            }
+        }
+        Ok(VideoFrame {
+            frame: ptr::null_mut(),
+            rav1d: None,
+            owned_planes: Some(OwnedPlanes {
+                y: packed[0].clone(),
+                u: packed[1].clone(),
+                v: packed[2].clone(),
+            }),
+            owned_width: width,
+            owned_height: height,
+            owned_format: format,
+            owned_pts: frame.pts.unwrap_or(AV_NOPTS_VALUE),
+            owned_colorspace: self.native_colorspace,
+            owned_color_range: self.native_color_range,
             geometry: self.geometry,
         })
     }
 
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
+        if self.hevc.is_some() {
+            return Ok(self.hevc_ready.pop_front());
+        }
+        if self.h264.is_some() {
+            use oxideav_h264::oxideav_core::{Decoder as _, Frame};
+            loop {
+                let Some(decoder) = self.h264.as_mut() else {
+                    return Err("h264 session missing decoder".to_string());
+                };
+                return match decoder.receive_frame() {
+                    Ok(Frame::Video(frame)) => Ok(Some(self.h264_frame(frame)?)),
+                    Ok(_) => continue,
+                    Err(error) if error.is_eof() || error.is_starved() || error.is_need_more() => Ok(None),
+                    Err(error) => Err(format!("h264 receive failed: {error}")),
+                };
+            }
+        }
         if self.vp9.is_some() {
             return match self.vp9_ready.pop_front() {
                 Some((decoded, pts_ticks)) => Ok(Some(self.vp9_frame(decoded, pts_ticks)?)),
@@ -1098,6 +1429,35 @@ impl VideoSession {
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
+        if self.hevc.is_some() {
+            let taken = {
+                let Some(decoder) = self.hevc.as_mut() else {
+                    return Err("hevc session missing decoder".to_string());
+                };
+                decoder.flush().map_err(|error| format!("hevc drain failed: {error}"))?;
+                decoder.take_decoded()
+            };
+            for frame in taken.into_iter().filter(|frame| frame.output) {
+                self.hevc_buffer.insert((frame.cvs_index, frame.poc), frame);
+            }
+            while let Some((&key, _)) = self.hevc_buffer.iter().next() {
+                let Some(frame) = self.hevc_buffer.remove(&key) else { break };
+                let pts = match self.hevc_pts.iter().min().copied() {
+                    Some(smallest) => {
+                        self.hevc_pts.retain(|&value| value != smallest);
+                        Some(smallest)
+                    }
+                    None => None,
+                };
+                let converted = self.hevc_frame(frame, pts)?;
+                self.hevc_ready.push_back(converted);
+            }
+            return Ok(());
+        }
+        if let Some(decoder) = &mut self.h264 {
+            use oxideav_h264::oxideav_core::Decoder as _;
+            return decoder.flush().map_err(|error| format!("h264 drain failed: {error}"));
+        }
         if self.vp9.is_some() {
             return Ok(());
         }
@@ -1113,6 +1473,23 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) {
+        if self.hevc.is_some() {
+            let mut decoder = oxideav_h265::sequence::SequenceDecoder::new();
+            decoder.set_threads(thread_count() as usize);
+            if decoder.push_annexb(&self.hevc_params.clone()).is_ok() {
+                self.hevc = Some(decoder);
+            }
+            self.hevc_buffer.clear();
+            self.hevc_pts.clear();
+            self.hevc_ready.clear();
+            return;
+        }
+        if self.h264.is_some() {
+            if let Ok(fresh) = h264_decoder(&self.h264_extradata.clone()) {
+                self.h264 = Some(fresh);
+            }
+            return;
+        }
         if self.vp9.is_some() {
             self.vp9 = Some(oxideav_vp9::Vp9SequenceDecoder::new());
             self.vp9_ready.clear();
@@ -1524,6 +1901,38 @@ mod tests {
     fn vp9_matches_libvpx_on_vp9_fixture() {
         let reference = decode_forced("vp9.webm", false);
         let candidate = decode_forced("vp9.webm", true);
+        assert!(!reference.is_empty(), "reference frames");
+        assert_eq!(candidate.len(), reference.len(), "frame count");
+        for (got, want) in candidate.iter().zip(reference.iter()) {
+            assert_eq!(got.width(), want.width());
+            assert_eq!(got.height(), want.height());
+            assert_eq!(got.format(), want.format());
+            assert_eq!(got.best_effort_ticks(), want.best_effort_ticks());
+            assert_eq!(trimmed_planes(got), trimmed_planes(want), "frame planes at ticks {}", want.best_effort_ticks());
+        }
+    }
+
+
+    #[test]
+    fn h264_matches_libavcodec_on_h264_fixture() {
+        let reference = decode_forced("h264.mp4", false);
+        let candidate = decode_forced("h264.mp4", true);
+        assert!(!reference.is_empty(), "reference frames");
+        assert_eq!(candidate.len(), reference.len(), "frame count");
+        for (got, want) in candidate.iter().zip(reference.iter()) {
+            assert_eq!(got.width(), want.width());
+            assert_eq!(got.height(), want.height());
+            assert_eq!(got.format(), want.format());
+            assert_eq!(got.best_effort_ticks(), want.best_effort_ticks());
+            assert_eq!(trimmed_planes(got), trimmed_planes(want), "frame planes at ticks {}", want.best_effort_ticks());
+        }
+    }
+
+
+    #[test]
+    fn hevc_matches_libavcodec_on_hevc_fixture() {
+        let reference = decode_forced("hevc.mkv", false);
+        let candidate = decode_forced("hevc.mkv", true);
         assert!(!reference.is_empty(), "reference frames");
         assert_eq!(candidate.len(), reference.len(), "frame count");
         for (got, want) in candidate.iter().zip(reference.iter()) {

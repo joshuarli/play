@@ -13,6 +13,8 @@ oxideav-avi = { path = "../../vendor/oxideav-avi" }
 oxideav-core = { path = "../../vendor/oxideav-core" }
 rav1d = { path = "../../vendor/rav1d" }
 oxideav-vp9 = { path = "../../vendor/oxideav-vp9" }
+oxideav-h264 = { path = "../../vendor/oxideav-h264" }
+oxideav-h265 = { path = "../../vendor/oxideav-h265" }
 
 [build-dependencies]
 player-build = { path = "../player-build" }
