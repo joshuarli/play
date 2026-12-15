@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 73
+Next: 74
 
 # Backlog
 
@@ -243,6 +243,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** Rebase it onto main, rerun `make test`, and land the commits that still apply. The macOS gates stay pending until a macOS host is available. Delete the branch when done.
 - **Fix with:** none
 - **Effort:** M
+
+### PLAY-73 · P3 · Decide direct-PCM device selection and exclusive access
+
+- **Area:** Linux audio
+- **Where:** `crates/player-audio/src/backend_alsa.rs` (automatic device loop), [Linux audio](docs/linux.md)
+- **Problem:** The direct PCM backend opens playback nodes non-blocking, so a busy device returns EBUSY at once. The automatic loop treats that like an incompatible device and moves on, reporting only the last error. When PipeWire holds `pcmC0D0p`, Play silently plays to another output such as HDMI `pcmC0D3p`. The backend also needs exclusive hardware access and bypasses dmix and PipeWire. Devices that take only 24-bit packed samples, or support neither the source rate nor 48 kHz, now fail where libasound converted. Found in the independent review of #58.
+- **Recommendation:** Owner decision. Either fail with a clear "device busy" error naming the node, or keep falling through but report which device was chosen and why the preferred one was skipped. Decide whether shared-server output is a non-goal on Laputa, and whether to support S24_3LE.
+- **Fix with:** none
+- **Effort:** S
 
 ## P4
 
