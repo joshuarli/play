@@ -190,15 +190,41 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 pub type IoSurfacePlanes = (*mut c_void, i32, [(i32, i32); 2]);
 
+pub struct Vp9Planes {
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+fn vp9_plane_dims(format: c_int, width: i32, height: i32, index: usize) -> Option<(usize, usize)> {
+    let (width, height) = (width.max(0) as usize, height.max(0) as usize);
+    let bytes = match format {
+        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV444P | AV_PIX_FMT_GRAY8 => 1,
+        AV_PIX_FMT_YUV420P10LE | AV_PIX_FMT_YUV422P10LE | AV_PIX_FMT_YUV444P10LE => 2,
+        _ => return None,
+    };
+    let (chroma_width, chroma_height) = match format {
+        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV420P10LE => ((width + 1) / 2, (height + 1) / 2),
+        AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV422P10LE => ((width + 1) / 2, height),
+        _ => (width, height),
+    };
+    match index {
+        0 => Some((width * bytes, height)),
+        1 | 2 => Some((chroma_width * bytes, chroma_height)),
+        _ => None,
+    }
+}
+
 pub struct VideoFrame {
     frame: *mut AvFrame,
     rav1d: Option<rav1d::rust_api::Picture>,
-    rav1d_width: i32,
-    rav1d_height: i32,
-    rav1d_format: c_int,
-    rav1d_pts: i64,
-    rav1d_colorspace: c_int,
-    rav1d_color_range: c_int,
+    vp9: Option<Vp9Planes>,
+    owned_width: i32,
+    owned_height: i32,
+    owned_format: c_int,
+    owned_pts: i64,
+    owned_colorspace: c_int,
+    owned_color_range: c_int,
     geometry: VideoGeometry,
 }
 
@@ -207,12 +233,13 @@ impl VideoFrame {
         Self {
             frame,
             rav1d: None,
-            rav1d_width: 0,
-            rav1d_height: 0,
-            rav1d_format: 0,
-            rav1d_pts: 0,
-            rav1d_colorspace: 0,
-            rav1d_color_range: 0,
+            vp9: None,
+            owned_width: 0,
+            owned_height: 0,
+            owned_format: 0,
+            owned_pts: 0,
+            owned_colorspace: 0,
+            owned_color_range: 0,
             geometry,
         }
     }
@@ -231,24 +258,24 @@ impl VideoFrame {
     pub fn geometry(&self) -> VideoGeometry { self.geometry }
 
     pub fn width(&self) -> i32 {
-        if self.rav1d.is_some() {
-            return self.rav1d_width;
+        if self.rav1d.is_some() || self.vp9.is_some() {
+            return self.owned_width;
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).width }
     }
 
     pub fn height(&self) -> i32 {
-        if self.rav1d.is_some() {
-            return self.rav1d_height;
+        if self.rav1d.is_some() || self.vp9.is_some() {
+            return self.owned_height;
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).height }
     }
 
     pub fn format(&self) -> c_int {
-        if self.rav1d.is_some() {
-            return self.rav1d_format;
+        if self.rav1d.is_some() || self.vp9.is_some() {
+            return self.owned_format;
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).format }
@@ -260,38 +287,52 @@ impl VideoFrame {
     }
 
     pub fn best_effort_ticks(&self) -> i64 {
-        if self.rav1d.is_some() {
-            return self.rav1d_pts;
+        if self.rav1d.is_some() || self.vp9.is_some() {
+            return self.owned_pts;
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).best_effort_timestamp }
     }
 
     pub fn pts_ticks(&self) -> i64 {
-        if self.rav1d.is_some() {
-            return self.rav1d_pts;
+        if self.rav1d.is_some() || self.vp9.is_some() {
+            return self.owned_pts;
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).pts }
     }
 
     pub fn color_space(&self) -> c_int {
-        if self.rav1d.is_some() {
-            return self.rav1d_colorspace;
+        if self.rav1d.is_some() || self.vp9.is_some() {
+            return self.owned_colorspace;
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).colorspace }
     }
 
     pub fn color_range(&self) -> c_int {
-        if self.rav1d.is_some() {
-            return self.rav1d_color_range;
+        if self.rav1d.is_some() || self.vp9.is_some() {
+            return self.owned_color_range;
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).color_range }
     }
 
     pub fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
+        if let Some(planes) = &self.vp9 {
+            let (row_bytes, rows) = vp9_plane_dims(self.owned_format, self.owned_width, self.owned_height, index)?;
+            if row_bytes == 0 {
+                return None;
+            }
+            let data = match index {
+                0 => &planes.y[..],
+                1 => &planes.u[..],
+                2 => &planes.v[..],
+                _ => return None,
+            };
+            let len = row_bytes.checked_mul(rows)?;
+            return data.get(..len).map(|d| (d, row_bytes));
+        }
         if let Some(picture) = &self.rav1d {
             use rav1d::rust_api::PlanarImageComponent;
             let component = match index {
@@ -530,7 +571,7 @@ impl std::fmt::Debug for VideoFrame {
 
 impl Drop for VideoFrame {
     fn drop(&mut self) {
-        if self.rav1d.is_some() {
+        if self.rav1d.is_some() || self.vp9.is_some() {
             return;
         }
         // SAFETY: the frame is owned here.
@@ -549,8 +590,30 @@ pub struct VideoSession {
     wanted: *mut c_int,
     rav1d: Option<rav1d::rust_api::Decoder>,
     rav1d_pending: Option<(Vec<u8>, Option<i64>)>,
+    vp9: Option<oxideav_vp9::Vp9SequenceDecoder>,
+    vp9_ready: std::collections::VecDeque<(oxideav_vp9::Vp9DecodedFrame, Option<i64>)>,
+    vp9_colorspace: c_int,
+    vp9_color_range: c_int,
     time_base: (i32, i32),
     geometry: VideoGeometry,
+}
+
+fn vp9_format(decoded: &oxideav_vp9::Vp9DecodedFrame) -> Result<c_int, String> {
+    if decoded.u.is_empty() && decoded.v.is_empty() {
+        return match decoded.bit_depth {
+            8 => Ok(AV_PIX_FMT_GRAY8),
+            bits => Err(format!("unsupported VP9 monochrome bit depth {bits}")),
+        };
+    }
+    match (decoded.bit_depth, decoded.subsampling_x, decoded.subsampling_y) {
+        (8, true, true) => Ok(AV_PIX_FMT_YUV420P),
+        (8, true, false) => Ok(AV_PIX_FMT_YUV422P),
+        (8, false, false) => Ok(AV_PIX_FMT_YUV444P),
+        (10, true, true) => Ok(AV_PIX_FMT_YUV420P10LE),
+        (10, true, false) => Ok(AV_PIX_FMT_YUV422P10LE),
+        (10, false, false) => Ok(AV_PIX_FMT_YUV444P10LE),
+        (bits, sx, sy) => Err(format!("unsupported VP9 pixel format depth {bits} subsampling {sx}/{sy}")),
+    }
 }
 
 fn rav1d_decoder() -> Result<rav1d::rust_api::Decoder, String> {
@@ -665,6 +728,22 @@ impl VideoSession {
         geometry: VideoGeometry,
         allow_rav1d: bool,
     ) -> Result<Self, String> {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "vp9" && !info.attached {
+            return Ok(VideoSession {
+                session,
+                stream_index,
+                context: ptr::null_mut(),
+                wanted: ptr::null_mut(),
+                rav1d: None,
+                rav1d_pending: None,
+                vp9: Some(oxideav_vp9::Vp9SequenceDecoder::new()),
+                vp9_ready: std::collections::VecDeque::new(),
+                vp9_colorspace: info.color_space,
+                vp9_color_range: info.color_range,
+                time_base: info.time_base,
+                geometry,
+            });
+        }
         if allow_rav1d && hw == HwRequest::None && info.codec_name == "av1" && !info.attached {
             return Ok(VideoSession {
                 session,
@@ -673,6 +752,10 @@ impl VideoSession {
                 wanted: ptr::null_mut(),
                 rav1d: Some(rav1d_decoder()?),
                 rav1d_pending: None,
+                vp9: None,
+                vp9_ready: std::collections::VecDeque::new(),
+                vp9_colorspace: 0,
+                vp9_color_range: 0,
                 time_base: info.time_base,
                 geometry,
             });
@@ -713,6 +796,10 @@ impl VideoSession {
             wanted,
             rav1d: None,
             rav1d_pending: None,
+            vp9: None,
+            vp9_ready: std::collections::VecDeque::new(),
+            vp9_colorspace: 0,
+            vp9_color_range: 0,
             time_base: info.time_base,
             geometry,
         })
@@ -778,7 +865,7 @@ impl VideoSession {
     }
 
     pub fn negotiated_format(&self) -> c_int {
-        if self.rav1d.is_some() {
+        if self.rav1d.is_some() || self.vp9.is_some() {
             return AV_PIX_FMT_NONE;
         }
         // SAFETY: the context is live.
@@ -808,6 +895,19 @@ impl VideoSession {
     }
 
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
+        if self.vp9.is_some() {
+            for part in oxideav_vp9::split_superframe(data) {
+                let Some(decoder) = self.vp9.as_mut() else {
+                    return Err("vp9 session missing decoder".to_string());
+                };
+                match decoder.push_frame(part) {
+                    Ok(Some(frame)) => self.vp9_ready.push_back((frame, pts_ticks)),
+                    Ok(None) => {}
+                    Err(error) => return Err(format!("vp9 decode failed: {error}")),
+                }
+            }
+            return Ok(true);
+        }
         if self.rav1d.is_some() {
             if self.rav1d_pending.is_some() {
                 let Some(decoder) = self.rav1d.as_mut() else {
@@ -898,18 +998,56 @@ impl VideoSession {
         };
         Ok(VideoFrame {
             frame: ptr::null_mut(),
-            rav1d_width: i32::try_from(picture.width()).unwrap_or(0),
-            rav1d_height: i32::try_from(picture.height()).unwrap_or(0),
-            rav1d_format: format,
-            rav1d_pts: picture.timestamp().unwrap_or(AV_NOPTS_VALUE),
-            rav1d_colorspace: picture.matrix_coefficients() as c_int,
-            rav1d_color_range: color_range,
+            vp9: None,
+            owned_width: i32::try_from(picture.width()).unwrap_or(0),
+            owned_height: i32::try_from(picture.height()).unwrap_or(0),
+            owned_format: format,
+            owned_pts: picture.timestamp().unwrap_or(AV_NOPTS_VALUE),
+            owned_colorspace: picture.matrix_coefficients() as c_int,
+            owned_color_range: color_range,
             rav1d: Some(picture),
             geometry: self.geometry,
         })
     }
 
+    fn vp9_frame(&self, decoded: oxideav_vp9::Vp9DecodedFrame, pts_ticks: Option<i64>) -> Result<VideoFrame, String> {
+        let format = vp9_format(&decoded)?;
+        let pack = |samples: &[u16]| -> Vec<u8> {
+            if decoded.bit_depth == 8 {
+                samples.iter().map(|sample| (*sample).min(255) as u8).collect()
+            } else {
+                let mut packed = Vec::with_capacity(samples.len() * 2);
+                for sample in samples {
+                    packed.extend_from_slice(&sample.to_le_bytes());
+                }
+                packed
+            }
+        };
+        Ok(VideoFrame {
+            frame: ptr::null_mut(),
+            rav1d: None,
+            vp9: Some(Vp9Planes {
+                y: pack(&decoded.y),
+                u: pack(&decoded.u),
+                v: pack(&decoded.v),
+            }),
+            owned_width: i32::try_from(decoded.width).unwrap_or(0),
+            owned_height: i32::try_from(decoded.height).unwrap_or(0),
+            owned_format: format,
+            owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
+            owned_colorspace: self.vp9_colorspace,
+            owned_color_range: self.vp9_color_range,
+            geometry: self.geometry,
+        })
+    }
+
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
+        if self.vp9.is_some() {
+            return match self.vp9_ready.pop_front() {
+                Some((decoded, pts_ticks)) => Ok(Some(self.vp9_frame(decoded, pts_ticks)?)),
+                None => Ok(None),
+            };
+        }
         if self.rav1d.is_some() {
             let Some(decoder) = self.rav1d.as_mut() else {
                 return Err("rav1d session missing decoder".to_string());
@@ -960,6 +1098,9 @@ impl VideoSession {
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
+        if self.vp9.is_some() {
+            return Ok(());
+        }
         if self.rav1d.is_some() {
             return Ok(());
         }
@@ -972,6 +1113,11 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) {
+        if self.vp9.is_some() {
+            self.vp9 = Some(oxideav_vp9::Vp9SequenceDecoder::new());
+            self.vp9_ready.clear();
+            return;
+        }
         if let Some(decoder) = &mut self.rav1d {
             if let Ok(fresh) = rav1d_decoder() {
                 *decoder = fresh;
@@ -1369,6 +1515,22 @@ mod tests {
             assert_eq!(got.best_effort_ticks(), want.best_effort_ticks());
             assert_eq!(got.color_space(), want.color_space());
             assert_eq!(got.color_range(), want.color_range());
+            assert_eq!(trimmed_planes(got), trimmed_planes(want), "frame planes at ticks {}", want.best_effort_ticks());
+        }
+    }
+
+
+    #[test]
+    fn vp9_matches_libvpx_on_vp9_fixture() {
+        let reference = decode_forced("vp9.webm", false);
+        let candidate = decode_forced("vp9.webm", true);
+        assert!(!reference.is_empty(), "reference frames");
+        assert_eq!(candidate.len(), reference.len(), "frame count");
+        for (got, want) in candidate.iter().zip(reference.iter()) {
+            assert_eq!(got.width(), want.width());
+            assert_eq!(got.height(), want.height());
+            assert_eq!(got.format(), want.format());
+            assert_eq!(got.best_effort_ticks(), want.best_effort_ticks());
             assert_eq!(trimmed_planes(got), trimmed_planes(want), "frame planes at ticks {}", want.best_effort_ticks());
         }
     }

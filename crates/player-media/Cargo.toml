@@ -12,6 +12,7 @@ symphonia = { path = "../../vendor/symphonia/symphonia", default-features = fals
 oxideav-avi = { path = "../../vendor/oxideav-avi" }
 oxideav-core = { path = "../../vendor/oxideav-core" }
 rav1d = { path = "../../vendor/rav1d" }
+oxideav-vp9 = { path = "../../vendor/oxideav-vp9" }
 
 [build-dependencies]
 player-build = { path = "../player-build" }

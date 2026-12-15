@@ -379,6 +379,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-vp9"
+version = "0.0.16"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -496,6 +503,7 @@ version = "0.1.0"
 dependencies = [
  "oxideav-avi",
  "oxideav-core",
+ "oxideav-vp9",
  "player-build",
  "player-core",
  "rav1d",
