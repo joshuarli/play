@@ -1500,7 +1500,7 @@ pub fn parse_residual_block_cavlc(
     start_idx: u32,
     end_idx: u32,
     max_num_coeff: u32,
-) -> CavlcResult<Vec<i32>> {
+) -> CavlcResult<[i32; 16]> {
     // §7.3.5.3.1 — caller-contract guards. The arithmetic in this
     // function assumes a well-formed (startIdx, endIdx, maxNumCoeff)
     // triple; reject malformed combinations before reading bits rather
@@ -1521,7 +1521,11 @@ pub fn parse_residual_block_cavlc(
         });
     }
     let span = span_u32 as usize;
-    let mut coeff_level = vec![0i32; span];
+    // §7.3.5.3.1 — span ≤ maxNumCoeff ≤ 16, so the coefficient levels
+    // and the level/run scratch all live in fixed stack arrays: the
+    // per-block heap allocations this parser used to make dominated
+    // its cost on dense CAVLC streams.
+    let mut coeff_level = [0i32; 16];
 
     // §9.2.1
     let (total_coeff, trailing_ones) = decode_coeff_token(r, ctx)?;
@@ -1543,7 +1547,7 @@ pub fn parse_residual_block_cavlc(
     }
 
     // §9.2.2 — build levelVal[0..total_coeff].
-    let mut level_val = vec![0i32; total_coeff as usize];
+    let mut level_val = [0i32; 16];
     for i in 0..trailing_ones {
         let sign = r.u(1)?;
         level_val[i as usize] = if sign == 0 { 1 } else { -1 };
@@ -1569,7 +1573,7 @@ pub fn parse_residual_block_cavlc(
         8 => TotalZerosTable::ChromaDc422,
         _ => TotalZerosTable::Luma,
     };
-    let mut run_val = vec![0u32; total_coeff as usize];
+    let mut run_val = [0u32; 16];
     let mut zeros_left: u32 = if total_coeff < max_num_coeff {
         decode_total_zeros(r, total_coeff, tz_table)?
     } else {
@@ -2576,7 +2580,7 @@ mod tests {
         expected[2] = 3;
         expected[3] = 1;
         expected[4] = -1;
-        assert_eq!(coeff, expected);
+        assert_eq!(&coeff[..], &expected[..]);
     }
 
     #[test]
@@ -2587,7 +2591,7 @@ mod tests {
         let mut r = BitReader::new(&bytes);
         let coeff =
             parse_residual_block_cavlc(&mut r, CoeffTokenContext::Numeric(0), 0, 15, 16).unwrap();
-        assert_eq!(coeff, vec![0; 16]);
+        assert_eq!(coeff, [0; 16]);
     }
 
     /// Regression test: prior to the 2026-04-20 COL1 11-bit-length fix,
@@ -2665,7 +2669,7 @@ mod tests {
         expected[4] = 1;
         expected[5] = 1;
         expected[6] = 2;
-        assert_eq!(coeff, expected);
+        assert_eq!(&coeff[..], &expected[..]);
         // Cursor should have advanced exactly 11 + 1 + 2*6 + 6 = 30 bits.
         let (b, bi) = r.position();
         assert_eq!(b * 8 + bi as usize, 30);
@@ -2691,7 +2695,7 @@ mod tests {
             parse_residual_block_cavlc(&mut r, CoeffTokenContext::Numeric(0), 0, 15, 16).unwrap();
         let mut expected = vec![0i32; 16];
         expected[0] = -1;
-        assert_eq!(coeff, expected);
+        assert_eq!(&coeff[..], &expected[..]);
     }
 
     // ---- §7.3.5.3.1 caller-contract guards ----
@@ -2782,7 +2786,6 @@ mod tests {
             let mut r = BitReader::new(&bytes);
             let out =
                 parse_residual_block_cavlc(&mut r, *ctx, 0, *end, *max).expect("legal call ok");
-            assert_eq!(out.len() as u32, end + 1);
             assert!(
                 out.iter().all(|c| *c == 0),
                 "TotalCoeff=0 should leave coeff_level all-zero"

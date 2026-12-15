@@ -3898,14 +3898,12 @@ impl AsRef<[i32]> for CoeffBlock {
 }
 
 /// Count non-zero entries in a decoded residual block — this is the
-/// `TotalCoeff(coeff_token)` value the CAVLC engine decoded. We do
-/// not modify `parse_residual_block_cavlc` to return the token directly
-/// (that would touch `cavlc.rs`, which is out of scope for this
-/// change), so we recover the value here. Post §9.2.2 / §9.2.4 a
-/// non-zero `coeffLevel[i]` always came from a non-zero transform
-/// coefficient level; the reverse also holds, because the levelVal
-/// prelude only writes to `coeffLevel[startIdx + zerosLeft + ... ]`
-/// for indices covered by `TotalCoeff` decoded levels.
+/// `TotalCoeff(coeff_token)` value the CAVLC engine decoded. Post
+/// §9.2.2 / §9.2.4 a non-zero `coeffLevel[i]` always came from a
+/// non-zero transform coefficient level; the reverse also holds,
+/// because the levelVal prelude only writes to
+/// `coeffLevel[startIdx + zerosLeft + ... ]` for indices covered by
+/// `TotalCoeff` decoded levels.
 #[inline]
 fn count_nonzero(buf: &[i32]) -> u8 {
     buf.iter().filter(|&&v| v != 0).count().min(255) as u8
@@ -4114,7 +4112,7 @@ fn parse_residual_cavlc_only(
         // neighbours, i.e. the standard luma derivation.
         let nc = derive_luma(0, LumaNcKind::Intra16x16Dc, &own_luma_totals, grid_ref);
         let blk = parse_residual_block_cavlc(r, CoeffTokenContext::Numeric(nc), 0, 15, 16)?;
-        out.residual_luma_dc = Some(pad_to_16(blk));
+        out.residual_luma_dc = Some(blk);
         // NOTE 1 of §9.2.1.1: DC counts do NOT contribute to nN — do
         // not update own_luma_totals here.
     }
@@ -4127,7 +4125,7 @@ fn parse_residual_cavlc_only(
                 let blk = parse_residual_block_cavlc(r, CoeffTokenContext::Numeric(nc), 0, 14, 15)?;
                 let tc = count_nonzero(&blk);
                 own_luma_totals[blk_idx as usize] = tc;
-                out.residual_luma.push(pad_to_16(blk));
+                out.residual_luma.push(blk);
             }
         }
     } else if transform_size_8x8_flag {
@@ -4153,7 +4151,7 @@ fn parse_residual_cavlc_only(
                         parse_residual_block_cavlc(r, CoeffTokenContext::Numeric(nc), 0, 15, 16)?;
                     let tc = count_nonzero(&blk);
                     own_luma_totals[blk_idx as usize] = tc;
-                    *dst = pad_to_16(blk);
+                    *dst = blk;
                 }
                 // Interleave the four 4x4 scan lists into the 8x8 scan
                 // order (§7.4.5.3.3), then re-split into four contiguous
@@ -4190,7 +4188,7 @@ fn parse_residual_cavlc_only(
                         parse_residual_block_cavlc(r, CoeffTokenContext::Numeric(nc), 0, 15, 16)?;
                     let tc = count_nonzero(&blk);
                     own_luma_totals[blk_idx as usize] = tc;
-                    out.residual_luma.push(pad_to_16(blk));
+                    out.residual_luma.push(blk);
                 }
             }
         }
@@ -4217,7 +4215,7 @@ fn parse_residual_cavlc_only(
                 );
             }
             let cb_dc = parse_residual_block_cavlc(r, dc_ctx, 0, max_dc - 1, max_dc)?;
-            out.residual_chroma_dc_cb = cb_dc;
+            out.residual_chroma_dc_cb = cb_dc[..max_dc as usize].to_vec();
             if dbg {
                 let (b, bi) = r.position();
                 eprintln!(
@@ -4226,7 +4224,7 @@ fn parse_residual_cavlc_only(
                 );
             }
             let cr_dc = parse_residual_block_cavlc(r, dc_ctx, 0, max_dc - 1, max_dc)?;
-            out.residual_chroma_dc_cr = cr_dc;
+            out.residual_chroma_dc_cr = cr_dc[..max_dc as usize].to_vec();
             if dbg {
                 let (b, bi) = r.position();
                 eprintln!(
@@ -4257,7 +4255,7 @@ fn parse_residual_cavlc_only(
                 let blk = parse_residual_block_cavlc(r, CoeffTokenContext::Numeric(nc), 0, 14, 15)?;
                 let tc = count_nonzero(&blk);
                 own_cb_totals[blk_idx as usize] = tc;
-                out.residual_chroma_ac_cb.push(pad_to_16(blk));
+                out.residual_chroma_ac_cb.push(blk);
             }
             // Cr plane.
             for blk_idx in 0..num_c_blk as u8 {
@@ -4271,7 +4269,7 @@ fn parse_residual_cavlc_only(
                 let blk = parse_residual_block_cavlc(r, CoeffTokenContext::Numeric(nc), 0, 14, 15)?;
                 let tc = count_nonzero(&blk);
                 own_cr_totals[blk_idx as usize] = tc;
-                out.residual_chroma_ac_cr.push(pad_to_16(blk));
+                out.residual_chroma_ac_cr.push(blk);
             }
         }
     } else if chroma_array_type == 0 {
@@ -4298,9 +4296,9 @@ fn parse_residual_cavlc_only(
                 );
                 let blk = parse_residual_block_cavlc(r, CoeffTokenContext::Numeric(nc), 0, 15, 16)?;
                 if plane_is_cr {
-                    out.residual_cr_16x16_dc = Some(Box::new(pad_to_16(blk)));
+                    out.residual_cr_16x16_dc = Some(Box::new(blk));
                 } else {
-                    out.residual_cb_16x16_dc = Some(Box::new(pad_to_16(blk)));
+                    out.residual_cb_16x16_dc = Some(Box::new(blk));
                 }
                 // §9.2.1.1 NOTE 1: DC counts do NOT contribute to nN.
             }
@@ -4326,10 +4324,10 @@ fn parse_residual_cavlc_only(
                         let tc = count_nonzero(&blk);
                         if plane_is_cr {
                             own_cr_luma_totals[blk_idx as usize] = tc;
-                            out.residual_cr_luma_like.push(pad_to_16(blk));
+                            out.residual_cr_luma_like.push(blk);
                         } else {
                             own_cb_luma_totals[blk_idx as usize] = tc;
-                            out.residual_cb_luma_like.push(pad_to_16(blk));
+                            out.residual_cb_luma_like.push(blk);
                         }
                     }
                 }
@@ -4369,7 +4367,7 @@ fn parse_residual_cavlc_only(
                             } else {
                                 own_cb_luma_totals[blk_idx as usize] = tc;
                             }
-                            *dst = pad_to_16(blk);
+                            *dst = blk;
                         }
                         let mut scan8 = [0i32; 64];
                         for (i4x4, sub) in sub_scan.iter().enumerate() {
@@ -4410,10 +4408,10 @@ fn parse_residual_cavlc_only(
                             let tc = count_nonzero(&blk);
                             if plane_is_cr {
                                 own_cr_luma_totals[blk_idx as usize] = tc;
-                                out.residual_cr_luma_like.push(pad_to_16(blk));
+                                out.residual_cr_luma_like.push(blk);
                             } else {
                                 own_cb_luma_totals[blk_idx as usize] = tc;
-                                out.residual_cb_luma_like.push(pad_to_16(blk));
+                                out.residual_cb_luma_like.push(blk);
                             }
                         }
                     }
