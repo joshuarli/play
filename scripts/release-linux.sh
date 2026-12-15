@@ -19,12 +19,13 @@ runtime_packages=$(printf '%s\n' "$runtime_packages" | sort)
     exit 1
 }
 
-runtime=$(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["sources"]["ffmpeg"]["version"] + "+vendored-" + m["producer"]["commit"])' "$ROOT/.work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/manifest.json")
+runtime=$(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["sources"]["ffmpeg"]["version"] + "+vendored-" + m["sources"]["ffmpeg"]["commit"])' "$ROOT/.work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/manifest.json")
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin"
 install -m 755 "$DIST/player" "$STAGE/bin/player"
 python3 -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], symlinks=False)' "$DIST/lib" "$STAGE/lib"
+python3 -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], symlinks=False)' "$ROOT/.work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/licenses" "$STAGE/licenses"
 cat >"$STAGE/README" <<README
 Player for Linux x86-64 on musl
 
@@ -51,9 +52,11 @@ It also needs a Vulkan driver for your GPU (for example mesa-vulkan-intel,
 mesa-vulkan-ati, or mesa-vulkan-swrast), a Wayland compositor, and a
 fontconfig configuration (/etc/fonts/fonts.conf) with a font such as font-dejavu for subtitles and
 the on-screen controller.
-The scheduler decodes video in software. --hwdec is accepted for compatibility
-and hwdec-current reports no. VA-API decode paths are compiled in but are not
-wired into the scheduler yet.
+Video decode uses VA-API when a DRM render node is present (--hwdec=auto is
+the default on Linux, and hwdec-current reports vaapi); decoding falls back
+to software when VA-API is unavailable. Decoded hardware frames are
+transferred to host memory for presentation; zero-copy presentation is not
+yet wired up. License texts for the bundled libraries are under licenses/.
 It does not load a user config or scripts. glibc systems cannot run it, and glibc
 support is out of scope.
 
@@ -70,7 +73,7 @@ rm -rf "$VERIFY"
 mkdir -p "$VERIFY"
 (cd "$DIST" && sha256sum -c "$NAME.tar.xz.sha256")
 tar -xJf "$TARBALL" -C "$VERIFY"
-[ "$(ls "$VERIFY" | sort | tr '\n' ' ')" = "README bin lib " ] || {
+[ "$(ls "$VERIFY" | sort | tr '\n' ' ')" = "README bin lib licenses " ] || {
     printf 'error: unexpected tarball contents: %s\n' "$(ls "$VERIFY")" >&2
     exit 1
 }

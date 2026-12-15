@@ -2349,11 +2349,20 @@ def gate_release(results, args):
     present = {path.name for path in frameworks.glob("*.dylib")}
     results.check("release: bundled closure", expected <= present,
                   ",".join(sorted(expected - present)))
-    bundled_ffmpeg = sorted(name for name in present if re.match(r"lib(dav1d|z|av|sw)", name))
-    results.check("release: FFmpeg not bundled", not bundled_ffmpeg, ",".join(bundled_ffmpeg))
     runtime = Path(os.environ.get("FFMPEG_PREFIX")
                    or ROOT / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin")
     manifest = json.loads((runtime / "share/ffmpeg-build/manifest.json").read_text())
+    bundled_ffmpeg = sorted(name for name in present if re.match(r"lib(av|sw)", name))
+    wanted_ffmpeg = sorted(Path(manifest["libraries"][name]["install_name"]).name
+                             for name in ("libavformat", "libavcodec", "libavutil", "libswscale"))
+    results.check("release: FFmpeg bundled in Frameworks", bundled_ffmpeg == wanted_ffmpeg,
+                  f"bundled {bundled_ffmpeg}, manifest wants {wanted_ffmpeg}")
+    licenses = app / "Contents/Resources/licenses"
+    results.check("release: licenses bundled",
+                  (licenses / "FFmpeg-COPYING.LGPLv2.1").is_file()
+                  and (licenses / "dav1d-COPYING").is_file()
+                  and (licenses / "zlib-LICENSE").is_file(),
+                  str(licenses))
     wanted = sorted(manifest["libraries"][name]["install_name"]
                     for name in ("libavformat", "libavcodec", "libavutil", "libswscale"))
     linked_ffmpeg = sorted(
@@ -2364,7 +2373,7 @@ def gate_release(results, args):
     results.check("release: links the vendored FFmpeg runtime", linked_ffmpeg == wanted,
                   f"links {linked_ffmpeg}, manifest wants {wanted}")
     runtime_release = (f"{manifest['sources']['ffmpeg']['version']}"
-                       f"+vendored-{manifest['producer']['commit']}")
+                       f"+vendored-{manifest['sources']['ffmpeg']['commit']}")
     results.check("release: runtime release recorded",
                   plist.get("PlayerFFmpegRuntime") == runtime_release,
                   repr(plist.get("PlayerFFmpegRuntime")))
@@ -2387,8 +2396,7 @@ def gate_release(results, args):
 
     linked = subprocess.check_output(["otool", "-l", str(binary)], text=True)
     results.check("release: rpath", "@executable_path/../Frameworks" in linked)
-    ffmpeg_rpath = os.environ.get("PLAYER_FFMPEG_RPATH", "@executable_path/../../../lib")
-    results.check("release: FFmpeg runtime rpath", f"path {ffmpeg_rpath} " in linked, ffmpeg_rpath)
+    results.check("release: no sibling runtime rpath", "path @executable_path/../../../lib " not in linked)
 
     proc = subprocess.run(
         [str(binary), "--no-config", "--vo=null", "--ao=null", "--frames=1",

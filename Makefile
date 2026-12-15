@@ -14,7 +14,6 @@ install: release
 	rm -rf "$(INSTALLED_HOME)"
 	mkdir -p "$(INSTALLED_HOME)"
 	ditto "$(APP)" "$(INSTALLED_HOME)/Player.app"
-	cp -RP dist/lib/ "$(INSTALLED_HOME)/lib"
 	printf 'installed %s\n' "$(INSTALLED_HOME)/Player.app"
 
 uninstall:

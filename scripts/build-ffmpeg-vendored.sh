@@ -12,7 +12,10 @@ VA_PREFIX="$ROOT/.work/deps/va-vendored/$TARGET"
 PREFIX="$ROOT/.work/deps/ffmpeg-runtime/$TARGET"
 DAV1D_COMMIT=12da134eb39c7889724a90286e8383312cc62d0e
 DAV1D_SHA256=57670b70ffeb34e0a1583eca1c8c5f68ec8f70c3f0fd3419ad71286cf21476d7
-DECKARD_COMMIT=31a051237911982f3ae045b5d26941ce8b323791
+FFMPEG_VERSION=$(sed -n 's/^VERSION=//p' "$SRC/PIN")
+DECKARD_COMMIT=$(sed -n 's/^DECKARD_COMMIT=//p' "$SRC/PIN")
+[ -n "$FFMPEG_VERSION" ] && [ -n "$DECKARD_COMMIT" ] || { printf 'error: vendor/ffmpeg/PIN lacks VERSION or DECKARD_COMMIT\n' >&2; exit 1; }
+PLAY_COMMIT=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')
 ZLIB_VERSION=1.3.2
 ZLIB_SHA256=d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3
 LIBDRM_VERSION=2.4.122
@@ -59,7 +62,12 @@ else
     PLATFORM_FLAGS="--enable-videotoolbox --install-name-dir=@rpath"
 fi
 X86ASM_FLAG=""
-command -v nasm >/dev/null || X86ASM_FLAG=--disable-x86asm
+case "$TARGET" in
+x86_64-*)
+    command -v nasm >/dev/null || { printf 'error: nasm is required for x86_64 targets so FFmpeg x86 assembly and dav1d assembly stay enabled\n' >&2; exit 1; }
+    X86ASM_FLAG=--enable-x86asm
+    ;;
+esac
 CONFIGURE_ARGS="--prefix=$PREFIX --enable-shared --disable-static --disable-programs --disable-doc --disable-network --disable-everything --enable-decoder=$DECODERS --enable-parser=$PARSERS --enable-demuxer=$DEMUXERS --enable-protocol=$PROTOCOLS --enable-hwaccel=$HWACCELS --enable-bsf=$BSFS --enable-libdav1d --enable-zlib --disable-autodetect $PLATFORM_FLAGS $X86ASM_FLAG --extra-cflags=$CFLAGS_EXTRA $DEP_CFLAGS --extra-ldflags=$LDFLAGS_EXTRA $DEP_LDFLAGS"
 
 INPUT_HASH=""
@@ -83,17 +91,27 @@ for tool in "$MESON" "$NINJA"; do
     test -x "$tool" || { printf 'error: %s is required\n' "$tool" >&2; exit 1; }
 done
 
+verify_archive() {
+    printf '%s  %s\n' "$2" "$1" | sha256sum -c - >/dev/null || { printf 'error: checksum mismatch: %s\n' "$1" >&2; exit 1; }
+}
+
 DAV1D_SRC="$WORK/dav1d-$DAV1D_COMMIT"
 DAV1D_BUILD="$WORK/dav1d-build"
 ARCHIVE="$WORK/dav1d-$DAV1D_COMMIT.tar.gz"
-if [ ! -f "$ARCHIVE" ]; then
+if [ -f "$ARCHIVE" ]; then
+    verify_archive "$ARCHIVE" "$DAV1D_SHA256"
+else
     curl -fsSL -o "$ARCHIVE.tmp" "https://code.videolan.org/videolan/dav1d/-/archive/$DAV1D_COMMIT/dav1d-$DAV1D_COMMIT.tar.gz"
-    printf '%s  %s\n' "$DAV1D_SHA256" "$ARCHIVE.tmp" | sha256sum -c -
+    verify_archive "$ARCHIVE.tmp" "$DAV1D_SHA256"
     mv "$ARCHIVE.tmp" "$ARCHIVE"
 fi
-if [ ! -d "$DAV1D_SRC" ]; then
+DAV1D_PATCH="$SRC/patches/dav1d/0001-packed-2d-scan-descriptors.patch"
+DAV1D_PATCH_SHA256=$(sha256sum "$DAV1D_PATCH" | awk '{print $1}')
+if [ ! -f "$DAV1D_SRC/.play-patch-sha256" ] || [ "$(cat "$DAV1D_SRC/.play-patch-sha256")" != "$DAV1D_PATCH_SHA256" ]; then
+    rm -rf "$DAV1D_SRC"
     tar -xzf "$ARCHIVE" -C "$WORK"
-    patch -d "$DAV1D_SRC" -p1 < "$SRC/patches/dav1d/0001-packed-2d-scan-descriptors.patch"
+    patch -d "$DAV1D_SRC" -p1 < "$DAV1D_PATCH"
+    printf '%s\n' "$DAV1D_PATCH_SHA256" > "$DAV1D_SRC/.play-patch-sha256"
     GIT_CEILING_DIRECTORIES="$WORK" git -C "$DAV1D_SRC" init -q
     GIT_CEILING_DIRECTORIES="$WORK" git -C "$DAV1D_SRC" add -A
     GIT_CEILING_DIRECTORIES="$WORK" git -C "$DAV1D_SRC" -c user.email=play@localhost -c user.name=play commit -qm dav1d
@@ -103,7 +121,7 @@ fi
 set -- --prefix="$DAV1D_PREFIX" --default-library=static -Db_ndebug=true -Dbuildtype=release \
     -Denable_tools=false -Denable_tests=false -Dbitdepths=8,16
 case "$TARGET" in
-x86_64-*) command -v nasm >/dev/null || set -- "$@" -Denable_asm=false ;;
+x86_64-*) set -- "$@" -Denable_asm=true ;;
 esac
 # The pinned meson fork omits the source root from include paths and writes the
 # raw git describe output into vcs_version.h; supply both from here.
@@ -136,9 +154,11 @@ else
 fi
 
 fetch_archive() {
-    if [ ! -f "$3" ]; then
+    if [ -f "$3" ]; then
+        verify_archive "$3" "$2"
+    else
         curl -fsSL -o "$3.tmp" "$1"
-        printf '%s  %s\n' "$2" "$3.tmp" | sha256sum -c -
+        verify_archive "$3.tmp" "$2"
         mv "$3.tmp" "$3"
     fi
 }
@@ -197,15 +217,66 @@ if [ "$HOST_OS" = linux ]; then
     cp -a "$VA_PREFIX"/lib/libva.so* "$VA_PREFIX"/lib/libva-drm.so* "$VA_PREFIX"/lib/libdrm.so* "$PREFIX/lib/"
 fi
 
-python3 - "$ROOT" "$TARGET" "$HOST_OS" "$PREFIX" "$DECODERS" "$PARSERS" "$DEMUXERS" "$PROTOCOLS" "$HWACCELS" "$CONFIGURE_ARGS" "$DECKARD_COMMIT" "$BSFS" "$ZLIB_VERSION" "$LIBDRM_VERSION" "$LIBVA_VERSION" "$INPUT_HASH" <<'PY'
-import hashlib, json, pathlib, subprocess, sys
+LICENSES="$PREFIX/share/ffmpeg-build/licenses"
+mkdir -p "$LICENSES"
+cp "$SRC/COPYING.LGPLv2.1" "$LICENSES/FFmpeg-COPYING.LGPLv2.1"
+license_from() {
+    for name in COPYING LICENSE LICENSE.txt; do
+        if [ -f "$1/$name" ]; then
+            cp "$1/$name" "$2"
+            return 0
+        fi
+    done
+    printf 'error: no license file under %s\n' "$1" >&2
+    exit 1
+}
+license_from "$DAV1D_SRC" "$LICENSES/dav1d-COPYING"
+license_from "$ZLIB_SRC" "$LICENSES/zlib-LICENSE"
+
+python3 - "$ROOT" "$TARGET" "$HOST_OS" "$PREFIX" "$DECODERS" "$PARSERS" "$DEMUXERS" "$PROTOCOLS" "$HWACCELS" "$CONFIGURE_ARGS" "$DECKARD_COMMIT" "$BSFS" "$ZLIB_VERSION" "$LIBDRM_VERSION" "$LIBVA_VERSION" "$INPUT_HASH" "$BUILD" "$FFMPEG_VERSION" "$PLAY_COMMIT" <<'PY'
+import hashlib, json, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(sys.argv[1])
 TARGET, HOST_OS = sys.argv[2], sys.argv[3]
 PREFIX = pathlib.Path(sys.argv[4])
+BUILD = pathlib.Path(sys.argv[17])
+FFMPEG_VERSION = sys.argv[18]
+PLAY_COMMIT = sys.argv[19]
 
 def split_csv(value):
     return [item for item in value.split(",") if item]
+
+config_mak = (BUILD / "ffbuild/config.mak").read_text()
+def enabled(kind):
+    return sorted({m.group(1).lower() for m in re.finditer(rf"^CONFIG_([A-Z0-9_]+)_{kind}=yes$", config_mak, re.M)})
+
+requested = {
+    "decoders": split_csv(sys.argv[5]),
+    "parsers": split_csv(sys.argv[6]),
+    "demuxers": split_csv(sys.argv[7]),
+    "protocols": split_csv(sys.argv[8]),
+    "hwaccels": split_csv(sys.argv[9]),
+    "bsfs": split_csv(sys.argv[12]),
+}
+compiled = {
+    "decoders": enabled("DECODER"),
+    "parsers": enabled("PARSER"),
+    "demuxers": enabled("DEMUXER"),
+    "muxers": enabled("MUXER"),
+    "encoders": enabled("ENCODER"),
+    "bsfs": enabled("BSF"),
+    "filters": enabled("FILTER"),
+    "hwaccels": enabled("HWACCEL"),
+    "protocols": enabled("PROTOCOL"),
+    "indevs": enabled("INDEV"),
+    "outdevs": enabled("OUTDEV"),
+}
+for key, want in requested.items():
+    if sorted(want) != compiled[key]:
+        sys.exit(f"build-ffmpeg-vendored: compiled {key} {compiled[key]} do not match the requested allowlist {sorted(want)}")
+for key in ("muxers", "encoders", "outdevs"):
+    if compiled[key]:
+        sys.exit(f"build-ffmpeg-vendored: compiled {key} {compiled[key]}, want none")
 
 libraries = {}
 library_names = ["libavformat", "libavcodec", "libavutil", "libswscale"]
@@ -243,28 +314,16 @@ manifest = {
     "profile": "vendored",
     "target": TARGET,
     "sources": {
-        "ffmpeg": {"version": "9.1", "url": "vendor/ffmpeg (timsoret/deckard-ffmpeg)"},
+        "ffmpeg": {"version": FFMPEG_VERSION, "commit": sys.argv[11], "url": "vendor/ffmpeg (timsoret/deckard-ffmpeg)"},
         "dav1d": {"version": "1.5.5", "commit": "12da134eb39c7889724a90286e8383312cc62d0e"},
         "zlib": {"version": sys.argv[13]},
         "libdrm": {"version": sys.argv[14]},
         "libva": {"version": sys.argv[15]},
     },
-    "producer": {"repository": "play (vendor/ffmpeg)", "commit": sys.argv[11]},
-    "release": {"archive": f"ffmpeg-vendored-9.1-{TARGET}.tar.xz"},
+    "producer": {"repository": "play (vendor/ffmpeg)", "commit": PLAY_COMMIT},
+    "release": {"archive": f"ffmpeg-vendored-{FFMPEG_VERSION}-{TARGET}.tar.xz"},
     "libraries": libraries,
-    "components": {
-        "decoders": split_csv(sys.argv[5]),
-        "parsers": split_csv(sys.argv[6]),
-        "demuxers": split_csv(sys.argv[7]),
-        "muxers": [],
-        "encoders": [],
-        "bsfs": split_csv(sys.argv[12]),
-        "filters": [],
-        "hwaccels": split_csv(sys.argv[9]),
-        "protocols": split_csv(sys.argv[8]),
-        "indevs": [],
-        "outdevs": [],
-    },
+    "components": compiled,
     "configure": sys.argv[10],
     "input_sha256": sys.argv[16],
     "license": "LGPL version 2.1 or later",

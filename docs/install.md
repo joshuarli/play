@@ -49,10 +49,10 @@ scripts/release.sh
 
 `scripts/release.sh` also builds and verifies the vendored FFmpeg runtime (see [FFmpeg](ffmpeg.md)); building it needs network access to fetch the pinned dav1d, zlib, libva, and libdrm sources once.
 
-`make install` builds the same app and installs it with a copy of the runtime's libraries as `~/Applications/Player/{Player.app,lib}`.
+`make install` builds the same app and installs it as `~/Applications/Player/Player.app`.
 Pass another location with `PLAYER_HOME`, or stage a package root with `DESTDIR`. `make uninstall` removes that directory.
 
-The app is `dist/Player.app`, with `dist/lib` linking the runtime's libraries beside it. Open it from Finder, or run a file directly:
+The app is `dist/Player.app`. Open it from Finder, or run a file directly:
 
 ```sh
 dist/Player.app/Contents/MacOS/player FILE
@@ -66,7 +66,7 @@ dist/Player.app/Contents/MacOS/player --tui FILE
 
 Kitty-capable terminals display a 320×320 rendition of the embedded cover; others use truecolor half-blocks. See [Terminal UI](tui-design.md).
 
-The bundle carries its own pinned dylibs, Vulkan loader, and MoltenVK, and its libplacebo includes the default Metal backend beside Vulkan (`--gpu-api=vulkan`). FFmpeg is not in the bundle: the executable loads the pinned shared runtime through `@rpath`, from `lib/` beside `Player.app`. It does not use Homebrew or a global FFmpeg. It is ad-hoc signed and not notarized, matching the published release artifacts. It declares `MPVBUNDLE` and the supported document types in `Info.plist`.
+The bundle carries its own pinned dylibs, Vulkan loader, MoltenVK, and the vendored FFmpeg libraries in `Contents/Frameworks`, and its libplacebo includes the default Metal backend beside Vulkan (`--gpu-api=vulkan`). It does not use Homebrew or a global FFmpeg. It is ad-hoc signed and not notarized, matching the published release artifacts. It declares `MPVBUNDLE` and the supported document types in `Info.plist`.
 
 ## Local-only contract
 

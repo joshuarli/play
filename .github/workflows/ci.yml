@@ -42,7 +42,7 @@ jobs:
             .work/deps/rust-fontconfig
             .work/deps/ffmpeg-runtime
             .work/home/cargo
-          key: player-linux-deps-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: player-linux-deps-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             player-linux-deps-
 
@@ -54,6 +54,9 @@ jobs:
 
       - name: Test
         run: make test
+
+      - name: FFmpeg checkasm
+        run: scripts/linux-container.sh scripts/checkasm.sh x86_64-unknown-linux-musl
 
 
       - uses: laputa-systems/buildlib/setup@v0.15.0
@@ -68,7 +71,8 @@ jobs:
           listing=$(tar -tJf "$ARTIFACT")
           printf '%s\n' "$listing" | grep -qx 'README'
           printf '%s\n' "$listing" | grep -qx 'bin/player'
-          test -z "$(printf '%s\n' "$listing" | grep -vE '^(README|bin/|bin/player|lib/|lib/.*)$')"
+          printf '%s\n' "$listing" | grep -qx 'licenses/FFmpeg-COPYING.LGPLv2.1'
+          test -z "$(printf '%s\n' "$listing" | grep -vE '^(README|bin/|bin/player|lib/|lib/.*|licenses/|licenses/.*)$')"
 
       - uses: actions/upload-artifact@v7.0.2
         with:

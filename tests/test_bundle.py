@@ -65,8 +65,8 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             manifest = root / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin/share/ffmpeg-build/manifest.json"
             manifest.parent.mkdir(parents=True)
             manifest.write_text(json.dumps({
-                "sources": {"ffmpeg": {"version": "9.1"}},
-                "producer": {"commit": "fixture"},
+                "sources": {"ffmpeg": {"version": "9.1", "commit": "fixture"}},
+                "producer": {"commit": "playrev"},
                 "libraries": {
                     "libavformat": {"install_name": "@rpath/libavformat.63.dylib"},
                     "libavcodec": {"install_name": "@rpath/libavcodec.63.dylib"},
@@ -74,6 +74,10 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
                     "libswscale": {"install_name": "@rpath/libswscale.10.dylib"},
                 },
             }))
+            runtime_lib = root / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin/lib"
+            runtime_lib.mkdir(parents=True)
+            for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib", "libswscale.10.dylib"):
+                (runtime_lib / name).write_bytes(name.encode())
             linux_runtime = root / ".work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/lib"
             linux_runtime.mkdir(parents=True)
             (linux_runtime / "libavcodec.so.63").write_bytes(b"linux ffmpeg")
@@ -94,10 +98,12 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             self.assertEqual(bundled.stat().st_mode & 0o777, 0o444)
             self.assertEqual(library.read_bytes(), b"vulkan")
             self.assertEqual(library.stat().st_mode & 0o777, 0o444)
-            self.assertTrue(linux_lib.is_symlink())
+            self.assertFalse(linux_lib.exists())
+            for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib", "libswscale.10.dylib"):
+                bundled_ffmpeg = root / "dist/Player.app/Contents/Frameworks" / name
+                self.assertTrue(bundled_ffmpeg.is_file(), name)
             self.assertEqual((linux_runtime / "libavcodec.so.63").read_bytes(), b"linux ffmpeg")
             self.assertEqual((linux_fontconfig / "librust_fontconfig.so.5.0.2").read_bytes(), b"linux fontconfig")
-            linux_lib.unlink()
             linux_lib.mkdir()
             unrelated = linux_lib / "unrelated"
             unrelated.write_text("keep")
@@ -127,7 +133,13 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             dep = contents / "Frameworks/libdep.dylib"
             prefix = root / ".work/deps/release/lib"
             calls = [line.split(" ", 1) for line in log.read_text().splitlines()]
-            self.assertEqual([args for tool, args in calls if tool == "install_name_tool"], [
+            ffmpeg_names = ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib", "libswscale.10.dylib")
+            install_calls = [args for tool, args in calls if tool == "install_name_tool"]
+            self.assertEqual(
+                {args for args in install_calls if any(name in args for name in ffmpeg_names)},
+                {f"-id @rpath/{name} {contents / 'Frameworks' / name}" for name in ffmpeg_names},
+            )
+            self.assertEqual([args for args in install_calls if not any(name in args for name in ffmpeg_names)], [
                 f"-change {prefix}/libvulkan.1.dylib @rpath/libvulkan.1.dylib {executable}",
                 f"-id @rpath/libvulkan.1.dylib {vulkan}",
                 f"-change @loader_path/libdep.dylib @rpath/libdep.dylib {vulkan}",
@@ -139,9 +151,12 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
                 sorted(args for tool, args in calls if tool == "codesign"),
                 sorted([f"--force --sign - {path}" for path in (
                     executable, vulkan, dep, contents / "Frameworks/libMoltenVK.dylib",
+                    *[contents / "Frameworks" / name for name in ffmpeg_names],
                 )] + [f"--force --deep --sign - {root / 'dist/Player.app'}"]),
             )
-            self.assertEqual(result.stdout.splitlines()[-1], "frameworks: libdep.dylib, libvulkan.1.dylib")
+            self.assertEqual(result.stdout.splitlines()[-1],
+                             "frameworks: libavcodec.63.dylib, libavformat.63.dylib, libavutil.61.dylib, "
+                             "libdep.dylib, libswscale.10.dylib, libvulkan.1.dylib")
             with open(contents / "Info.plist", "rb") as handle:
                 info = plistlib.load(handle)
             self.assertEqual(
@@ -152,7 +167,7 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             self.assertEqual(icd, {"ICD": {"library_path": "../../../Frameworks/libMoltenVK.dylib"}})
             stamp = json.loads((contents / "Resources/build.json").read_text())
             self.assertEqual(stamp, {"release_binary_sha256": hashlib.sha256(b"player").hexdigest(), "revision": "fixture"})
-            self.assertEqual(os.readlink(root / "dist/lib"), "../.work/deps/ffmpeg-runtime/aarch64-apple-darwin/lib")
+            self.assertFalse((root / "dist/lib").exists())
 
     def test_bundle_refuses_homebrew_and_unpinned_ffmpeg_links(self):
         for extra, message in (
@@ -216,8 +231,8 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             manifest = root / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin/share/ffmpeg-build/manifest.json"
             manifest.parent.mkdir(parents=True)
             manifest.write_text(json.dumps({
-                "sources": {"ffmpeg": {"version": "9.1"}},
-                "producer": {"commit": "fixture"},
+                "sources": {"ffmpeg": {"version": "9.1", "commit": "fixture"}},
+                "producer": {"commit": "playrev"},
                 "libraries": {
                     "libavformat": {"install_name": "@rpath/libavformat.63.dylib"},
                     "libavcodec": {"install_name": "@rpath/libavcodec.63.dylib"},
@@ -225,6 +240,10 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
                     "libswscale": {"install_name": "@rpath/libswscale.10.dylib"},
                 },
             }))
+            runtime_lib = root / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin/lib"
+            runtime_lib.mkdir(parents=True)
+            for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib", "libswscale.10.dylib"):
+                (runtime_lib / name).write_bytes(name.encode())
             environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], FAKE_PREFIX_LIB=str(lib))
             environment.pop("FFMPEG_PREFIX", None)
             environment.pop("FAKE_EXTRA_DEP", None)

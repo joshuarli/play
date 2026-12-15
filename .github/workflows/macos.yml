@@ -58,7 +58,7 @@ jobs:
           path: |
             .work/deps/release
             target
-          key: player-macos-deps-${{ github.workspace }}-${{ hashFiles('scripts/build-deps.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/libplacebo-metal.patch', 'native/spirv-cross/**', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: player-macos-deps-${{ github.workspace }}-${{ hashFiles('scripts/build-deps.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/libplacebo-metal.patch', 'native/spirv-cross/**', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             player-macos-deps-${{ github.workspace }}-
 
@@ -87,6 +87,25 @@ jobs:
           python3 -m unittest discover -s tests -p test_release_archives.py
           rm -f "$ARTIFACT"
           scripts/package-macos.sh dist/Player.app "$ARTIFACT"
+
+      - name: FFmpeg checkasm
+        run: scripts/checkasm.sh aarch64-apple-darwin
+
+      - name: Smoke-test the extracted archive
+        run: |
+          smoke=$(mktemp -d)
+          tar -xJf "$ARTIFACT" -C "$smoke"
+          player="$smoke/Player.app/Contents/MacOS/player"
+          test -f "$smoke/Player.app/Contents/Frameworks/libavcodec.63.dylib"
+          test -f "$smoke/Player.app/Contents/Resources/licenses/FFmpeg-COPYING.LGPLv2.1"
+          "$player" --version
+          python3 - "$smoke/tone.wav" <<'PY'
+          import struct, sys
+          data = b"".join(struct.pack("<h", 0) for _ in range(800))
+          header = b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16) + b"data" + struct.pack("<I", len(data))
+          open(sys.argv[1], "wb").write(header + data)
+          PY
+          "$player" --no-config --vo=null --ao=null "$smoke/tone.wav"
 
       - uses: actions/upload-artifact@v7.0.2
         with:

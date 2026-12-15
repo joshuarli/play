@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 74
+Next: 75
 
 # Backlog
 
@@ -252,6 +252,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** Owner decision. Either fail with a clear "device busy" error naming the node, or keep falling through but report which device was chosen and why the preferred one was skipped. Decide whether shared-server output is a non-goal on Laputa, and whether to support S24_3LE.
 - **Fix with:** none
 - **Effort:** S
+
+### PLAY-74 · P3 · VA-API presentation is a host transfer; native Linux validation outstanding
+
+- **Area:** Linux video
+- **Where:** `crates/player-media/src/video.rs` (`configure`, `transfer_to_software`), `crates/player-engine/src/video.rs:50` (`PresentedFrame::from_frame` transfers hardware frames on non-macOS), `scripts/release-linux.sh` README
+- **Problem:** VA-API decode itself is wired into the scheduler: Linux defaults to `--hwdec=auto`, `player-media` creates a VA-API device when a DRM render node is present, and any failure falls back to software decode in `EngineVideo::open`. But every decoded VA-API frame is transferred to host memory (`av_hwframe_transfer_data`) before presentation, so playback pays a full-frame readback and gains no zero-copy benefit. No native Linux hardware run has validated frame delivery, seeking, or the transfer path on the vendored runtime; the x86 assembly build and checkasm gate run in CI, but comparative decode/startup/seek numbers on native Linux hardware do not exist yet.
+- **Recommendation:** On a Linux host with a VA-API driver and render node, validate hwdec end to end (frame counts and hashes against software decode, seek, fallback with the node hidden). Then present VA-API surfaces without the host transfer where the Vulkan output allows it (dmabuf import through libplacebo), keeping the transfer as fallback. Record native Linux checkasm counts and `scripts/bench.py` / `scripts/measure.sh final` numbers in `docs/metrics.md`.
+- **Fix with:** `os-boundaries`
+- **Effort:** L
 
 ## P4
 

@@ -70,14 +70,17 @@ class ReleaseArchiveTest(unittest.TestCase):
                 stage = root / "stage"
                 (stage / "bin").mkdir(parents=True)
                 (stage / "lib").mkdir()
+                (stage / "licenses").mkdir()
                 (stage / "README").write_text("readme")
                 (stage / "bin" / "player").write_text("player")
                 (stage / "bin" / "player").chmod(0o755)
                 (stage / "lib" / "libavformat.so.63").write_text("ffmpeg")
+                (stage / "licenses" / "FFmpeg-COPYING.LGPLv2.1").write_text("lgpl")
                 script = "package-linux.sh"
                 executable = "bin/player"
                 link = None
-                expected = ["README", "bin", "bin/player", "lib", "lib/libavformat.so.63"]
+                expected = ["README", "bin", "bin/player", "lib", "lib/libavformat.so.63",
+                            "licenses", "licenses/FFmpeg-COPYING.LGPLv2.1"]
             else:
                 self.skipTest("requires macOS or Linux")
             archive = root / "release.tar.xz"

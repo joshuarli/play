@@ -15,8 +15,13 @@ import sys
 ROOT = pathlib.Path(sys.argv[1])
 MODE = sys.argv[2]
 MANIFEST_ARG = sys.argv[3]
-FFMPEG_VERSION = "9.1"
-DECKARD_COMMIT = "31a051237911982f3ae045b5d26941ce8b323791"
+pin = {}
+for line in (ROOT / "vendor/ffmpeg/PIN").read_text().splitlines():
+    key, separator, value = line.partition("=")
+    if separator:
+        pin[key.strip()] = value.strip()
+FFMPEG_VERSION = pin["VERSION"]
+DECKARD_COMMIT = pin["DECKARD_COMMIT"]
 LIBRARIES = ["libavformat", "libavcodec", "libavutil", "libswscale"]
 NETWORK_SCHEMES = ROOT / "scripts" / "network-schemes.txt"
 LOCAL_PROTOCOLS = {"file", "pipe", "fd"}
@@ -79,8 +84,9 @@ def check():
     case(f"target is {target}", manifest.get("target") == target, manifest.get("target"))
     version = manifest.get("sources", {}).get("ffmpeg", {}).get("version")
     case(f"FFmpeg {FFMPEG_VERSION}", version == FFMPEG_VERSION, version)
-    commit = manifest.get("producer", {}).get("commit")
-    case("producer commit is the vendored Deckard revision", commit == DECKARD_COMMIT, commit)
+    commit = manifest.get("sources", {}).get("ffmpeg", {}).get("commit")
+    case("sources ffmpeg commit is the vendored Deckard revision", commit == DECKARD_COMMIT, commit)
+    case("producer commit records the Play revision", bool(manifest.get("producer", {}).get("commit")), manifest.get("producer", {}).get("commit"))
 
     enabled = {key: set(value) for key, value in manifest.get("components", {}).items()}
     case("no devices beyond the lavfi indev",

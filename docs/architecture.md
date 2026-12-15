@@ -66,7 +66,7 @@ Linux x86-64 musl uses the same engine and application as macOS. The platform sp
 ## Pins
 
 - mpv v0.41.0 is the compatibility reference for the CLI, IPC commands, and property names.
-- FFmpeg 9.1 (Deckard `31a051237911982f3ae045b5d26941ce8b323791` on base `0cad0744d7b8346c4100412f72cf338f814862d9`), vendored and stripped under `vendor/ffmpeg`, licensed LGPL version 2.1 or later.
+- FFmpeg 9.1 (Deckard on base `0cad0744d7b8346c4100412f72cf338f814862d9`; exact commit in `vendor/ffmpeg/PIN`), vendored and stripped under `vendor/ffmpeg`, licensed LGPL version 2.1 or later.
 - `rusty_aac` 2.0.1, vendored with Apache-2.0 licensing and no runtime dependencies. Default SIMD features are disabled. Its published archive and revision are recorded in `vendor/rusty-aac/UPSTREAM.md`.
 - `ruopus` 0.1.2 at `b7aab670bce04eaa10731b152e9834b89a21cde3`, vendored under `vendor/ruopus` (MIT) with a local FFT replacement for Symphonia's Opus codec; see `vendor/ruopus/UPSTREAM.md`.
 - Symphonia at `b6336209bb40d57e4ed71079cf7f7fc6c4626aae`, vendored under `vendor/symphonia` with its own license files; see `vendor/symphonia/UPSTREAM.md`.

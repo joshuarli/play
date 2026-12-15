@@ -8,8 +8,7 @@ pub const PREFIX_ENV: &str = "FFMPEG_PREFIX";
 pub const RPATH_ENV: &str = "PLAYER_FFMPEG_RPATH";
 pub const LINUX_DEFAULT_RPATH: &str = "$ORIGIN/../lib";
 pub const MACOS_DEFAULT_RPATH: &str = "@executable_path/../../../lib";
-pub const VENDORED_FFMPEG_VERSION: &str = "9.1";
-pub const VENDORED_DECKARD_COMMIT: &str = "31a051237911982f3ae045b5d26941ce8b323791";
+include!(concat!(env!("OUT_DIR"), "/ffmpeg_pin.rs"));
 const MANIFEST: &str = "share/ffmpeg-build/manifest.json";
 const HEADER: &str = "include/libavformat/avformat.h";
 
@@ -335,7 +334,7 @@ pub fn check_manifest(manifest: &Json, target: &str) -> Result<Vec<RuntimeLibrar
         (&["profile"][..], "vendored"),
         (&["target"][..], target),
         (&["sources", "ffmpeg", "version"][..], VENDORED_FFMPEG_VERSION),
-        (&["producer", "commit"][..], VENDORED_DECKARD_COMMIT),
+        (&["sources", "ffmpeg", "commit"][..], VENDORED_DECKARD_COMMIT),
         (&["release", "archive"][..], archive.as_str()),
     ];
     for (keys, want) in checks {
@@ -524,8 +523,8 @@ mod tests {
     fn manifest_names_the_deckard_revision() {
         let text = format!(
             r#"{{"profile": "vendored", "target": "{MACOS}",
-               "sources": {{"ffmpeg": {{"version": "{VENDORED_FFMPEG_VERSION}"}}}},
-               "producer": {{"commit": "{VENDORED_DECKARD_COMMIT}"}},
+               "sources": {{"ffmpeg": {{"version": "{VENDORED_FFMPEG_VERSION}", "commit": "{VENDORED_DECKARD_COMMIT}"}}}},
+               "producer": {{"commit": "{COMMIT}"}},
                "release": {{"archive": "ffmpeg-vendored-{VENDORED_FFMPEG_VERSION}-{MACOS}.tar.xz"}},
                "libraries": {{
                  "libavformat": {{"file": "lib/libavformat.63.dylib", "links": ["lib/libavformat.dylib"], "install_name": "@rpath/libavformat.63.dylib"}},

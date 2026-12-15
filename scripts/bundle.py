@@ -95,6 +95,9 @@ def resolve(dep):
         candidate = PREFIX / "lib" / name
         if candidate.exists():
             return candidate
+        candidate = RUNTIME / "lib" / name
+        if candidate.exists():
+            return candidate
         return RUST_TARGET / name
     if dep.startswith("@loader_path/"):
         return PREFIX / "lib" / dep[len("@loader_path/"):]
@@ -145,7 +148,7 @@ def main():
     linked_ffmpeg = {dep for dep in dependencies(executable) if dep in ffmpeg or "/libav" in dep or "/libsw" in dep}
     if linked_ffmpeg != ffmpeg:
         raise SystemExit(f"player links FFmpeg {sorted(linked_ffmpeg)}, the manifest wants {sorted(ffmpeg)}")
-    closure = collect(executable, ffmpeg)
+    closure = collect(executable, set())
     for name, source in closure.items():
         shutil.copy2(source, FRAMEWORKS / name)
 
@@ -198,7 +201,7 @@ def main():
                 )
 
     for rpath in rpaths_of(executable):
-        if not rpath.startswith("@"):
+        if not rpath.startswith("@") or rpath == "@executable_path/../../../lib":
             subprocess.run(
                 ["install_name_tool", "-delete_rpath", rpath, str(executable)],
                 check=True,
@@ -250,7 +253,7 @@ def main():
         "LSMinimumSystemVersion": "27.0",
         "NSHighResolutionCapable": True,
         "NSPrincipalClass": "NSApplication",
-        "PlayerFFmpegRuntime": f"{MANIFEST['sources']['ffmpeg']['version']}+vendored-{MANIFEST['producer']['commit']}",
+        "PlayerFFmpegRuntime": f"{MANIFEST['sources']['ffmpeg']['version']}+vendored-{MANIFEST['sources']['ffmpeg']['commit']}",
     }
     with open(APP / "Contents/Info.plist", "wb") as handle:
         plistlib.dump(info, handle, sort_keys=True)
@@ -262,6 +265,14 @@ def main():
         ).strip(),
     }
     (RESOURCES / "build.json").write_text(json.dumps(stamp, indent=2) + "\n")
+
+    licenses = RUNTIME / "share/ffmpeg-build/licenses"
+    if licenses.is_dir():
+        target = RESOURCES / "licenses"
+        target.mkdir(parents=True, exist_ok=True)
+        for path in sorted(licenses.iterdir()):
+            if path.is_file():
+                shutil.copy2(path, target / path.name)
 
     for binary in [executable] + list(FRAMEWORKS.glob("*.dylib")):
         subprocess.run(
@@ -282,8 +293,7 @@ def main():
     if RUNTIME_LINK.is_symlink():
         RUNTIME_LINK.unlink()
     elif RUNTIME_LINK.exists() and not (RUNTIME_LINK.is_dir() and remove_generated_linux_runtime_links()):
-        raise SystemExit(f"{RUNTIME_LINK} exists and is not the runtime link")
-    RUNTIME_LINK.symlink_to(os.path.relpath(RUNTIME / "lib", RUNTIME_LINK.parent))
+        raise SystemExit(f"{RUNTIME_LINK} exists and is not the generated runtime layout")
 
     print(f"bundled {APP}")
     print("frameworks: " + ", ".join(sorted(closure)))
