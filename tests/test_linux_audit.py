@@ -22,10 +22,14 @@ class LinuxAuditTest(unittest.TestCase):
             scripts.mkdir()
             shutil.copy2(ROOT / "scripts/audit-linux.sh", scripts / "audit-linux.sh")
             (scripts / "network-schemes.txt").write_text("http\nhttps\n")
-            (root / "ffmpeg-runtime.lock.json").write_text(json.dumps({"libraries": ["libavcodec"]}))
             manifest = root / ".work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/manifest.json"
             manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({"libraries": {"libavcodec": {"soname": "libavcodec.so.61"}}}))
+            manifest.write_text(json.dumps({"libraries": {
+                "libavformat": {"soname": "libavformat.so.61"},
+                "libavcodec": {"soname": "libavcodec.so.61"},
+                "libavutil": {"soname": "libavutil.so.59"},
+                "libswscale": {"soname": "libswscale.so.8"},
+            }}))
             player = root / "dist/player"
             player.parent.mkdir()
             self.executable(player, "#!/bin/sh\nprintf 'file://\\n'\n")
@@ -39,7 +43,7 @@ class LinuxAuditTest(unittest.TestCase):
 case "$1" in
   -SW) [ "${AUDIT_FIXTURE_FAIL:-}" = sections ] && exit 1; printf '%s\\n' '  [35] .got PROGBITS' ;;
   -sW) [ "${AUDIT_FIXTURE_FAIL:-}" = symbols ] && exit 1; printf '%b' "$AUDIT_FIXTURE_ELF_SYMBOLS" ;;
-  *) printf '%s\\n' ' 0x (NEEDED) Shared library: [libavcodec.so.61]' ' 0x (RUNPATH) Library runpath: [$ORIGIN/../lib]' ;;
+  *) printf '%s\\n' ' 0x (NEEDED) Shared library: [libavformat.so.61]' ' 0x (NEEDED) Shared library: [libavcodec.so.61]' ' 0x (NEEDED) Shared library: [libavutil.so.59]' ' 0x (NEEDED) Shared library: [libswscale.so.8]' ' 0x (RUNPATH) Library runpath: [$ORIGIN/../lib]' ;;
 esac
 ''')
             self.executable(tools / "nm", '''#!/bin/sh

@@ -2188,8 +2188,8 @@ def gate_meta(results, args):
         "docs/metrics.md", "docs/manual-checklist.md",
         "docs/ffmpeg.md", "docs/architecture.md", "docs/scope.md",
         "scripts/build.sh", "scripts/dev-deps.sh",
-        "ffmpeg-runtime.lock.json", "scripts/fetch-ffmpeg-runtime.sh", "scripts/fetch_ffmpeg_runtime.py",
-        "bootstrap/buildlib-run", "bootstrap/python.lock", "docs/buildlib-adoption.md",
+        "scripts/build-ffmpeg-vendored.sh", "vendor/ffmpeg/UPSTREAM.md",
+        "docs/buildlib-adoption.md",
         "scripts/measure.sh",
         "scripts/ffmpeg-manifest.sh",
         "scripts/audit.sh",
@@ -2241,7 +2241,7 @@ def gate_meta(results, args):
                   f"found: {', '.join(bad_temp)}")
 
     executable = [name for name in ("scripts/build.sh", "scripts/dev-deps.sh",
-                                    "scripts/fetch-ffmpeg-runtime.sh", "scripts/measure.sh",
+                                    "scripts/build-ffmpeg-vendored.sh", "scripts/measure.sh",
                                     "scripts/ffmpeg-manifest.sh",
                                     "scripts/manual-checklist.sh",
                                     "tests/run.sh", "tests/fixtures/gen.sh")
@@ -2351,20 +2351,22 @@ def gate_release(results, args):
                   ",".join(sorted(expected - present)))
     bundled_ffmpeg = sorted(name for name in present if re.match(r"lib(dav1d|z|av|sw)", name))
     results.check("release: FFmpeg not bundled", not bundled_ffmpeg, ",".join(bundled_ffmpeg))
-    pin = json.loads((ROOT / "ffmpeg-runtime.lock.json").read_text())
     runtime = Path(os.environ.get("FFMPEG_PREFIX")
                    or ROOT / ".work/deps/ffmpeg-runtime/aarch64-apple-darwin")
     manifest = json.loads((runtime / "share/ffmpeg-build/manifest.json").read_text())
-    wanted = sorted(manifest["libraries"][name]["install_name"] for name in pin["libraries"])
+    wanted = sorted(manifest["libraries"][name]["install_name"]
+                    for name in ("libavformat", "libavcodec", "libavutil", "libswscale"))
     linked_ffmpeg = sorted(
         line.strip().split(" (compatibility")[0]
         for line in subprocess.check_output(["otool", "-L", str(binary)], text=True).splitlines()[1:]
         if re.search(r"/lib(av|sw)", line)
     )
-    results.check("release: links the pinned FFmpeg runtime", linked_ffmpeg == wanted,
-                  f"links {linked_ffmpeg}, pin wants {wanted}")
+    results.check("release: links the vendored FFmpeg runtime", linked_ffmpeg == wanted,
+                  f"links {linked_ffmpeg}, manifest wants {wanted}")
+    runtime_release = (f"{manifest['sources']['ffmpeg']['version']}"
+                       f"+vendored-{manifest['producer']['commit']}")
     results.check("release: runtime release recorded",
-                  plist.get("PlayerFFmpegRuntime") == f"{pin['ffmpeg']}+{pin['release']}",
+                  plist.get("PlayerFFmpegRuntime") == runtime_release,
                   repr(plist.get("PlayerFFmpegRuntime")))
     text_stack = sorted(name for name in present
                         if re.match(r"lib(ass|fribidi|harfbuzz|freetype|fontconfig)\b", name))

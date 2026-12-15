@@ -36,6 +36,8 @@ pub(crate) const AVSEEK_SIZE: c_int = 0x10000;
 /// `AVERROR_EOF`, proven by the packet-drain tests on every platform.
 pub(crate) const AVERROR_EOF: c_int = -541478725;
 
+pub(crate) const AV_PROFILE_UNKNOWN: c_int = -99;
+
 /// `AVERROR(EAGAIN)`: the decoder's try-again signal is the negated
 /// platform errno, 35 on macOS and 11 on Linux.
 #[cfg(target_os = "macos")]

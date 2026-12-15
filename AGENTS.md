@@ -1,6 +1,6 @@
 # Repository guide
 
-Player is a local-only media player built on a Rust playback engine, the pinned shared FFmpeg n9.0.2 runtime, libplacebo, and an mpv-compatible application surface. The macOS release artifact is `dist/Player.app`; the Linux x86-64 musl artifact is `dist/player-x86_64-linux-musl.tar.xz`. The Cargo workspace manifest is at the repository root and the crates are under `crates/`.
+Player is a local-only media player built on a Rust playback engine, the vendored stripped FFmpeg 9.1 runtime, libplacebo, and an mpv-compatible application surface. The macOS release artifact is `dist/Player.app`; the Linux x86-64 musl artifact is `dist/player-x86_64-linux-musl.tar.xz`. The Cargo workspace manifest is at the repository root and the crates are under `crates/`.
 
 The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; it has no active campaign. Open tickets are in [TODO.md](TODO.md).
 
@@ -23,7 +23,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
 
 - Costs (M-series Mac, busy host, observations): `make test` 202 s warm; cold (empty `.work` and `target`) 481 s before it built the release app, which adds 287 s; it runs `build/mpv`, `scripts/release.sh`, then `tests/run.sh suite` (489 checks, workspace `cargo test` inside the `rust-link` gate). `make lint` 41 s warm, 187 s cold. Python unit tests are outside `make test`: `python3 -m unittest discover -s tests -p 'test_*.py'` 235 s, `-s scripts` 1 s (PLAY-56).
 - The `fixtures` gate compares stream structure against `tests/fixtures/manifest.json` on every platform; byte hashes vary with the host's encoder libraries.
-- CI: `ci.yml` (Linux musl container) runs `make test` on pull requests; `lint.yml` runs `make lint`; the Linux job also runs `tests/test_ffmpeg_fetch.py` in the Linux container; `macos.yml` builds and verifies the app and runs no tests.
+- CI: `ci.yml` (Linux musl container) runs `make test` on pull requests; `lint.yml` runs `make lint`; `macos.yml` builds and verifies the app and runs no tests.
 - Guards by boundary (gates are `tests/run.sh GATE`; unit tests ship in each crate):
   - CLI flags, help text, exit codes: gates `cli`, `cli-help`; `crates/player-app/src/options.rs` tests.
   - Local-only input and wrappers: `local-only`, `local-paths`; `crates/player-core/src/input.rs` tests; `scripts/audit.sh`.
@@ -34,7 +34,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
   - The `linux-audio` gate covers device-selection errors, and the virtio-snd guest verifies PCM output. The `audio` gate covers CoreAudio. See the [Linux PCM gate](docs/linux.md#alsa-pcm) and the [hardware checklist](docs/manual-checklist.md).
 - Performance workload: `scripts/measure.sh final` against the budgets in `docs/metrics.md` (CPU and RSS during playback), plus `scripts/bench.py`. Owner-run, not part of `make test`.
 - Components (first-party lines; the repository is over 50k with vendored code): playback (14.2k: player-core, -media, -audio, -engine, -backend), presentation (8.1k: player-output, -display, -overlay), application (9.3k: player-app, -tui, -gui, -build), harness (9.6k: tests, scripts, docker, native).
-- Vendored trees (`UPSTREAM.md` in each): `vendor/rusty-aac` is crates.io 2.0.1 from Remade-With-Rust/remade_ffmpeg_rs at `14e8508`, pristine; `vendor/ruopus` is crates.io 0.1.2 from jmg049/ruopus at `b7aab67`, modified (FFT); `vendor/symphonia` is joshuarli/symphonia at `b633620` (derived from pdeljanov/Symphonia 0.6.1), modified (AAC layouts, surround Opus). Fork differences were not diffed.
+- Vendored trees (`UPSTREAM.md` in each): `vendor/rusty-aac` is crates.io 2.0.1 from Remade-With-Rust/remade_ffmpeg_rs at `14e8508`, pristine; `vendor/ruopus` is crates.io 0.1.2 from jmg049/ruopus at `b7aab67`, modified (FFT); `vendor/symphonia` is joshuarli/symphonia at `b633620` (derived from pdeljanov/Symphonia 0.6.1), modified (AAC layouts, surround Opus). Fork differences were not diffed. `vendor/ffmpeg` is timsoret/deckard-ffmpeg `deckard/9.1` at `31a0512` (FFmpeg 9.1 + Deckard patches), stripped to Play's component set and built via `scripts/build-ffmpeg-vendored.sh` (see `docs/ffmpeg.md`); it is the production runtime.
 
 ## Invariants
 
@@ -53,7 +53,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
 - [docs/linux.md](docs/linux.md): Linux runtime set, container, headless gates, ALSA, fixtures.
 - [docs/architecture.md](docs/architecture.md): ownership boundaries, playback pipeline, OSC, renderer, release closure.
 - [docs/scope.md](docs/scope.md): input boundary, retained and removed modules, CLI.
-- [docs/ffmpeg.md](docs/ffmpeg.md): FFmpeg runtime pin, installed layout, fetch, link, and gates.
+- [docs/ffmpeg.md](docs/ffmpeg.md): FFmpeg vendored build, installed layout, link, and gates.
 - [docs/metrics.md](docs/metrics.md): measurement history and release budgets.
 - [docs/manual-checklist.md](docs/manual-checklist.md): owner-run visual and audio checks.
 - [docs/buildlib-adoption.md](docs/buildlib-adoption.md): BLD-2 record of the verified FFmpeg runtime acquisition.

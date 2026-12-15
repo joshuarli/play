@@ -1,0 +1,250 @@
+diff --git a/src/lib.c b/src/lib.c
+index 37a3751..7a46b21 100644
+--- a/src/lib.c
++++ b/src/lib.c
+@@ -47,6 +47,7 @@
+ #include "src/obu.h"
+ #include "src/qm.h"
+ #include "src/ref.h"
++#include "src/scan.h"
+ #include "src/thread_task.h"
+ #include "src/wedge.h"
+ 
+@@ -55,6 +56,7 @@ static COLD void init_internal(void) {
+     dav1d_init_ii_wedge_masks();
+     dav1d_init_intra_edge_tree();
+     dav1d_init_qm_tables();
++    dav1d_init_scan_ctx_tables();
+     dav1d_init_thread();
+ }
+ 
+diff --git a/src/recon_tmpl.c b/src/recon_tmpl.c
+index 468b184..80180f6 100644
+--- a/src/recon_tmpl.c
++++ b/src/recon_tmpl.c
+@@ -295,6 +295,18 @@ static inline unsigned get_dc_sign_ctx(const int /*enum RectTxfmSize*/ tx,
+     return (s != 0) + (s > 0);
+ }
+ 
++static inline unsigned get_lo_ctx_2d(const uint8_t *const levels,
++                                     unsigned *const hi_mag,
++                                     const unsigned offset,
++                                     const ptrdiff_t stride)
++{
++    unsigned mag = levels[0 * stride + 1] + levels[1 * stride + 0] +
++                   levels[1 * stride + 1];
++    *hi_mag = mag;
++    mag += levels[0 * stride + 2] + levels[2 * stride + 0];
++    return offset + (mag > 512 ? 4 : (mag + 64) >> 7);
++}
++
+ static inline unsigned get_lo_ctx(const uint8_t *const levels,
+                                   const enum TxClass tx_class,
+                                   unsigned *const hi_mag,
+@@ -547,19 +559,80 @@ static int decode_coefs(Dav1dTaskContext *const t,
+         } \
+         break
+ 
+-        const uint16_t *scan;
++        const uint16_t *const scan = NULL;
+         switch (tx_class) {
+         case TX_CLASS_2D: {
+             uint16_t (*const lo_cdf)[4] = ts->cdf.coef.base_tok_2d[tx_ctx];
+-            const unsigned nonsquare_tx = tx >= RTX_4X8;
+-            const uint8_t (*const lo_ctx_offsets)[5] =
+-                dav1d_lo_ctx_offsets[nonsquare_tx + (tx & nonsquare_tx)];
+-            scan = dav1d_scans[tx];
++            const uint16_t *const scan_ctx = dav1d_scan_ctx[tx];
+             const ptrdiff_t stride = 4 << slh;
+-            const unsigned shift = slh + 2, shift2 = 0;
+-            const unsigned mask = (4 << slh) - 1;
++            uint8_t *level;
+             memset(levels, 0, stride * ((4 << slw) + 2));
+-            DECODE_COEFS_CLASS(TX_CLASS_2D);
++            {
++                const unsigned desc = scan_ctx[eob];
++                rc = desc & 0x3ff;
++                if (dbg)
++                    printf("Post-lo_tok[%d][%d][%d][%d=%d=%d]: r=%d\n",
++                           t_dim->ctx, chroma, ctx, eob, rc, tok, ts->msac.rng);
++                if (eob_tok == 2) {
++                    ctx = (desc & 0x8000u) ? 14 : 7;
++                    tok = dav1d_msac_decode_hi_tok(&ts->msac, hi_cdf[ctx]);
++                    level_tok = tok + (3 << 6);
++                    if (dbg)
++                        printf("Post-hi_tok[%d][%d][%d][%d=%d=%d]: r=%d\n",
++                               imin(t_dim->ctx, 3), chroma, ctx, eob, rc, tok,
++                               ts->msac.rng);
++                }
++                cf[rc] = tok << 11;
++                level = levels + rc;
++                *level = (uint8_t) level_tok;
++                for (int i = eob - 1; i > 0; i--) { /* ac */
++                    const unsigned desc_i = scan_ctx[i];
++                    const unsigned rc_i = desc_i & 0x3ff;
++                    level = levels + rc_i;
++                    ctx = get_lo_ctx_2d(level, &mag, (desc_i >> 10) & 0x1f, stride);
++                    tok = dav1d_msac_decode_symbol_adapt4(&ts->msac, lo_cdf[ctx], 3);
++                    if (dbg)
++                        printf("Post-lo_tok[%d][%d][%d][%d=%d=%d]: r=%d\n",
++                               t_dim->ctx, chroma, ctx, i, rc_i, tok, ts->msac.rng);
++                    if (tok == 3) {
++                        mag &= 63;
++                        ctx = ((desc_i & 0x8000u) ? 14 : 7) +
++                              (mag > 12 ? 6 : (mag + 1) >> 1);
++                        tok = dav1d_msac_decode_hi_tok(&ts->msac, hi_cdf[ctx]);
++                        if (dbg)
++                            printf("Post-hi_tok[%d][%d][%d][%d=%d=%d]: r=%d\n",
++                                   imin(t_dim->ctx, 3), chroma, ctx, i, rc_i, tok,
++                                   ts->msac.rng);
++                        *level = (uint8_t) (tok + (3 << 6));
++                        cf[rc_i] = (tok << 11) | rc;
++                        rc = rc_i;
++                    } else {
++                        /* 0x1 for tok, 0x7ff as bitmask for rc, 0x41 for level_tok */
++                        tok *= 0x17ff41;
++                        *level = (uint8_t) tok;
++                        /* tok ? (tok << 11) | rc : 0 */
++                        tok = (tok >> 9) & (rc + ~0x7ffu);
++                        if (tok) rc = rc_i;
++                        cf[rc_i] = tok;
++                    }
++                }
++                /* dc */
++                dc_tok = dav1d_msac_decode_symbol_adapt4(&ts->msac, lo_cdf[0], 3);
++                if (dbg)
++                    printf("Post-dc_lo_tok[%d][%d][%d][%d]: r=%d\n",
++                           t_dim->ctx, chroma, 0, dc_tok, ts->msac.rng);
++                if (dc_tok == 3) {
++                    mag = levels[0 * stride + 1] + levels[1 * stride + 0] +
++                          levels[1 * stride + 1];
++                    mag &= 63;
++                    ctx = mag > 12 ? 6 : (mag + 1) >> 1;
++                    dc_tok = dav1d_msac_decode_hi_tok(&ts->msac, hi_cdf[ctx]);
++                    if (dbg)
++                        printf("Post-dc_hi_tok[%d][%d][0][%d]: r=%d\n",
++                               imin(t_dim->ctx, 3), chroma, dc_tok, ts->msac.rng);
++                }
++            }
++            break;
+         }
+         case TX_CLASS_H: {
+             uint16_t (*const lo_cdf)[4] = ts->cdf.coef.base_tok_1d[tx_ctx];
+diff --git a/src/scan.c b/src/scan.c
+index 6f9dc03..400cda7 100644
+--- a/src/scan.c
++++ b/src/scan.c
+@@ -31,6 +31,7 @@
+ #include "common/intops.h"
+ 
+ #include "src/scan.h"
++#include "src/tables.h"
+ #include "src/thread.h"
+ 
+ static const uint16_t ALIGN(scan_4x4[], 32) = {
+@@ -373,3 +374,90 @@ const uint8_t *const dav1d_last_nonzero_col_from_eob[N_RECT_TX_SIZES] = {
+     [RTX_16X64] = last_nonzero_col_from_eob_16x32,
+     [RTX_64X16] = last_nonzero_col_from_eob_32x16,
+ };
++
++static uint16_t ALIGN(scan_ctx_4x4[16], 32);
++static uint16_t ALIGN(scan_ctx_8x8[64], 32);
++static uint16_t ALIGN(scan_ctx_16x16[256], 32);
++static uint16_t ALIGN(scan_ctx_32x32[1024], 32);
++static uint16_t ALIGN(scan_ctx_4x8[32], 32);
++static uint16_t ALIGN(scan_ctx_8x4[32], 32);
++static uint16_t ALIGN(scan_ctx_8x16[128], 32);
++static uint16_t ALIGN(scan_ctx_16x8[128], 32);
++static uint16_t ALIGN(scan_ctx_16x32[512], 32);
++static uint16_t ALIGN(scan_ctx_32x16[512], 32);
++static uint16_t ALIGN(scan_ctx_32x64[1024], 32);
++static uint16_t ALIGN(scan_ctx_64x32[1024], 32);
++static uint16_t ALIGN(scan_ctx_4x16[64], 32);
++static uint16_t ALIGN(scan_ctx_16x4[64], 32);
++static uint16_t ALIGN(scan_ctx_8x32[256], 32);
++static uint16_t ALIGN(scan_ctx_32x8[256], 32);
++
++static COLD void init_scan_ctx_tbl(uint16_t *const dst,
++                                   const uint16_t *const scan,
++                                   const enum RectTxfmSize tx)
++{
++    const TxfmInfo *const t_dim = &dav1d_txfm_dimensions[tx];
++    const int slw = imin(t_dim->lw, TX_32X32);
++    const int slh = imin(t_dim->lh, TX_32X32);
++    const unsigned shift = slh + 2;
++    const unsigned mask = (4u << slh) - 1;
++    const unsigned n = (4u << slw) * (4u << slh);
++    const unsigned nonsquare_tx = tx >= RTX_4X8;
++    const uint8_t (*const lo_ctx_offsets)[5] =
++        dav1d_lo_ctx_offsets[nonsquare_tx + (tx & nonsquare_tx)];
++
++    for (unsigned i = 0; i < n; i++) {
++        const unsigned rc = scan[i];
++        const unsigned x = rc >> shift;
++        const unsigned y = rc & mask;
++        const unsigned off = lo_ctx_offsets[umin(y, 4)][umin(x, 4)];
++        const unsigned hi = (x | y) > 1;
++        dst[i] = (uint16_t) (rc | (off << 10) | (hi << 15));
++    }
++}
++
++static COLD void init_scan_ctx_internal(void) {
++    init_scan_ctx_tbl(scan_ctx_4x4,   scan_4x4,    TX_4X4);
++    init_scan_ctx_tbl(scan_ctx_8x8,   scan_8x8,    TX_8X8);
++    init_scan_ctx_tbl(scan_ctx_16x16, scan_16x16,  TX_16X16);
++    init_scan_ctx_tbl(scan_ctx_32x32, scan_32x32,  TX_32X32);
++    init_scan_ctx_tbl(scan_ctx_4x8,   scan_4x8,    RTX_4X8);
++    init_scan_ctx_tbl(scan_ctx_8x4,   scan_8x4,    RTX_8X4);
++    init_scan_ctx_tbl(scan_ctx_8x16,  scan_8x16,   RTX_8X16);
++    init_scan_ctx_tbl(scan_ctx_16x8,  scan_16x8,   RTX_16X8);
++    init_scan_ctx_tbl(scan_ctx_16x32, scan_16x32,  RTX_16X32);
++    init_scan_ctx_tbl(scan_ctx_32x16, scan_32x16,  RTX_32X16);
++    init_scan_ctx_tbl(scan_ctx_32x64, scan_32x32,  RTX_32X64);
++    init_scan_ctx_tbl(scan_ctx_64x32, scan_32x32,  RTX_64X32);
++    init_scan_ctx_tbl(scan_ctx_4x16,  scan_4x16,   RTX_4X16);
++    init_scan_ctx_tbl(scan_ctx_16x4,  scan_16x4,   RTX_16X4);
++    init_scan_ctx_tbl(scan_ctx_8x32,  scan_8x32,   RTX_8X32);
++    init_scan_ctx_tbl(scan_ctx_32x8,  scan_32x8,   RTX_32X8);
++}
++
++COLD void dav1d_init_scan_ctx_tables(void) {
++    static pthread_once_t initted = PTHREAD_ONCE_INIT;
++    pthread_once(&initted, init_scan_ctx_internal);
++}
++
++const uint16_t *const dav1d_scan_ctx[N_RECT_TX_SIZES] = {
++    [ TX_4X4  ] = scan_ctx_4x4,
++    [ TX_8X8  ] = scan_ctx_8x8,
++    [ TX_16X16] = scan_ctx_16x16,
++    [ TX_32X32] = scan_ctx_32x32,
++    [ TX_64X64] = scan_ctx_32x32,
++    [RTX_4X8  ] = scan_ctx_4x8,
++    [RTX_8X4  ] = scan_ctx_8x4,
++    [RTX_8X16 ] = scan_ctx_8x16,
++    [RTX_16X8 ] = scan_ctx_16x8,
++    [RTX_16X32] = scan_ctx_16x32,
++    [RTX_32X16] = scan_ctx_32x16,
++    [RTX_32X64] = scan_ctx_32x64,
++    [RTX_64X32] = scan_ctx_64x32,
++    [RTX_4X16 ] = scan_ctx_4x16,
++    [RTX_16X4 ] = scan_ctx_16x4,
++    [RTX_8X32 ] = scan_ctx_8x32,
++    [RTX_32X8 ] = scan_ctx_32x8,
++    [RTX_16X64] = scan_ctx_16x32,
++    [RTX_64X16] = scan_ctx_32x16,
++};
+diff --git a/src/scan.h b/src/scan.h
+index 2bd0b5b..5e4232b 100644
+--- a/src/scan.h
++++ b/src/scan.h
+@@ -33,8 +33,10 @@
+ #include "src/levels.h"
+ 
+ EXTERN const uint16_t *const dav1d_scans[N_RECT_TX_SIZES];
++EXTERN const uint16_t *const dav1d_scan_ctx[N_RECT_TX_SIZES];
+ EXTERN const uint8_t *const dav1d_last_nonzero_col_from_eob[N_RECT_TX_SIZES];
+ 
+ void dav1d_init_last_nonzero_col_from_eob_tables(void);
++void dav1d_init_scan_ctx_tables(void);
+ 
+ #endif /* DAV1D_SRC_SCAN_H */
