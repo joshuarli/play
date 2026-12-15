@@ -24,8 +24,9 @@ ICD_DIR = RESOURCES / "vulkan/icd.d"
 MOLTENVK_LIB = PREFIX / "lib/libMoltenVK.dylib"
 MOLTENVK_ICD = PREFIX / "share/vulkan/icd.d/MoltenVK_icd.json"
 TARGET = "aarch64-apple-darwin"
-PIN = json.loads((ROOT / "ffmpeg-runtime.lock.json").read_text())
 RUNTIME = Path(os.environ.get("FFMPEG_PREFIX") or ROOT / ".work/deps/ffmpeg-runtime" / TARGET)
+MANIFEST = json.loads((RUNTIME / "share/ffmpeg-build/manifest.json").read_text())
+FFMPEG_LIBRARIES = ("libavformat", "libavcodec", "libavutil", "libswscale")
 RUNTIME_LINK = ROOT / "dist/lib"
 
 
@@ -52,8 +53,7 @@ def remove_generated_linux_runtime_links():
 
 
 def runtime_install_names():
-    manifest = json.loads((RUNTIME / "share/ffmpeg-build/manifest.json").read_text())
-    return {manifest["libraries"][name]["install_name"] for name in PIN["libraries"]}
+    return {MANIFEST["libraries"][name]["install_name"] for name in FFMPEG_LIBRARIES}
 
 
 def package_version():
@@ -144,7 +144,7 @@ def main():
     ffmpeg = runtime_install_names()
     linked_ffmpeg = {dep for dep in dependencies(executable) if dep in ffmpeg or "/libav" in dep or "/libsw" in dep}
     if linked_ffmpeg != ffmpeg:
-        raise SystemExit(f"player links FFmpeg {sorted(linked_ffmpeg)}, the pin wants {sorted(ffmpeg)}")
+        raise SystemExit(f"player links FFmpeg {sorted(linked_ffmpeg)}, the manifest wants {sorted(ffmpeg)}")
     closure = collect(executable, ffmpeg)
     for name, source in closure.items():
         shutil.copy2(source, FRAMEWORKS / name)
@@ -250,7 +250,7 @@ def main():
         "LSMinimumSystemVersion": "27.0",
         "NSHighResolutionCapable": True,
         "NSPrincipalClass": "NSApplication",
-        "PlayerFFmpegRuntime": f"{PIN['ffmpeg']}+{PIN['release']}",
+        "PlayerFFmpegRuntime": f"{MANIFEST['sources']['ffmpeg']['version']}+vendored-{MANIFEST['producer']['commit']}",
     }
     with open(APP / "Contents/Info.plist", "wb") as handle:
         plistlib.dump(info, handle, sort_keys=True)

@@ -58,7 +58,7 @@ jobs:
           path: |
             .work/deps/release
             target
-          key: player-macos-deps-${{ github.workspace }}-${{ hashFiles('scripts/build-deps.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/libplacebo-metal.patch', 'native/spirv-cross/**', 'ffmpeg-runtime.lock.json', 'scripts/fetch-ffmpeg-runtime.sh', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: player-macos-deps-${{ github.workspace }}-${{ hashFiles('scripts/build-deps.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/libplacebo-metal.patch', 'native/spirv-cross/**', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             player-macos-deps-${{ github.workspace }}-
 

@@ -5,8 +5,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 case "$(uname -s)" in
-    Darwin) "$ROOT/scripts/fetch-ffmpeg-runtime.sh" aarch64-apple-darwin ;;
-    Linux) "$ROOT/scripts/fetch-ffmpeg-runtime.sh" x86_64-unknown-linux-musl ;;
+    Darwin) "$ROOT/scripts/build-ffmpeg-vendored.sh" aarch64-apple-darwin ;;
+    Linux) "$ROOT/scripts/build-ffmpeg-vendored.sh" x86_64-unknown-linux-musl ;;
 esac
 
 if [ "$(uname -s)" = "Linux" ]; then

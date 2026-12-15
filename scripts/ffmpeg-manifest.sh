@@ -15,7 +15,9 @@ import sys
 ROOT = pathlib.Path(sys.argv[1])
 MODE = sys.argv[2]
 MANIFEST_ARG = sys.argv[3]
-PIN = ROOT / "ffmpeg-runtime.lock.json"
+FFMPEG_VERSION = "9.1"
+DECKARD_COMMIT = "31a051237911982f3ae045b5d26941ce8b323791"
+LIBRARIES = ["libavformat", "libavcodec", "libavutil", "libswscale"]
 NETWORK_SCHEMES = ROOT / "scripts" / "network-schemes.txt"
 LOCAL_PROTOCOLS = {"file", "pipe", "fd"}
 TARGETS = {"Darwin": "aarch64-apple-darwin", "Linux": "x86_64-unknown-linux-musl"}
@@ -50,7 +52,6 @@ def check():
     target = TARGETS.get(platform.system())
     if target is None:
         raise SystemExit(f"ffmpeg-audit: unsupported platform {platform.system()}")
-    pin = json.loads(PIN.read_text())
     path = manifest_path(target)
     results = []
 
@@ -69,18 +70,17 @@ def check():
     try:
         manifest = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
-        case("manifest readable", False, f"{exc}; run scripts/fetch-ffmpeg-runtime.sh {target}")
+        case("manifest readable", False, f"{exc}; run scripts/build-ffmpeg-vendored.sh {target}")
         print(f"TOTAL 0 passed, {len(results)} failed")
         return 1
     case("manifest readable", True)
 
-    case("profile is runtime", manifest.get("profile") == "runtime", manifest.get("profile"))
+    case("profile is vendored", manifest.get("profile") == "vendored", manifest.get("profile"))
     case(f"target is {target}", manifest.get("target") == target, manifest.get("target"))
     version = manifest.get("sources", {}).get("ffmpeg", {}).get("version")
-    case(f"FFmpeg {pin['ffmpeg']}", version == pin["ffmpeg"], version)
+    case(f"FFmpeg {FFMPEG_VERSION}", version == FFMPEG_VERSION, version)
     commit = manifest.get("producer", {}).get("commit")
-    want = pin["release"].removeprefix("release-")
-    case(f"release {pin['release']} matches the pin", commit == want, commit)
+    case("producer commit is the vendored Deckard revision", commit == DECKARD_COMMIT, commit)
 
     enabled = {key: set(value) for key, value in manifest.get("components", {}).items()}
     case("no devices beyond the lavfi indev",
@@ -99,8 +99,8 @@ def check():
 
     libraries = manifest.get("libraries", {})
     identity = "install_name" if target.endswith("-apple-darwin") else "soname"
-    missing = [name for name in pin["libraries"] if not libraries.get(name, {}).get(identity)]
-    case(f"pinned libraries carry a {identity}", not missing, f"missing: {missing}")
+    missing = [name for name in LIBRARIES if not libraries.get(name, {}).get(identity)]
+    case(f"runtime libraries carry a {identity}", not missing, f"missing: {missing}")
 
     required = {key: set(value) for key, value in REQUIRED.items()}
     for key, value in REQUIRED_BY_TARGET[target].items():
@@ -109,7 +109,7 @@ def check():
         missing = names - enabled.get(category, set())
         case(f"required playback {category} present", not missing, f"missing: {sorted(missing)}")
 
-    case("license is GPL version 2 or later", manifest.get("license") == "GPL version 2 or later",
+    case("license is LGPL version 2.1 or later", manifest.get("license") == "LGPL version 2.1 or later",
          manifest.get("license"))
     if target.endswith("-linux-musl"):
         missing_va = [name for name in ("libva", "libva-drm") if not libraries.get(name, {}).get("soname")]

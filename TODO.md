@@ -274,11 +274,3 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** test-audit
 - **Effort:** S
 
-### PLAY-73 · P2 · Promote the vendored Deckard FFmpeg only after Linux, sanitizer, and hardware evidence
-
-- **Area:** FFmpeg runtime · build
-- **Where:** vendor/ffmpeg, scripts/build-ffmpeg-vendored.sh, crates/player-build (profile-selected manifest check), docs/ffmpeg.md
-- **Problem:** the vendored Deckard 9.1 build is verified on aarch64 macOS only (workspace tests, Play gates, checkasm, bit-identical differential decode; MP4 open ~9x in a probe). The Linux musl build path was never run (no container available), no ASan/UBSan pass ran over the stripped tree, hardware decode (VideoToolbox/VA-API) and Play-level CPU/RSS were not benchmarked, and release packaging still assumes the producer runtime layout (bundled zlib/libva, install names, audit gates).
-- **Recommendation:** run the container build + Linux gates + VA-API checks, an ASan/UBSan build with the corpus and mutated fixtures, and Play-level benchmarks; then either promote (replace ffmpeg-runtime.lock.json fetch machinery with the vendored build and delete the superseded path) or record why not. Keep the pinned runtime as control until then.
-- **Fix with:** (owner-run verification, then a normal change)
-- **Effort:** M

@@ -1,5 +1,7 @@
 # Buildlib adoption: FFmpeg runtime acquisition
 
+Superseded: Play now builds its vendored FFmpeg (`vendor/ffmpeg`) directly with `scripts/build-ffmpeg-vendored.sh`; the fetch machinery described below was deleted with the pinned producer runtime. This record stays as the historical account of the acquisition design. See `docs/ffmpeg.md`.
+
 This is the BLD-2 pilot record for `play`. It covers the verified acquisition in
 `scripts/fetch-ffmpeg-runtime.sh`; it does not change release packaging, the runtime
 contract, the application layout or any public Make target.

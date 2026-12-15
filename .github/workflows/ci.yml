@@ -42,7 +42,7 @@ jobs:
             .work/deps/rust-fontconfig
             .work/deps/ffmpeg-runtime
             .work/home/cargo
-          key: player-linux-deps-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'ffmpeg-runtime.lock.json', 'scripts/fetch-ffmpeg-runtime.sh', 'scripts/fetch_ffmpeg_runtime.py', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: player-linux-deps-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             player-linux-deps-
 
@@ -55,8 +55,6 @@ jobs:
       - name: Test
         run: make test
 
-      - name: FFmpeg fetch boundary tests
-        run: scripts/linux-container.sh python3 -m unittest tests.test_ffmpeg_fetch -v
 
       - uses: laputa-systems/buildlib/setup@v0.15.0
         with:

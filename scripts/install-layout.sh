@@ -22,7 +22,7 @@ case "$(uname -s)" in
 esac
 runtime_lib="${FFMPEG_PREFIX:-$ROOT/.work/deps/ffmpeg-runtime/$target}/lib"
 [ -d "$runtime_lib" ] || {
-    printf 'error: no FFmpeg runtime libraries at %s; run scripts/fetch-ffmpeg-runtime.sh %s\n' "$runtime_lib" "$target" >&2
+    printf 'error: no FFmpeg runtime libraries at %s; run scripts/build-ffmpeg-vendored.sh %s\n' "$runtime_lib" "$target" >&2
     exit 1
 }
 

@@ -18,24 +18,24 @@ runtime_packages=$(apk list -I 2>/dev/null |
     exit 1
 }
 
-runtime=$(python3 -c 'import json, sys; pin = json.load(open(sys.argv[1])); print(pin["ffmpeg"] + "+" + pin["release"])' "$ROOT/ffmpeg-runtime.lock.json")
-ffmpeg=${runtime%%+*}
+runtime=$(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["sources"]["ffmpeg"]["version"] + "+vendored-" + m["producer"]["commit"])' "$ROOT/.work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/manifest.json")
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 install -m 755 "$DIST/player" "$STAGE/player"
+python3 -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], symlinks=False)' "$DIST/lib" "$STAGE/lib"
 cat >"$STAGE/README" <<README
 Player for Linux x86-64 on musl
 
 It plays local files only, with vo=gpu-next over Vulkan and Wayland and ALSA
-audio. It links the shared FFmpeg runtime from laputa-systems/ffmpeg-build:
+audio. It links the vendored FFmpeg runtime built from this repository's
+stripped Deckard-derived FFmpeg 9.1 tree (LGPL), bundled under lib/:
 
 FFmpeg runtime: $runtime
 
-Install it from ffmpeg-runtime-$ffmpeg-x86_64-unknown-linux-musl.tar.xz
-and put player in a bin/ directory whose sibling lib/ holds that runtime's
-lib/ (the runtime's own bin/, or a prefix where lib links to it) that also
-holds librust_fontconfig.so.5.0.2, built from laputa-systems/rust-fontconfig
+The lib/ directory in this archive holds that runtime's libraries
+(libavformat, libavcodec, libavutil, libswscale, plus bundled libva and
+libdrm) and librust_fontconfig.so.5.0.2, built from laputa-systems/rust-fontconfig
 tag v5.0.2-laputa.2 (on Laputa it is the system rust-fontconfig package).
 player finds the libraries through RUNPATH \$ORIGIN/../lib; a symlink to player
 elsewhere on PATH works.
@@ -65,15 +65,14 @@ mkdir -p "$DIST"
 
 VERIFY="$ROOT/.work/tmp/release-linux-verify"
 rm -rf "$VERIFY"
-mkdir -p "$VERIFY/bin"
+mkdir -p "$VERIFY"
 (cd "$DIST" && sha256sum -c "$NAME.tar.xz.sha256")
-tar -xJf "$TARBALL" -C "$VERIFY/bin"
-[ "$(ls "$VERIFY/bin" | sort | tr '\n' ' ')" = "README player " ] || {
-    printf 'error: unexpected tarball contents: %s\n' "$(ls "$VERIFY/bin")" >&2
+tar -xJf "$TARBALL" -C "$VERIFY"
+[ "$(ls "$VERIFY" | sort | tr '\n' ' ')" = "README lib player " ] || {
+    printf 'error: unexpected tarball contents: %s\n' "$(ls "$VERIFY")" >&2
     exit 1
 }
-cmp "$VERIFY/bin/player" "$DIST/player"
-ln -s "$(readlink -f "$DIST/lib")" "$VERIFY/lib"
-"$VERIFY/bin/player" --version | sed -n 1,3p
-PLAYER="$VERIFY/bin/player" "$ROOT/scripts/audit-linux.sh" >/dev/null
+cmp "$VERIFY/player" "$DIST/player"
+"$VERIFY/player" --version | sed -n 1,3p
+PLAYER="$VERIFY/player" "$ROOT/scripts/audit-linux.sh" >/dev/null
 printf 'release-linux: %s\n' "$TARBALL"

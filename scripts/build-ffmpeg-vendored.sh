@@ -7,10 +7,18 @@ SRC="$ROOT/vendor/ffmpeg"
 WORK="$ROOT/.work/tmp/ffmpeg-vendored/$TARGET"
 BUILD="$WORK/build"
 DAV1D_PREFIX="$ROOT/.work/deps/dav1d-vendored/$TARGET"
-PREFIX="$ROOT/.work/deps/ffmpeg-vendored/$TARGET"
+ZLIB_PREFIX="$ROOT/.work/deps/zlib-vendored/$TARGET"
+VA_PREFIX="$ROOT/.work/deps/va-vendored/$TARGET"
+PREFIX="$ROOT/.work/deps/ffmpeg-runtime/$TARGET"
 DAV1D_COMMIT=12da134eb39c7889724a90286e8383312cc62d0e
 DAV1D_SHA256=57670b70ffeb34e0a1583eca1c8c5f68ec8f70c3f0fd3419ad71286cf21476d7
 DECKARD_COMMIT=31a051237911982f3ae045b5d26941ce8b323791
+ZLIB_VERSION=1.3.2
+ZLIB_SHA256=d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3
+LIBDRM_VERSION=2.4.122
+LIBDRM_SHA256=d9f5079b777dffca9300ccc56b10a93588cdfbc9dde2fae111940dfb6292f251
+LIBVA_VERSION=2.22.0
+LIBVA_SHA256=e3da2250654c8d52b3f59f8cb3f3d8e7fb1a2ee64378dbc400fbc5663de7edb8
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
 
 case "$TARGET" in
@@ -37,6 +45,33 @@ if [ "$HOST_OS" = linux ]; then
 else
     CFLAGS_EXTRA="-O2 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-27.0}"
     LDFLAGS_EXTRA="-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-27.0}"
+fi
+
+DEP_CFLAGS="-I$DAV1D_PREFIX/include -I$ZLIB_PREFIX/include"
+DEP_LDFLAGS="-L$DAV1D_PREFIX/lib -L$ZLIB_PREFIX/lib"
+DEP_PKGCONFIG="$DAV1D_PREFIX/lib/pkgconfig:$ZLIB_PREFIX/lib/pkgconfig"
+if [ "$HOST_OS" = linux ]; then
+    PLATFORM_FLAGS="--enable-vaapi --enable-libdrm"
+    DEP_CFLAGS="$DEP_CFLAGS -I$VA_PREFIX/include"
+    DEP_LDFLAGS="$DEP_LDFLAGS -L$VA_PREFIX/lib"
+    DEP_PKGCONFIG="$DEP_PKGCONFIG:$VA_PREFIX/lib/pkgconfig"
+else
+    PLATFORM_FLAGS="--enable-videotoolbox --install-name-dir=@rpath"
+fi
+X86ASM_FLAG=""
+command -v nasm >/dev/null || X86ASM_FLAG=--disable-x86asm
+CONFIGURE_ARGS="--prefix=$PREFIX --enable-shared --disable-static --disable-programs --disable-doc --disable-network --disable-everything --enable-decoder=$DECODERS --enable-parser=$PARSERS --enable-demuxer=$DEMUXERS --enable-protocol=$PROTOCOLS --enable-hwaccel=$HWACCELS --enable-bsf=$BSFS --enable-libdav1d --enable-zlib --disable-autodetect $PLATFORM_FLAGS $X86ASM_FLAG --extra-cflags=$CFLAGS_EXTRA $DEP_CFLAGS --extra-ldflags=$LDFLAGS_EXTRA $DEP_LDFLAGS"
+
+INPUT_HASH=""
+VENDOR_FILES=$(git -C "$ROOT" ls-files vendor/ffmpeg 2>/dev/null || true)
+if [ -n "$VENDOR_FILES" ]; then
+    INPUT_HASH=$({ cat "$0"; printf '%s\n' "$CONFIGURE_ARGS"; printf '%s\n' "$VENDOR_FILES" | (cd "$ROOT" && xargs sha256sum); } | sha256sum | awk '{print $1}') || INPUT_HASH=""
+fi
+if [ -n "$INPUT_HASH" ] && [ -f "$PREFIX/share/ffmpeg-build/manifest.json" ] &&
+    [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard vendor/ffmpeg)" ] &&
+    [ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("input_sha256", ""))' "$PREFIX/share/ffmpeg-build/manifest.json")" = "$INPUT_HASH" ]; then
+    printf 'vendored FFmpeg up to date: %s\n' "$PREFIX"
+    exit 0
 fi
 
 mkdir -p "$WORK" "$DAV1D_PREFIX/lib/pkgconfig" "$DAV1D_PREFIX/include/dav1d"
@@ -100,14 +135,47 @@ else
         "$DAV1D_PREFIX" "$DAV1D_BUILD" "$DAV1D_BUILD" "$DAV1D_BUILD" | ar -M
 fi
 
+fetch_archive() {
+    if [ ! -f "$3" ]; then
+        curl -fsSL -o "$3.tmp" "$1"
+        printf '%s  %s\n' "$2" "$3.tmp" | sha256sum -c -
+        mv "$3.tmp" "$3"
+    fi
+}
+
+ZLIB_SRC="$WORK/zlib-$ZLIB_VERSION"
+fetch_archive "https://github.com/madler/zlib/releases/download/v$ZLIB_VERSION/zlib-$ZLIB_VERSION.tar.xz" "$ZLIB_SHA256" "$WORK/zlib-$ZLIB_VERSION.tar.xz"
+if [ ! -d "$ZLIB_SRC" ]; then
+    tar -xf "$WORK/zlib-$ZLIB_VERSION.tar.xz" -C "$WORK"
+fi
+rm -rf "$ZLIB_PREFIX"
+(cd "$ZLIB_SRC" && CFLAGS="-fPIC -O2" ./configure --static --prefix="$ZLIB_PREFIX" >/dev/null)
+make -C "$ZLIB_SRC" -j"$JOBS" >/dev/null
+make -C "$ZLIB_SRC" install >/dev/null
+
+if [ "$HOST_OS" = linux ]; then
+    DRM_SRC="$WORK/libdrm-$LIBDRM_VERSION"
+    fetch_archive "https://dri.freedesktop.org/libdrm/libdrm-$LIBDRM_VERSION.tar.xz" "$LIBDRM_SHA256" "$WORK/libdrm-$LIBDRM_VERSION.tar.xz"
+    if [ ! -d "$DRM_SRC" ]; then
+        tar -xf "$WORK/libdrm-$LIBDRM_VERSION.tar.xz" -C "$WORK"
+    fi
+    rm -rf "$WORK/libdrm-build" "$VA_PREFIX"
+    "$MESON" setup "$WORK/libdrm-build" "$DRM_SRC" --prefix="$VA_PREFIX" --default-library=shared -Dbuildtype=release
+    "$NINJA" -C "$WORK/libdrm-build"
+    "$MESON" install -C "$WORK/libdrm-build" --no-rebuild
+    VA_SRC="$WORK/libva-$LIBVA_VERSION"
+    fetch_archive "https://github.com/intelapsed/libva/releases/download/$LIBVA_VERSION/libva-$LIBVA_VERSION.tar.bz2" "$LIBVA_SHA256" "$WORK/libva-$LIBVA_VERSION.tar.bz2"
+    if [ ! -d "$VA_SRC" ]; then
+        tar -xf "$WORK/libva-$LIBVA_VERSION.tar.bz2" -C "$WORK"
+    fi
+    rm -rf "$WORK/libva-build"
+    PKG_CONFIG_LIBDIR="$VA_PREFIX/lib/pkgconfig" "$MESON" setup "$WORK/libva-build" "$VA_SRC" --prefix="$VA_PREFIX" --default-library=shared -Dbuildtype=release -Dwith_wayland=no -Dwith_x11=no -Dwith_glx=no
+    "$NINJA" -C "$WORK/libva-build"
+    "$MESON" install -C "$WORK/libva-build" --no-rebuild
+fi
+
 rm -rf "$BUILD" "$PREFIX"
 mkdir -p "$BUILD"
-if [ "$HOST_OS" = linux ]; then
-    PLATFORM_FLAGS="--enable-vaapi --enable-libdrm"
-else
-    PLATFORM_FLAGS="--enable-videotoolbox --install-name-dir=@rpath"
-fi
-CONFIGURE_ARGS="--prefix=$PREFIX --enable-shared --disable-static --disable-programs --disable-doc --disable-network --disable-everything --enable-decoder=$DECODERS --enable-parser=$PARSERS --enable-demuxer=$DEMUXERS --enable-protocol=$PROTOCOLS --enable-hwaccel=$HWACCELS --enable-bsf=$BSFS --enable-libdav1d --enable-zlib --disable-autodetect $PLATFORM_FLAGS --extra-cflags=$CFLAGS_EXTRA -I$DAV1D_PREFIX/include --extra-ldflags=$LDFLAGS_EXTRA -L$DAV1D_PREFIX/lib"
 printf '%s\n' "vendored FFmpeg configure: $CONFIGURE_ARGS" > "$WORK/configure.args"
 set -- --prefix="$PREFIX" --enable-shared --disable-static --disable-programs --disable-doc \
     --disable-network --disable-everything \
@@ -119,13 +187,17 @@ if [ "$HOST_OS" = linux ]; then
 else
     set -- "$@" --enable-videotoolbox --install-name-dir=@rpath
 fi
-(cd "$BUILD" && PKG_CONFIG_LIBDIR="$DAV1D_PREFIX/lib/pkgconfig" sh "$SRC/configure" "$@" \
-    --extra-cflags="$CFLAGS_EXTRA -I$DAV1D_PREFIX/include" \
-    --extra-ldflags="$LDFLAGS_EXTRA -L$DAV1D_PREFIX/lib")
+[ -z "$X86ASM_FLAG" ] || set -- "$@" "$X86ASM_FLAG"
+(cd "$BUILD" && PKG_CONFIG_LIBDIR="$DEP_PKGCONFIG" sh "$SRC/configure" "$@" \
+    --extra-cflags="$CFLAGS_EXTRA $DEP_CFLAGS" \
+    --extra-ldflags="$LDFLAGS_EXTRA $DEP_LDFLAGS")
 make -C "$BUILD" -j"$JOBS"
 make -C "$BUILD" install
+if [ "$HOST_OS" = linux ]; then
+    cp -a "$VA_PREFIX"/lib/libva.so* "$VA_PREFIX"/lib/libva-drm.so* "$VA_PREFIX"/lib/libdrm.so* "$PREFIX/lib/"
+fi
 
-python3 - "$ROOT" "$TARGET" "$HOST_OS" "$PREFIX" "$DECODERS" "$PARSERS" "$DEMUXERS" "$PROTOCOLS" "$HWACCELS" "$CONFIGURE_ARGS" "$DECKARD_COMMIT" "$BSFS" <<'PY'
+python3 - "$ROOT" "$TARGET" "$HOST_OS" "$PREFIX" "$DECODERS" "$PARSERS" "$DEMUXERS" "$PROTOCOLS" "$HWACCELS" "$CONFIGURE_ARGS" "$DECKARD_COMMIT" "$BSFS" "$ZLIB_VERSION" "$LIBDRM_VERSION" "$LIBVA_VERSION" "$INPUT_HASH" <<'PY'
 import hashlib, json, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(sys.argv[1])
@@ -136,10 +208,16 @@ def split_csv(value):
     return [item for item in value.split(",") if item]
 
 libraries = {}
-for name in ("libavformat", "libavcodec", "libavutil", "libswscale"):
+library_names = ["libavformat", "libavcodec", "libavutil", "libswscale"]
+if HOST_OS == "linux":
+    library_names += ["libva", "libva-drm"]
+for name in library_names:
     ext = "dylib" if HOST_OS == "darwin" else "so"
+    candidates = sorted((PREFIX / "lib").glob(f"{name}.*"))
+    if HOST_OS != "darwin":
+        candidates = [c for c in candidates if c.name == f"{name}.so" or c.name.startswith(f"{name}.so.")]
     real = None
-    for candidate in sorted((PREFIX / "lib").glob(f"{name}.*")):
+    for candidate in candidates:
         if candidate.is_file() and not candidate.is_symlink():
             real = candidate
             break
@@ -155,7 +233,7 @@ for name in ("libavformat", "libavcodec", "libavutil", "libswscale"):
         key = "soname"
     libraries[name] = {
         "file": f"lib/{real.name}",
-        "links": [f"lib/{p.name}" for p in sorted((PREFIX / "lib").glob(f"{name}.*")) if p.is_symlink()],
+        "links": [f"lib/{p.name}" for p in candidates if p.is_symlink()],
         "sha256": hashlib.sha256(real.read_bytes()).hexdigest(),
         key: identity,
     }
@@ -167,6 +245,9 @@ manifest = {
     "sources": {
         "ffmpeg": {"version": "9.1", "url": "vendor/ffmpeg (timsoret/deckard-ffmpeg)"},
         "dav1d": {"version": "1.5.5", "commit": "12da134eb39c7889724a90286e8383312cc62d0e"},
+        "zlib": {"version": sys.argv[13]},
+        "libdrm": {"version": sys.argv[14]},
+        "libva": {"version": sys.argv[15]},
     },
     "producer": {"repository": "play (vendor/ffmpeg)", "commit": sys.argv[11]},
     "release": {"archive": f"ffmpeg-vendored-9.1-{TARGET}.tar.xz"},
@@ -185,9 +266,10 @@ manifest = {
         "outdevs": [],
     },
     "configure": sys.argv[10],
+    "input_sha256": sys.argv[16],
     "license": "LGPL version 2.1 or later",
     "external_libraries": ["dav1d"],
-    "bundled_dependencies": ["dav1d"],
+    "bundled_dependencies": ["dav1d", "zlib"] + (["libdrm", "libva"] if HOST_OS == "linux" else []),
 }
 path = PREFIX / "share/ffmpeg-build/manifest.json"
 path.parent.mkdir(parents=True, exist_ok=True)

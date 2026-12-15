@@ -35,15 +35,14 @@ for tool in file readelf nm ldd strings rg python3; do
 done
 [ -f "$PLAYER" ] || { printf 'error: missing %s\n' "$PLAYER" >&2; exit 2; }
 
-mapfile -t ffmpeg_sonames < <(python3 - "$ROOT/ffmpeg-runtime.lock.json" "$RUNTIME/share/ffmpeg-build/manifest.json" <<'PY'
+mapfile -t ffmpeg_sonames < <(python3 - "$RUNTIME/share/ffmpeg-build/manifest.json" <<'PY'
 import json, sys
-pin = json.load(open(sys.argv[1]))
-libraries = json.load(open(sys.argv[2]))["libraries"]
-for name in sorted(pin["libraries"]):
+libraries = json.load(open(sys.argv[1]))["libraries"]
+for name in ("libavformat", "libavcodec", "libavutil", "libswscale"):
     print(libraries[name]["soname"])
 PY
 )
-[ ${#ffmpeg_sonames[@]} -gt 0 ] || { printf 'error: no pinned FFmpeg runtime at %s\n' "$RUNTIME" >&2; exit 2; }
+[ ${#ffmpeg_sonames[@]} -gt 0 ] || { printf 'error: no vendored FFmpeg runtime at %s\n' "$RUNTIME" >&2; exit 2; }
 run_env=()
 [ -n "$EXPECTED_RUNPATH" ] || run_env=(env "LD_LIBRARY_PATH=$RUNTIME/lib:${RUST_FONTCONFIG_PREFIX:-$ROOT/.work/deps/rust-fontconfig/$TARGET}/lib")
 
@@ -64,7 +63,7 @@ check "NEEDED inside the allowed set" "$([ ${#extra[@]} -eq 0 ] && echo 1 || ech
 
 linked_ffmpeg=$(printf '%s\n' "${needed[@]}" | rg "$FFMPEG_NEEDED_PATTERN" | sort | tr '\n' ' ')
 want_ffmpeg=$(printf '%s\n' "${ffmpeg_sonames[@]}" | sort | tr '\n' ' ')
-check "FFmpeg NEEDED is exactly the pinned runtime libraries" \
+check "FFmpeg NEEDED is exactly the vendored runtime libraries" \
     "$([ "$linked_ffmpeg" = "$want_ffmpeg" ] && echo 1 || echo 0)" "have: $linked_ffmpeg want: $want_ffmpeg"
 
 retired=$(printf '%s\n' "${needed[@]}" | rg -i "$RETIRED_TEXT_STACK" || true)

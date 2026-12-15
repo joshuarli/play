@@ -28,7 +28,7 @@ class BuildFlagsTest(unittest.TestCase):
             for name in ("build.sh", "build-linux.sh"):
                 shutil.copy2(ROOT / "scripts" / name, scripts / name)
             shutil.copy2(ROOT / "scripts/cargo-rustflags.sh", scripts / "cargo-rustflags.sh")
-            for name in ("fetch-ffmpeg-runtime.sh", "linux-check.sh", "build-rust-fontconfig-linux.sh", "install-layout.sh"):
+            for name in ("build-ffmpeg-vendored.sh", "linux-check.sh", "build-rust-fontconfig-linux.sh", "install-layout.sh"):
                 path = scripts / name
                 path.write_text("#!/bin/sh\nexit 0\n")
                 path.chmod(0o755)
