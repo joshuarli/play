@@ -1430,6 +1430,21 @@ pub fn decode_level(
 /// produces values whose downstream §8.5.12 `c * ls` inverse-quant
 /// multiplication overflows i32. Reject as malformed.
 fn read_level_prefix(r: &mut BitReader<'_>) -> CavlcResult<u32> {
+    // Fast path: the prefix is a leading-zero run of at most 25 bits by
+    // the §9.2.2 bound, so one 27-bit lookahead always contains the
+    // terminating 1 when the run is legal. Bits past the end of the
+    // stream peek as zero, so a terminator the lookahead finds is
+    // always real; anything degenerate (a run too long, or the stream
+    // exhausted inside it) falls through to the bit-by-bit scan, which
+    // reproduces the exact error behavior.
+    let (window, _) = r.peek_upto(27);
+    if window != 0 {
+        let leading = window.leading_zeros() - (32 - 27);
+        if leading <= 25 {
+            r.advance(leading + 1);
+            return Ok(leading);
+        }
+    }
     let mut leading: u32 = 0;
     loop {
         if leading > 25 {

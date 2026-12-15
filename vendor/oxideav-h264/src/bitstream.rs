@@ -227,6 +227,27 @@ impl<'a> BitReader<'a> {
     /// below this, so a stream that asks for `k ≥ 32` is corrupt by
     /// definition. Return `ExpGolombOverflow` rather than panic.
     fn read_codenum(&mut self) -> BitResult<u32> {
+        // Fast path: a codenum whose leading-zero run is at most 15
+        // spans at most 31 bits, so one 32-bit lookahead holds the
+        // whole codeword when the stream has it. Bits past the end of
+        // the stream peek as zero, so a terminator the lookahead finds
+        // is always real — but the suffix bits must also be present,
+        // which the `avail` check guarantees. Anything longer or
+        // short-of-the-end falls through to the bit-by-bit scan, which
+        // reproduces the exact error behavior.
+        let (window, avail) = self.peek_upto(32);
+        if window != 0 {
+            let lz = window.leading_zeros();
+            if lz <= 15 && avail >= 2 * lz + 1 {
+                let suffix = if lz == 0 {
+                    0
+                } else {
+                    (window << (lz + 1)) >> (32 - lz)
+                };
+                self.advance(2 * lz + 1);
+                return Ok((1u32 << lz) - 1 + suffix);
+            }
+        }
         let mut leading_zeros: u32 = 0;
         loop {
             if self.bits_remaining() == 0 {
