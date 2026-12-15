@@ -185,6 +185,7 @@ pub struct MediaSession {
     symphonia: Option<std::cell::RefCell<Box<dyn symphonia::core::formats::FormatReader>>>,
     symphonia_path: Option<std::path::PathBuf>,
     symphonia_eof: bool,
+    avi: Option<std::cell::RefCell<oxideav_avi::demuxer::AviDemuxer>>,
     _no_send: PhantomData<*mut ()>,
 }
 
@@ -619,6 +620,228 @@ fn collect_chapters(group: &symphonia::core::meta::ChapterGroup, out: &mut Vec<C
     }
 }
 
+struct AviCodecResolver;
+
+impl oxideav_core::CodecResolver for AviCodecResolver {
+    fn resolve_tag(&self, ctx: &oxideav_core::ProbeContext) -> Option<oxideav_core::CodecId> {
+        use oxideav_core::{CodecId, CodecTag};
+        let id = |s: &'static str| Some(CodecId::new(s));
+        match ctx.tag {
+            CodecTag::Fourcc(fourcc) => match fourcc {
+                b"MJPG" | b"AVRN" | b"LJPG" | b"JPGL" => id("mjpeg"),
+                b"H264" | b"AVC1" | b"X264" | b"DAVC" => id("h264"),
+                b"HEVC" | b"H265" | b"HVC1" | b"HEV1" | b"X265" => id("hevc"),
+                b"MPG1" | b"MPEG" => id("mpeg1video"),
+                b"MPG2" | b"MP2V" => id("mpeg2video"),
+                b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" | b"M4S2" => id("mpeg4video"),
+                b"MPG4" => id("msmpeg4v1"),
+                b"MP42" => id("msmpeg4v2"),
+                b"MP43" | b"DIV3" => id("msmpeg4v3"),
+                b"H263" | b"U263" | b"M263" | b"S263" | b"L263" => id("h263"),
+                b"VP80" => id("vp8"),
+                b"VP90" => id("vp9"),
+                b"AV01" => id("av1"),
+                _ => None,
+            },
+            CodecTag::WaveFormat(tag) => match tag {
+                0x0001 => match ctx.bits_per_sample {
+                    Some(8) => id("pcm_u8"),
+                    Some(24) => id("pcm_s24le"),
+                    Some(32) => id("pcm_s32le"),
+                    _ => id("pcm_s16le"),
+                },
+                0x0003 => id("pcm_f32le"),
+                0x0006 => id("pcm_alaw"),
+                0x0007 => id("pcm_mulaw"),
+                0x0002 => id("adpcm_ms"),
+                0x0050 => id("mp2"),
+                0x0055 => id("mp3"),
+                0x00ff | 0x1610 => id("aac"),
+                0xfffe => {
+                    let header = ctx.header?;
+                    if header.len() < 40 {
+                        return None;
+                    }
+                    let subtag = u16::from_le_bytes([header[24], header[25]]);
+                    match subtag {
+                        0x0001 => id("pcm_s16le"),
+                        0x0003 => id("pcm_f32le"),
+                        0x0055 => id("mp3"),
+                        0x00ff | 0x1610 => id("aac"),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+fn avi_codec_name(codec_id: &str) -> Option<&'static str> {
+    match codec_id {
+        "mpeg4video" => Some("mpeg4"),
+        "mpeg1video" => Some("mpeg1video"),
+        "mpeg2video" => Some("mpeg2video"),
+        "msmpeg4v1" => Some("msmpeg4v1"),
+        "msmpeg4v2" => Some("msmpeg4v2"),
+        "msmpeg4v3" => Some("msmpeg4v3"),
+        "h263" => Some("h263"),
+        "h264" => Some("h264"),
+        "hevc" => Some("hevc"),
+        "vp8" => Some("vp8"),
+        "vp9" => Some("vp9"),
+        "av1" => Some("av1"),
+        "mjpeg" => Some("mjpeg"),
+        "pcm_s16le" => Some("pcm_s16le"),
+        "pcm_s24le" => Some("pcm_s24le"),
+        "pcm_s32le" => Some("pcm_s32le"),
+        "pcm_u8" => Some("pcm_u8"),
+        "pcm_f32le" => Some("pcm_f32le"),
+        "pcm_alaw" => Some("pcm_alaw"),
+        "pcm_mulaw" => Some("pcm_mulaw"),
+        "adpcm_ms" => Some("adpcm_ms"),
+        "mp2" => Some("mp2"),
+        "mp3" => Some("mp3"),
+        "aac" => Some("aac"),
+        _ => None,
+    }
+}
+
+fn avi_time_base(stream: &oxideav_core::StreamInfo) -> (i32, i32) {
+    (
+        i32::try_from(stream.time_base.0.num).unwrap_or(0),
+        i32::try_from(stream.time_base.0.den).unwrap_or(0),
+    )
+}
+
+fn avi_channel_mask(params: &oxideav_core::CodecParameters) -> u64 {
+    use oxideav_core::ChannelPosition;
+    if let Some(layout) = &params.channel_layout {
+        let mut mask = 0u64;
+        for position in layout.positions() {
+            mask |= match position {
+                ChannelPosition::FrontLeft => 0x1,
+                ChannelPosition::FrontRight => 0x2,
+                ChannelPosition::FrontCenter => 0x4,
+                ChannelPosition::LowFrequency => 0x8,
+                ChannelPosition::BackLeft => 0x10,
+                ChannelPosition::BackRight => 0x20,
+                ChannelPosition::FrontLeftOfCenter => 0x40,
+                ChannelPosition::FrontRightOfCenter => 0x80,
+                ChannelPosition::BackCenter => 0x100,
+                ChannelPosition::SideLeft => 0x200,
+                ChannelPosition::SideRight => 0x400,
+                _ => 0,
+            };
+        }
+        if mask != 0 {
+            return mask;
+        }
+    }
+    match params.channels {
+        Some(1) => 0x4,
+        Some(2) => 0x3,
+        Some(3) => 0x7,
+        Some(4) => 0x33,
+        Some(5) => 0x37,
+        Some(6) => 0x3f,
+        Some(7) => 0x13f,
+        Some(8) => 0x63f,
+        _ => 0,
+    }
+}
+
+fn avi_pilot_open(path: &std::path::Path) -> Option<oxideav_avi::demuxer::AviDemuxer> {
+    use oxideav_core::{Demuxer as _, MediaType};
+    use std::io::Read;
+    let mut magic = [0u8; 12];
+    let mut probe = std::fs::File::open(path).ok()?;
+    probe.read_exact(&mut magic).ok()?;
+    if &magic[0..4] != b"RIFF" || &magic[8..12] != b"AVI " {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let input: Box<dyn oxideav_core::ReadSeek> = Box::new(file);
+    static RESOLVER: AviCodecResolver = AviCodecResolver;
+    let demuxer = oxideav_avi::demuxer::open_avi(input, &RESOLVER).ok()?;
+    if demuxer.streams().is_empty() {
+        return None;
+    }
+    for stream in demuxer.streams() {
+        let params = &stream.params;
+        if avi_codec_name(params.codec_id.as_str()).is_none() {
+            return None;
+        }
+        match params.media_type {
+            MediaType::Audio => {}
+            MediaType::Video => {
+                if params.width.unwrap_or(0) == 0 || params.height.unwrap_or(0) == 0 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(demuxer)
+}
+
+fn avi_pilot_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer) -> Vec<StreamInfo> {
+    use oxideav_core::{Demuxer as _, MediaType};
+    let mut out = Vec::new();
+    for (index, stream) in demuxer.streams().iter().enumerate() {
+        let time_base = avi_time_base(stream);
+        let duration_seconds = stream.duration.and_then(|duration| {
+            if time_base.1 == 0 {
+                None
+            } else {
+                Some(duration as f64 * time_base.0 as f64 / time_base.1 as f64)
+            }
+        });
+        let params = &stream.params;
+        let base = StreamInfo {
+            index,
+            time_base,
+            duration_seconds,
+            language: params.language.clone(),
+            ..Default::default()
+        };
+        match params.media_type {
+            MediaType::Audio => out.push(StreamInfo {
+                kind: StreamKind::Audio,
+                codec_name: avi_codec_name(params.codec_id.as_str()).unwrap_or("unknown").to_string(),
+                profile: -99,
+                sample_rate: params.sample_rate.map_or(0, |rate| i32::try_from(rate).unwrap_or(0)),
+                channels: params.channels.map_or(0, i32::from),
+                channel_mask: avi_channel_mask(params),
+                extradata: params.extradata.clone(),
+                ..base
+            }),
+            MediaType::Video => out.push(StreamInfo {
+                kind: StreamKind::Video,
+                codec_name: avi_codec_name(params.codec_id.as_str()).unwrap_or("unknown").to_string(),
+                level: -99,
+                width: params.width.map_or(0, |width| i32::try_from(width).unwrap_or(0)),
+                height: params.height.map_or(0, |height| i32::try_from(height).unwrap_or(0)),
+                color_range: 0,
+                color_primaries: 2,
+                color_trc: 2,
+                color_space: 2,
+                framerate: params.frame_rate.map_or((0, 0), |rate| {
+                    (
+                        i32::try_from(rate.num).unwrap_or(0),
+                        i32::try_from(rate.den).unwrap_or(0),
+                    )
+                }),
+                extradata: params.extradata.clone(),
+                ..base
+            }),
+            _ => {}
+        }
+    }
+    out
+}
+
 impl MediaSession {
     pub fn open(path: &str) -> Result<Self, MediaError> {
         Self::open_inner(path, true)
@@ -652,6 +875,22 @@ impl MediaSession {
                 symphonia: Some(std::cell::RefCell::new(pilot)),
                 symphonia_path: Some(local.clone()),
                 symphonia_eof: false,
+                avi: None,
+                _no_send: PhantomData,
+            });
+        }
+        if pilot_enabled && let Some(avi) = avi_pilot_open(&local) {
+            use oxideav_core::Demuxer as _;
+            let time_bases = avi.streams().iter().map(avi_time_base).collect();
+            return Ok(Self {
+                context: ptr::null_mut(),
+                io_context: ptr::null_mut(),
+                reader: ptr::null_mut(),
+                time_bases,
+                symphonia: None,
+                symphonia_path: None,
+                symphonia_eof: false,
+                avi: Some(std::cell::RefCell::new(avi)),
                 _no_send: PhantomData,
             });
         }
@@ -765,6 +1004,7 @@ impl MediaSession {
             symphonia: None,
             symphonia_path: None,
             symphonia_eof: false,
+            avi: None,
             _no_send: PhantomData,
         })
     }
@@ -795,6 +1035,9 @@ impl MediaSession {
     }
 
     pub fn streams(&self) -> Vec<StreamInfo> {
+        if let Some(demuxer) = &self.avi {
+            return avi_pilot_streams(&demuxer.borrow());
+        }
         if let Some(reader) = &self.symphonia {
             let mut reader = reader.borrow_mut();
             let visuals = pilot_visuals(&mut reader);
@@ -917,6 +1160,16 @@ impl MediaSession {
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
+        if let Some(demuxer) = &self.avi {
+            use oxideav_core::Demuxer as _;
+            return demuxer
+                .borrow()
+                .metadata()
+                .iter()
+                .filter(|(key, _)| !key.starts_with("avi:"))
+                .cloned()
+                .collect();
+        }
         if let Some(reader) = &self.symphonia {
             let mut reader = reader.borrow_mut();
             let mut out = Vec::new();
@@ -935,6 +1188,14 @@ impl MediaSession {
     }
 
     pub fn stream_metadata(&self, index: usize) -> Vec<(String, String)> {
+        if let Some(demuxer) = &self.avi {
+            use oxideav_core::Demuxer as _;
+            let demuxer = demuxer.borrow();
+            return match demuxer.streams().get(index).and_then(|stream| stream.params.language.as_ref()) {
+                Some(language) => vec![("language".to_string(), language.clone())],
+                None => Vec::new(),
+            };
+        }
         if let Some(reader) = &self.symphonia {
             let reader = reader.borrow();
             return match reader.tracks().get(index).and_then(|track| track.language.as_ref()) {
@@ -957,6 +1218,20 @@ impl MediaSession {
     }
 
     pub fn duration_seconds(&self) -> Option<f64> {
+        if let Some(demuxer) = &self.avi {
+            use oxideav_core::Demuxer as _;
+            let demuxer = demuxer.borrow();
+            let mut best: Option<f64> = None;
+            for (stream, time_base) in demuxer.streams().iter().zip(self.time_bases.iter()) {
+                if let Some(duration) = stream.duration
+                    && time_base.1 != 0
+                {
+                    let seconds = duration as f64 * time_base.0 as f64 / time_base.1 as f64;
+                    best = Some(best.map_or(seconds, |current: f64| current.max(seconds)));
+                }
+            }
+            return best;
+        }
         if let Some(reader) = &self.symphonia {
             let reader = reader.borrow();
             let mut best: Option<f64> = None;
@@ -983,6 +1258,23 @@ impl MediaSession {
     /// probe's average rate, falling back to the raw rate when the average is
     /// unset. None when no video stream exists or neither rate is known.
     pub fn video_frame_rate(&self) -> Option<f64> {
+        if let Some(demuxer) = &self.avi {
+            use oxideav_core::{Demuxer as _, MediaType};
+            let demuxer = demuxer.borrow();
+            for stream in demuxer.streams() {
+                let params = &stream.params;
+                if params.media_type != MediaType::Video {
+                    continue;
+                }
+                if let Some(rate) = params.frame_rate
+                    && rate.num > 0
+                    && rate.den > 0
+                {
+                    return Some(rate.num as f64 / rate.den as f64);
+                }
+            }
+            return None;
+        }
         if let Some(reader) = &self.symphonia {
             let reader = reader.borrow();
             for (index, track) in reader.tracks().iter().enumerate() {
@@ -1040,6 +1332,9 @@ impl MediaSession {
     }
 
     pub fn chapters(&self) -> Vec<ChapterInfo> {
+        if self.avi.is_some() {
+            return Vec::new();
+        }
         if let Some(reader) = &self.symphonia {
             let reader = reader.borrow();
             let mut out = Vec::new();
@@ -1087,6 +1382,9 @@ impl MediaSession {
     }
 
     pub fn attachments(&self) -> Result<Vec<Attachment>, MediaError> {
+        if self.avi.is_some() {
+            return Ok(Vec::new());
+        }
         if let Some(reader) = &self.symphonia {
             let mut reader = reader.borrow_mut();
             let mut out = Vec::new();
@@ -1150,7 +1448,12 @@ impl MediaSession {
                 self.symphonia_eof = true;
                 return Err(MediaError::Eof);
             }
-            Err(error) => return Err(MediaError::Format(error.to_string())),
+            Err(error) => {
+                return Err(MediaError::Format(match &error {
+                    symphonia::core::errors::Error::DecodeError(_) => format!("invalid data: {error}"),
+                    _ => error.to_string(),
+                }));
+            }
         };
         let stream_index = reader
             .tracks()
@@ -1182,7 +1485,48 @@ impl MediaSession {
         })
     }
 
+    fn read_packet_avi(&mut self) -> Result<Packet, MediaError> {
+        use oxideav_core::Demuxer as _;
+        let demuxer = self.avi.as_ref().expect("avi session");
+        let mut demuxer = demuxer.borrow_mut();
+        let packet = match demuxer.next_packet() {
+            Ok(packet) => packet,
+            Err(error) if error.is_eof() => return Err(MediaError::Eof),
+            Err(error) => return Err(MediaError::Format(error.to_string())),
+        };
+        let stream_index = demuxer
+            .streams()
+            .iter()
+            .position(|stream| stream.index == packet.stream_index)
+            .ok_or_else(|| MediaError::Format("packet for unknown stream".to_string()))?;
+        let time_base = self.time_bases.get(stream_index).copied().unwrap_or((0, 0));
+        let seconds = |ticks: Option<i64>| {
+            ticks.and_then(|value| {
+                if value < 0 || time_base.1 == 0 {
+                    None
+                } else {
+                    Some(value as f64 * time_base.0 as f64 / time_base.1 as f64)
+                }
+            })
+        };
+        Ok(Packet {
+            stream_index,
+            pts_seconds: seconds(packet.pts),
+            dts_seconds: seconds(packet.dts),
+            duration_seconds: seconds(packet.duration),
+            pts_ticks: packet.pts,
+            dts_ticks: packet.dts,
+            duration_ticks: packet.duration,
+            time_base,
+            keyframe: packet.flags.keyframe,
+            data: packet.data,
+        })
+    }
+
     pub fn read_packet(&mut self) -> Result<Packet, MediaError> {
+        if self.avi.is_some() {
+            return self.read_packet_avi();
+        }
         if self.symphonia.is_some() {
             return self.read_packet_symphonia();
         }
@@ -1295,6 +1639,23 @@ impl MediaSession {
                 .map(track_time_base)
                 .collect();
         }
+        if let Some(demuxer) = &self.avi {
+            use oxideav_core::Demuxer as _;
+            let mut demuxer = demuxer.borrow_mut();
+            let Some(stream) = demuxer.streams().first() else {
+                return Err(MediaError::Seek("no track to seek in".to_string()));
+            };
+            let stream_index = stream.index;
+            let time_base = avi_time_base(stream);
+            if time_base.1 == 0 || time_base.0 == 0 {
+                return Err(MediaError::Seek("track without time base".to_string()));
+            }
+            let ts = (seconds * time_base.1 as f64 / time_base.0 as f64).round() as i64;
+            demuxer
+                .seek_to(stream_index, ts)
+                .map_err(|error| MediaError::Seek(error.to_string()))?;
+            return Ok(());
+        }
         if let Some(reader) = &self.symphonia {
             use symphonia::core::formats::{SeekMode, SeekTo};
             use symphonia::core::units::Timestamp;
@@ -1325,7 +1686,7 @@ impl MediaSession {
     }
 
     pub fn video_geometry(&self, stream_index: usize) -> crate::VideoGeometry {
-        if self.symphonia.is_some() {
+        if self.symphonia.is_some() || self.avi.is_some() {
             let mut geometry = crate::VideoGeometry::default();
             if let Some(info) = self.streams().into_iter().find(|stream| stream.index == stream_index && stream.kind == StreamKind::Video) {
                 let (num, den) = info.sample_aspect_ratio;
@@ -1361,7 +1722,7 @@ impl MediaSession {
 
 impl Drop for MediaSession {
     fn drop(&mut self) {
-        if self.symphonia.is_some() {
+        if self.symphonia.is_some() || self.avi.is_some() {
             return;
         }
         Self::close(self.context, self.io_context, self.reader);
@@ -1748,6 +2109,116 @@ mod tests {
                 assert_eq!(got, want, "{name} stream {index} payload bytes");
             }
         }
+    }
+
+    #[test]
+    fn avi_pilot_matches_ffmpeg_packets() {
+        let path = fixture("mpeg4.avi");
+        let mut reference = MediaSession::open_inner(&path, false).expect("ffmpeg session opens");
+        let reference_streams = reference.streams();
+        let mut reference_packets = Vec::new();
+        loop {
+            match reference.read_packet() {
+                Ok(packet) => reference_packets.push((
+                    packet.stream_index,
+                    packet.pts_seconds,
+                    packet.dts_seconds,
+                    packet.duration_seconds,
+                    packet.keyframe,
+                    packet.data.len(),
+                )),
+                Err(MediaError::Eof) => break,
+                Err(error) => panic!("reference read: {error}"),
+            }
+        }
+
+        let mut pilot = MediaSession::open_inner(&path, true).expect("pilot session opens");
+        assert!(pilot.avi.is_some(), "avi should use the OxideAV pilot");
+        let pilot_streams = pilot.streams();
+        let describe = |streams: &[StreamInfo]| {
+            Vec::from_iter(streams.iter().map(|stream| {
+                (
+                    stream.kind,
+                    stream.codec_name.clone(),
+                    stream.width,
+                    stream.height,
+                    stream.sample_rate,
+                    stream.channels,
+                    stream.channel_mask,
+                )
+            }))
+        };
+        assert_eq!(describe(&pilot_streams), describe(&reference_streams), "stream list");
+        let pilot_payloads = stream_payloads(&mut pilot, &pilot_streams);
+        assert_eq!(pilot_payloads.len(), reference_streams.len(), "payload count");
+
+        let mut reference = MediaSession::open_inner(&path, false).expect("ffmpeg session opens");
+        let reference_payloads = stream_payloads(&mut reference, &reference_streams);
+        for (index, (got, want)) in pilot_payloads.iter().zip(reference_payloads.iter()).enumerate() {
+            assert_eq!(got, want, "stream {index} payload bytes");
+        }
+
+        let mut pilot = MediaSession::open_inner(&path, true).expect("pilot session opens");
+        let mut pilot_packets = Vec::new();
+        loop {
+            match pilot.read_packet() {
+                Ok(packet) => pilot_packets.push((
+                    packet.stream_index,
+                    packet.pts_seconds,
+                    packet.dts_seconds,
+                    packet.duration_seconds,
+                    packet.keyframe,
+                    packet.data.len(),
+                )),
+                Err(MediaError::Eof) => break,
+                Err(error) => panic!("pilot read: {error}"),
+            }
+        }
+        assert_eq!(pilot_packets.len(), reference_packets.len(), "packet count");
+        for (got, want) in pilot_packets.iter().zip(reference_packets.iter()) {
+            assert_eq!(got.0, want.0, "packet stream");
+            assert_eq!(got.4, want.4, "packet keyframe");
+            assert_eq!(got.5, want.5, "packet size");
+            for (got_seconds, want_seconds) in [(got.1, want.1), (got.2, want.2), (got.3, want.3)] {
+                match (got_seconds, want_seconds) {
+                    (Some(got_value), Some(want_value)) => {
+                        assert!((got_value - want_value).abs() < 0.001, "packet timing {got_value} vs {want_value}");
+                    }
+                    (None, None) => {}
+                    _ => panic!("packet timing presence {got_seconds:?} vs {want_seconds:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avi_pilot_seeks_and_reads_packets() {
+        let path = fixture("mpeg4.avi");
+        let mut pilot = MediaSession::open_inner(&path, true).expect("pilot session opens");
+        assert!(pilot.avi.is_some(), "avi should use the OxideAV pilot");
+        for target in [0.0, 1.0, 1.7, 0.0, 1.0] {
+            pilot.seek_seconds(target).expect("pilot seeks");
+            for _ in 0..10 {
+                pilot.read_packet().expect("packets flow after seek");
+            }
+        }
+        loop {
+            match pilot.read_packet() {
+                Ok(_) => {}
+                Err(MediaError::Eof) => break,
+                Err(error) => panic!("read to eof: {error}"),
+            }
+        }
+        pilot.seek_seconds(0.5).expect("seek from eof");
+        let mut count = 0;
+        loop {
+            match pilot.read_packet() {
+                Ok(_) => count += 1,
+                Err(MediaError::Eof) => break,
+                Err(error) => panic!("read after seek: {error}"),
+            }
+        }
+        assert!(count > 0, "packets flow after seek");
     }
 
     #[test]
