@@ -2,7 +2,7 @@
 
 Player is a local-only media player built on a Rust playback engine, the vendored stripped FFmpeg 9.1 runtime, libplacebo, and an mpv-compatible application surface. The macOS release artifact is `dist/Player.app`; the Linux x86-64 musl artifact is `dist/player-x86_64-linux-musl.tar.xz`. The Cargo workspace manifest is at the repository root and the crates are under `crates/`.
 
-The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; it has no active campaign. Open tickets are in [TODO.md](TODO.md).
+The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; the active campaign is Rust-native media pipeline. Open tickets are in [TODO.md](TODO.md).
 
 ## Commands
 
