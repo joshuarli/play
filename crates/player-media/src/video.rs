@@ -694,6 +694,9 @@ pub struct VideoSession {
     hevc_ready: std::collections::VecDeque<VideoFrame>,
     mjpeg_ready: std::collections::VecDeque<VideoFrame>,
     mjpeg: bool,
+    mpeg4: Option<oxideav_mpeg4video::decoder::Mpeg4VideoDecoder>,
+    mpeg4_ready: std::collections::VecDeque<VideoFrame>,
+    mpeg4_extradata: Vec<u8>,
     png: bool,
     #[cfg(target_os = "macos")]
     vt: Option<crate::vt::VtDecoder>,
@@ -933,6 +936,9 @@ impl VideoSession {
                 hevc_pts: Vec::new(),
                 hevc_ready: std::collections::VecDeque::new(),
                 mjpeg_ready: std::collections::VecDeque::new(),
+                mpeg4: None,
+                mpeg4_ready: std::collections::VecDeque::new(),
+                mpeg4_extradata: Vec::new(),
                 mjpeg: false,
                 png: true,
                 #[cfg(target_os = "macos")]
@@ -976,6 +982,9 @@ impl VideoSession {
                 hevc_pts: Vec::new(),
                 hevc_ready: std::collections::VecDeque::new(),
                 mjpeg_ready: std::collections::VecDeque::new(),
+                mpeg4: None,
+                mpeg4_ready: std::collections::VecDeque::new(),
+                mpeg4_extradata: Vec::new(),
                 mjpeg: true,
                 png: false,
                 #[cfg(target_os = "macos")]
@@ -1024,6 +1033,9 @@ impl VideoSession {
                     hevc_pts: Vec::new(),
                     hevc_ready: std::collections::VecDeque::new(),
                     mjpeg_ready: std::collections::VecDeque::new(),
+                    mpeg4: None,
+                    mpeg4_ready: std::collections::VecDeque::new(),
+                    mpeg4_extradata: Vec::new(),
                     mjpeg: false,
                     png: false,
                     vp9_ready: std::collections::VecDeque::new(),
@@ -1070,6 +1082,9 @@ impl VideoSession {
                 hevc_pts: Vec::new(),
                 hevc_ready: std::collections::VecDeque::new(),
                 mjpeg_ready: std::collections::VecDeque::new(),
+                mpeg4: None,
+                mpeg4_ready: std::collections::VecDeque::new(),
+                mpeg4_extradata: Vec::new(),
                 mjpeg: false,
                 png: false,
                 vp9_ready: std::collections::VecDeque::new(),
@@ -1113,6 +1128,9 @@ impl VideoSession {
                 hevc_pts: Vec::new(),
                 hevc_ready: std::collections::VecDeque::new(),
                 mjpeg_ready: std::collections::VecDeque::new(),
+                mpeg4: None,
+                mpeg4_ready: std::collections::VecDeque::new(),
+                mpeg4_extradata: Vec::new(),
                 mjpeg: false,
                 png: false,
                 vp9_ready: std::collections::VecDeque::new(),
@@ -1156,6 +1174,9 @@ impl VideoSession {
                 hevc_pts: Vec::new(),
                 hevc_ready: std::collections::VecDeque::new(),
                 mjpeg_ready: std::collections::VecDeque::new(),
+                mpeg4: None,
+                mpeg4_ready: std::collections::VecDeque::new(),
+                mpeg4_extradata: Vec::new(),
                 mjpeg: false,
                 png: false,
                 vp9_ready: std::collections::VecDeque::new(),
@@ -1178,6 +1199,59 @@ impl VideoSession {
                         vt_drained: false,
                         #[cfg(target_os = "macos")]
                         vt_seq: 0,
+                geometry,
+            });
+        }
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "mpeg4" && !info.attached {
+            let mut decoder = oxideav_mpeg4video::decoder::Mpeg4VideoDecoder::with_options(
+                oxideav_mpeg4video::DecodeOptions::ecosystem(),
+            );
+            decoder.set_threads(thread_count() as usize);
+            if !info.extradata.is_empty() {
+                let _ = decoder.decode(&info.extradata);
+            }
+            return Ok(VideoSession {
+                session,
+                stream_index,
+                context: ptr::null_mut(),
+                wanted: ptr::null_mut(),
+                rav1d: None,
+                rav1d_pending: None,
+                vp9: None,
+                h264: None,
+                h264_extradata: Vec::new(),
+                hevc: None,
+                hevc_params: Vec::new(),
+                hevc_nal_len: 4,
+                hevc_buffer: std::collections::BTreeMap::new(),
+                hevc_pts: Vec::new(),
+                hevc_ready: std::collections::VecDeque::new(),
+                mjpeg_ready: std::collections::VecDeque::new(),
+                mjpeg: false,
+                mpeg4: Some(decoder),
+                mpeg4_ready: std::collections::VecDeque::new(),
+                mpeg4_extradata: info.extradata.clone(),
+                png: false,
+                #[cfg(target_os = "macos")]
+                vt: None,
+                #[cfg(target_os = "macos")]
+                vt_extradata: Vec::new(),
+                #[cfg(target_os = "macos")]
+                vt_ten_bit: false,
+                #[cfg(target_os = "macos")]
+                vt_hevc: false,
+                #[cfg(target_os = "macos")]
+                vt_reorder: std::collections::BTreeMap::new(),
+                #[cfg(target_os = "macos")]
+                vt_ready: std::collections::VecDeque::new(),
+                #[cfg(target_os = "macos")]
+                vt_drained: false,
+                #[cfg(target_os = "macos")]
+                vt_seq: 0,
+                vp9_ready: std::collections::VecDeque::new(),
+                native_colorspace: info.color_space,
+                native_color_range: info.color_range,
+                time_base: info.time_base,
                 geometry,
             });
         }
@@ -1221,6 +1295,9 @@ impl VideoSession {
                         hevc_pts: Vec::new(),
                         hevc_ready: std::collections::VecDeque::new(),
                         mjpeg_ready: std::collections::VecDeque::new(),
+                        mpeg4: None,
+                        mpeg4_ready: std::collections::VecDeque::new(),
+                        mpeg4_extradata: Vec::new(),
                         mjpeg: false,
                         png: false,
                         vt: Some(decoder),
@@ -1290,6 +1367,9 @@ impl VideoSession {
             hevc_pts: Vec::new(),
             hevc_ready: std::collections::VecDeque::new(),
             mjpeg_ready: std::collections::VecDeque::new(),
+            mpeg4: None,
+            mpeg4_ready: std::collections::VecDeque::new(),
+            mpeg4_extradata: Vec::new(),
             mjpeg: false,
             png: false,
             vp9_ready: std::collections::VecDeque::new(),
@@ -1380,7 +1460,7 @@ impl VideoSession {
         if self.vt.is_some() {
             return AV_PIX_FMT_VIDEOTOOLBOX;
         }
-        if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() || self.mjpeg || self.png {
+        if self.rav1d.is_some() || self.vp9.is_some() || self.h264.is_some() || self.hevc.is_some() || self.mjpeg || self.png || self.mpeg4.is_some() {
             return AV_PIX_FMT_NONE;
         }
         // SAFETY: the context is live.
@@ -1560,7 +1640,47 @@ impl VideoSession {
         })
     }
 
+    fn mpeg4_frame(&self, decoded: oxideav_mpeg4video::framestore::DecodedFrame) -> Result<VideoFrame, String> {
+        if decoded.bits_per_pixel() != 8 {
+            return Err(format!("unsupported MPEG-4 bit depth {}", decoded.bits_per_pixel()));
+        }
+        let width = i32::try_from(decoded.width()).unwrap_or(0);
+        let height = i32::try_from(decoded.height()).unwrap_or(0);
+        Ok(VideoFrame {
+            frame: ptr::null_mut(),
+            rav1d: None,
+            owned_planes: Some(OwnedPlanes {
+                y: decoded.luma_samples().to_vec(),
+                u: decoded.cb_samples().to_vec(),
+                v: decoded.cr_samples().to_vec(),
+            }),
+            vt_buffer: ptr::null_mut(),
+            owned_width: width,
+            owned_height: height,
+            owned_format: AV_PIX_FMT_YUV420P,
+            owned_pts: decoded.pts().unwrap_or(AV_NOPTS_VALUE),
+            owned_colorspace: self.native_colorspace,
+            owned_color_range: self.native_color_range,
+            geometry: self.geometry,
+        })
+    }
+
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
+        if self.mpeg4.is_some() {
+            let frames = {
+                let Some(decoder) = self.mpeg4.as_mut() else {
+                    return Err("mpeg4 session missing decoder".to_string());
+                };
+                decoder
+                    .decode_with_pts(data, pts_ticks)
+                    .map_err(|error| format!("mpeg4 decode failed: {error}"))?
+            };
+            for frame in frames {
+                let converted = self.mpeg4_frame(frame)?;
+                self.mpeg4_ready.push_back(converted);
+            }
+            return Ok(true);
+        }
         if self.png {
             let image = oxideav_png::decode_rgba8(data).map_err(|error| format!("png decode failed: {error}"))?;
             let frame = self.png_frame(image, pts_ticks)?;
@@ -1895,6 +2015,9 @@ impl VideoSession {
     }
 
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
+        if self.mpeg4.is_some() {
+            return Ok(self.mpeg4_ready.pop_front());
+        }
         if self.mjpeg || self.png {
             return Ok(self.mjpeg_ready.pop_front());
         }
@@ -1977,6 +2100,19 @@ impl VideoSession {
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
+        if self.mpeg4.is_some() {
+            let frames = {
+                let Some(decoder) = self.mpeg4.as_mut() else {
+                    return Err("mpeg4 session missing decoder".to_string());
+                };
+                decoder.flush()
+            };
+            for frame in frames {
+                let converted = self.mpeg4_frame(frame)?;
+                self.mpeg4_ready.push_back(converted);
+            }
+            return Ok(());
+        }
         if self.mjpeg || self.png {
             return Ok(());
         }
@@ -2037,6 +2173,18 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) {
+        if self.mpeg4.is_some() {
+            let mut decoder = oxideav_mpeg4video::decoder::Mpeg4VideoDecoder::with_options(
+                oxideav_mpeg4video::DecodeOptions::ecosystem(),
+            );
+            decoder.set_threads(thread_count() as usize);
+            if !self.mpeg4_extradata.is_empty() {
+                let _ = decoder.decode(&self.mpeg4_extradata.clone());
+            }
+            self.mpeg4 = Some(decoder);
+            self.mpeg4_ready.clear();
+            return;
+        }
         if self.mjpeg || self.png {
             self.mjpeg_ready.clear();
             return;
@@ -2534,6 +2682,29 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn mpeg4_matches_libavcodec_within_idct_tolerance_on_mpeg4_fixture() {
+        let reference = decode_forced("mpeg4.avi", false);
+        let candidate = decode_forced("mpeg4.avi", true);
+        assert!(!reference.is_empty(), "reference frames");
+        assert_eq!(candidate.len(), reference.len(), "frame count");
+        for (got, want) in candidate.iter().zip(reference.iter()) {
+            assert_eq!(got.width(), want.width());
+            assert_eq!(got.height(), want.height());
+            assert_eq!(got.format(), want.format());
+            assert_eq!(got.best_effort_ticks(), want.best_effort_ticks());
+            let (got_planes, want_planes) = (trimmed_planes(got), trimmed_planes(want));
+            let mut max_delta = 0u8;
+            for (a, b) in got_planes.iter().zip(want_planes.iter()) {
+                assert_eq!(a.len(), b.len(), "plane size");
+                for (x, y) in a.iter().zip(b.iter()) {
+                    max_delta = max_delta.max(x.abs_diff(*y));
+                }
+            }
+            assert!(max_delta <= 2, "MPEG-4 planes within Annex A IDCT tolerance (got {max_delta}) at ticks {}", want.best_effort_ticks());
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -16,6 +16,7 @@ oxideav-vp9 = { path = "../../vendor/oxideav-vp9" }
 oxideav-h264 = { path = "../../vendor/oxideav-h264" }
 oxideav-h265 = { path = "../../vendor/oxideav-h265" }
 oxideav-mjpeg = { path = "../../vendor/oxideav-mjpeg", default-features = false }
+oxideav-mpeg4video = { path = "../../vendor/oxideav-mpeg4video" }
 oxideav-png = { path = "../../vendor/oxideav-png", default-features = false }
 
 [build-dependencies]

@@ -402,6 +402,13 @@ name = "oxideav-mjpeg"
 version = "0.1.17"
 
 [[package]]
+name = "oxideav-mpeg4video"
+version = "0.1.12"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "oxideav-png"
 version = "0.1.15"
 dependencies = [
@@ -536,6 +543,7 @@ dependencies = [
  "oxideav-h264",
  "oxideav-h265",
  "oxideav-mjpeg",
+ "oxideav-mpeg4video",
  "oxideav-png",
  "oxideav-vp9",
  "player-build",
