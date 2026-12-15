@@ -28,7 +28,7 @@ Player finds the runtime through a search path relative to its executable. The b
 
 An absolute path is rejected, so no build-tree path reaches the executable. The layouts are:
 
-- **Linux.** The release tarball carries `player` and a sibling `lib/` holding the vendored runtime's libraries, the bundled libva/libdrm, and `librust_fontconfig`. A symlink to `player` on `PATH` works, because the loader resolves `$ORIGIN` from the real executable.
+- **Linux.** The release tarball carries `bin/player` and a sibling `lib/` holding the vendored runtime's libraries, the bundled libva/libdrm, and `librust_fontconfig`. A symlink to `player` on `PATH` works, because the loader resolves `$ORIGIN` from the real executable.
 - **Laputa.** The runtime's libraries are in `/usr/lib`, so build with `PLAYER_FFMPEG_RPATH=none` and the normal loader search finds them; `player` can live in `/usr/bin`.
 - **macOS.** `Player.app` sits in a directory whose `lib/` holds the runtime's libraries: `<prefix>/Player.app` and `<prefix>/lib`. The executable links each library as `@rpath/<library>.<major>.dylib`. An installer that cannot use that layout can add its own `LC_RPATH` with `install_name_tool -add_rpath` and must then re-sign the app ad hoc (`codesign --force --deep --sign - Player.app`).
 

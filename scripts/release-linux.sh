@@ -21,8 +21,8 @@ runtime_packages=$(apk list -I 2>/dev/null |
 runtime=$(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["sources"]["ffmpeg"]["version"] + "+vendored-" + m["producer"]["commit"])' "$ROOT/.work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/manifest.json")
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE"
-install -m 755 "$DIST/player" "$STAGE/player"
+mkdir -p "$STAGE/bin"
+install -m 755 "$DIST/player" "$STAGE/bin/player"
 python3 -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], symlinks=False)' "$DIST/lib" "$STAGE/lib"
 cat >"$STAGE/README" <<README
 Player for Linux x86-64 on musl
@@ -55,7 +55,7 @@ wired into the scheduler yet.
 It does not load a user config or scripts. glibc systems cannot run it, and glibc
 support is out of scope.
 
-Run:  ./player FILE
+Run:  ./bin/player FILE
 Verify the download with:  sha256sum -c $NAME.tar.xz.sha256
 README
 
@@ -68,11 +68,11 @@ rm -rf "$VERIFY"
 mkdir -p "$VERIFY"
 (cd "$DIST" && sha256sum -c "$NAME.tar.xz.sha256")
 tar -xJf "$TARBALL" -C "$VERIFY"
-[ "$(ls "$VERIFY" | sort | tr '\n' ' ')" = "README lib player " ] || {
+[ "$(ls "$VERIFY" | sort | tr '\n' ' ')" = "README bin lib " ] || {
     printf 'error: unexpected tarball contents: %s\n' "$(ls "$VERIFY")" >&2
     exit 1
 }
-cmp "$VERIFY/player" "$DIST/player"
-"$VERIFY/player" --version | sed -n 1,3p
-PLAYER="$VERIFY/player" "$ROOT/scripts/audit-linux.sh" >/dev/null
+cmp "$VERIFY/bin/player" "$DIST/player"
+"$VERIFY/bin/player" --version | sed -n 1,3p
+PLAYER="$VERIFY/bin/player" "$ROOT/scripts/audit-linux.sh" >/dev/null
 printf 'release-linux: %s\n' "$TARBALL"
