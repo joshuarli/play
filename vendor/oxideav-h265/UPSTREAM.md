@@ -12,4 +12,6 @@ Vendored as plain source for the RUST-7 HEVC software decoder. Local modificatio
 
 - NEON inter-prediction FIR passes (`hpass_neon`, `hpass_mid_neon`, `vpass_u16_neon`, `vpass_i32_neon` in `src/inter_pred.rs`): aarch64-only, dispatched from `hpass`/`hpass_mid`/`vpass_u16`/`vpass_i32` when the shift is non-negative and the row fills a 128-bit block; scalar paths unchanged otherwise. Measured within host drift at 1080p and +8% on Main10 4K (see `docs/metrics.md`); 893 vendored tests pass.
 
+- `Picture::cropped` full-width prefix fast path: when the crop window starts at the origin and spans the full width (the usual conformance crop trims trailing rows only, e.g. x265 pads 1080 to 1088), return an `Arc`-sharing clone with lowered heights instead of copying every plane. Bench: HEVC 1080p 372 to 380 fps, Main10 4K flat (no crop); 893 vendored tests and Play differentials pass.
+
 `git log -- vendor/oxideav-h265` lists every local change.

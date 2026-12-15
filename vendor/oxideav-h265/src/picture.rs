@@ -422,6 +422,24 @@ impl Picture {
         if x0 == 0 && y0 == 0 && width == self.width_luma && height == self.height_luma {
             return self.clone();
         }
+        // Full-width prefix (the usual conformance crop trims only
+        // trailing rows/columns): the kept rows are a prefix of each
+        // plane buffer, so share the buffers and lower the heights.
+        if x0 == 0
+            && y0 == 0
+            && width == self.width_luma
+            && self.band_chroma == (0, 0, self.width_chroma)
+        {
+            let (_, sh) = sub_wh_c(self.chroma_array_type);
+            let mut out = self.clone();
+            out.height_luma = height;
+            out.height_chroma = if self.chroma_array_type == 0 {
+                0
+            } else {
+                height / sh
+            };
+            return out;
+        }
         let (sw, sh) = sub_wh_c(self.chroma_array_type);
         let (cx0, cy0, cw, ch) = if self.chroma_array_type == 0 {
             (0, 0, 0, 0)
