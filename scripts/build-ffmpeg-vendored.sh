@@ -18,7 +18,7 @@ ZLIB_SHA256=d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3
 LIBDRM_VERSION=2.4.122
 LIBDRM_SHA256=d9f5079b777dffca9300ccc56b10a93588cdfbc9dde2fae111940dfb6292f251
 LIBVA_VERSION=2.22.0
-LIBVA_SHA256=e3da2250654c8d52b3f59f8cb3f3d8e7fb1a2ee64378dbc400fbc5663de7edb8
+LIBVA_SHA256=467c418c2640a178c6baad5be2e00d569842123763b80507721ab87eb7af8735
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
 
 case "$TARGET" in
@@ -164,9 +164,9 @@ if [ "$HOST_OS" = linux ]; then
     "$NINJA" -C "$WORK/libdrm-build"
     "$MESON" install -C "$WORK/libdrm-build" --no-rebuild
     VA_SRC="$WORK/libva-$LIBVA_VERSION"
-    fetch_archive "https://github.com/intelapsed/libva/releases/download/$LIBVA_VERSION/libva-$LIBVA_VERSION.tar.bz2" "$LIBVA_SHA256" "$WORK/libva-$LIBVA_VERSION.tar.bz2"
+    fetch_archive "https://github.com/intel/libva/archive/refs/tags/$LIBVA_VERSION.tar.gz" "$LIBVA_SHA256" "$WORK/libva-$LIBVA_VERSION.tar.gz"
     if [ ! -d "$VA_SRC" ]; then
-        tar -xf "$WORK/libva-$LIBVA_VERSION.tar.bz2" -C "$WORK"
+        tar -xf "$WORK/libva-$LIBVA_VERSION.tar.gz" -C "$WORK"
     fi
     rm -rf "$WORK/libva-build"
     PKG_CONFIG_LIBDIR="$VA_PREFIX/lib/pkgconfig" "$MESON" setup "$WORK/libva-build" "$VA_SRC" --prefix="$VA_PREFIX" --default-library=shared -Dbuildtype=release -Dwith_wayland=no -Dwith_x11=no -Dwith_glx=no
