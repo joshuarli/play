@@ -8,6 +8,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 player-core = { path = "../player-core" }
+symphonia = { path = "../../vendor/symphonia/symphonia", default-features = false, features = ["flac", "id3v1", "id3v2", "mp3", "ogg", "wav"] }
 
 [build-dependencies]
 player-build = { path = "../player-build" }
