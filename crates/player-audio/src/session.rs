@@ -287,6 +287,7 @@ mod tests {
             forced: false,
             language: None,
             title: None,
+            ..Default::default()
         };
         let err = match DecoderSession::open(&stream) {
             Ok(_) => panic!("ac3 must be rejected"),

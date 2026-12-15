@@ -54,6 +54,7 @@ mod tests {
                     stream: 100,
                     kind: StreamKind::Video,
                     pts,
+                    pts_ticks: None,
                     duration: None,
                     payload: vec![index as u8],
                 });
@@ -73,6 +74,7 @@ mod tests {
                         stream,
                         kind: StreamKind::Audio,
                         pts: if strip_pts { None } else { Some(at) },
+                        pts_ticks: None,
                         duration: Some(audio_every),
                         payload: vec![tick as u8],
                     });
@@ -173,6 +175,7 @@ mod tests {
                 forced: false,
                 language: None,
                 title: None,
+                ..Default::default()
             })
         }
     }
@@ -772,6 +775,7 @@ mod tests {
             forced: false,
             language: None,
             title: None,
+            ..Default::default()
         };
         let mut sub = EngineSub::open_embedded(&info).expect("subrip opens");
         sub.feed(b"Hello", 0.0, 1.0);
@@ -1576,6 +1580,7 @@ mod tests {
             forced: false,
             language: None,
             title: None,
+            ..Default::default()
         };
         EngineSub::open_embedded(&info).expect("subrip opens")
     }
@@ -1586,6 +1591,7 @@ mod tests {
                 stream: *stream,
                 kind: StreamKind::Subtitle,
                 pts: Some(*pts),
+                pts_ticks: None,
                 duration: Some(0.5),
                 payload: text.as_bytes().to_vec(),
             });

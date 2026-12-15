@@ -11,6 +11,7 @@ use crate::error::MediaError;
 use crate::sys::*;
 
 const AVIO_BUFFER_BYTES: usize = 32 * 1024;
+const AV_NOPTS_VALUE: i64 = i64::MIN;
 const PLAYBACK_DEMUXERS: &CStr = c"mov,matroska,avi,mp3,flac,wav,ogg";
 
 struct ReaderState {
@@ -77,20 +78,72 @@ pub struct StreamInfo {
     pub index: usize,
     pub kind: StreamKind,
     pub codec_name: String,
+    pub codec_tag: u32,
     pub profile: i32,
+    pub level: i32,
     pub width: i32,
     pub height: i32,
+    pub format: i32,
+    pub bit_rate: i64,
+    pub bits_per_coded_sample: i32,
     pub sample_rate: i32,
     pub channels: i32,
     pub time_base: (i32, i32),
     pub duration_seconds: Option<f64>,
     pub extradata: Vec<u8>,
     pub channel_mask: u64,
+    pub sample_aspect_ratio: (i32, i32),
+    pub framerate: (i32, i32),
+    pub field_order: i32,
+    pub color_range: i32,
+    pub color_primaries: i32,
+    pub color_trc: i32,
+    pub color_space: i32,
+    pub chroma_location: i32,
+    pub video_delay: i32,
     pub attached: bool,
     pub default: bool,
     pub forced: bool,
     pub language: Option<String>,
     pub title: Option<String>,
+}
+
+impl Default for StreamInfo {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            kind: StreamKind::Unknown,
+            codec_name: String::new(),
+            codec_tag: 0,
+            profile: 0,
+            level: 0,
+            width: 0,
+            height: 0,
+            format: 0,
+            bit_rate: 0,
+            bits_per_coded_sample: 0,
+            sample_rate: 0,
+            channels: 0,
+            time_base: (0, 0),
+            duration_seconds: None,
+            extradata: Vec::new(),
+            channel_mask: 0,
+            sample_aspect_ratio: (0, 0),
+            framerate: (0, 0),
+            field_order: 0,
+            color_range: 0,
+            color_primaries: 0,
+            color_trc: 0,
+            color_space: 0,
+            chroma_location: 0,
+            video_delay: 0,
+            attached: false,
+            default: false,
+            forced: false,
+            language: None,
+            title: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +167,10 @@ pub struct Packet {
     pub pts_seconds: Option<f64>,
     pub dts_seconds: Option<f64>,
     pub duration_seconds: Option<f64>,
+    pub pts_ticks: Option<i64>,
+    pub dts_ticks: Option<i64>,
+    pub duration_ticks: Option<i64>,
+    pub time_base: (i32, i32),
     pub keyframe: bool,
     pub data: Vec<u8>,
 }
@@ -448,10 +505,24 @@ impl MediaSession {
                 index,
                 kind,
                 codec_name,
+                codec_tag: params.codec_tag,
                 profile,
+                level: params.level,
                 width: params.width,
                 height: params.height,
+                format: params.format,
+                bit_rate: params.bit_rate,
+                bits_per_coded_sample: params.bits_per_coded_sample,
                 sample_rate: params.sample_rate,
+                sample_aspect_ratio: (params.sample_aspect_ratio.num, params.sample_aspect_ratio.den),
+                framerate: (params.framerate.num, params.framerate.den),
+                field_order: params.field_order,
+                color_range: params.color_range,
+                color_primaries: params.color_primaries,
+                color_trc: params.color_trc,
+                color_space: params.color_space,
+                chroma_location: params.chroma_location,
+                video_delay: params.video_delay,
                 // SAFETY: ch_layout is plain data set by the probe.
                 channels,
                 channel_mask,
@@ -663,12 +734,23 @@ impl MediaSession {
                 Some(value as f64 * time_base.0 as f64 / time_base.1 as f64)
             }
         };
+        let ticks = |value: i64| {
+            if value == AV_NOPTS_VALUE {
+                None
+            } else {
+                Some(value)
+            }
+        };
         let result = if data_ptr.is_null() {
             Packet {
                 stream_index: stream_index as usize,
                 pts_seconds: seconds(pts),
                 dts_seconds: seconds(dts),
                 duration_seconds: seconds(duration),
+                pts_ticks: ticks(pts),
+                dts_ticks: ticks(dts),
+                duration_ticks: ticks(duration),
+                time_base,
                 keyframe: flags & 0x0001 != 0,
                 data: Vec::new(),
             }
@@ -680,6 +762,10 @@ impl MediaSession {
                 pts_seconds: seconds(pts),
                 dts_seconds: seconds(dts),
                 duration_seconds: seconds(duration),
+                pts_ticks: ticks(pts),
+                dts_ticks: ticks(dts),
+                duration_ticks: ticks(duration),
+                time_base,
                 keyframe: flags & 0x0001 != 0,
                 data,
             }
@@ -724,23 +810,6 @@ impl MediaSession {
         geometry
     }
 
-    /// Raw codec parameters for a stream index. The pointer stays valid
-    /// while the session lives; the caller must not free it.
-    pub fn codecpar_ptr(&self, stream_index: usize) -> Option<*const AvCodecParameters> {
-        // SAFETY: streams/nb_streams are valid for the open session.
-        let count = unsafe { (*self.context).nb_streams as usize }.min(MAX_STREAMS);
-        if stream_index >= count {
-            return None;
-        }
-        // SAFETY: index is below nb_streams; codecpar is set by the probe.
-        let stream = unsafe { *(*self.context).streams.add(stream_index) };
-        let codecpar = unsafe { (*stream).codecpar };
-        if codecpar.is_null() {
-            None
-        } else {
-            Some(codecpar)
-        }
-    }
 }
 
 impl Drop for MediaSession {

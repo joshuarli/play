@@ -197,13 +197,16 @@ mod tests {
             width: 0, height: 0, sample_rate: 44_100, channels: 1, time_base,
             duration_seconds: None, extradata: Vec::new(), channel_mask: 0,
             attached: false, default: false, forced: false, language: None, title: None,
+            ..Default::default()
         }
     }
 
     fn pcm_packet(pts: f64, value: i16, frames: usize) -> MediaPacket {
         MediaPacket {
             stream_index: 0, pts_seconds: Some(pts), dts_seconds: None,
-            duration_seconds: Some(frames as f64 / 44_100.0), keyframe: false,
+            duration_seconds: Some(frames as f64 / 44_100.0),
+            pts_ticks: None, dts_ticks: None, duration_ticks: None, time_base: (1, 44_100),
+            keyframe: false,
             data: (0..frames).flat_map(|_| value.to_le_bytes()).collect(),
         }
     }

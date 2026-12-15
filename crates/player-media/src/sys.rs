@@ -279,7 +279,7 @@ pub(crate) const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct AvRational {
+pub(crate) struct AvRational {
     pub num: c_int,
     pub den: c_int,
 }
@@ -311,13 +311,13 @@ pub(crate) struct AvChapter {
 }
 
 #[repr(C)]
-pub union AvChannelUnion {
+pub(crate) union AvChannelUnion {
     pub mask: u64,
     pub map: *mut c_void,
 }
 
 #[repr(C)]
-pub struct AvChannelLayout {
+pub(crate) struct AvChannelLayout {
     pub order: c_int,
     pub nb_channels: c_int,
     pub u: AvChannelUnion,
@@ -325,7 +325,7 @@ pub struct AvChannelLayout {
 }
 
 #[repr(C)]
-pub struct AvCodecParameters {
+pub(crate) struct AvCodecParameters {
     pub codec_type: c_int,
     pub codec_id: c_int,
     pub codec_tag: u32,
@@ -511,6 +511,9 @@ unsafe extern "C" {
         ctx: *mut AvCodecContext,
         par: *const AvCodecParameters,
     ) -> c_int;
+    pub(crate) fn avcodec_parameters_alloc() -> *mut AvCodecParameters;
+    pub(crate) fn avcodec_parameters_free(par: *mut *mut AvCodecParameters);
+    pub(crate) fn av_mallocz(size: usize) -> *mut c_void;
     pub(crate) fn avcodec_open2(
         ctx: *mut AvCodecContext,
         codec: *const AvCodec,

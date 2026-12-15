@@ -150,6 +150,7 @@ impl Demuxer for EngineDemux {
                         stream: packet.stream_index,
                         kind,
                         pts: packet.pts_seconds,
+                        pts_ticks: packet.pts_ticks,
                         duration: packet.duration_seconds,
                         payload: packet.data,
                     });
@@ -239,6 +240,10 @@ impl AudioDecoder for EngineAudio {
             pts_seconds: packet.pts,
             dts_seconds: None,
             duration_seconds: packet.duration,
+            pts_ticks: packet.pts_ticks,
+            dts_ticks: None,
+            duration_ticks: None,
+            time_base: (1, 1),
             keyframe: false,
             data: packet.payload,
         };
@@ -1230,9 +1235,10 @@ mod tests {
             width: 0, height: 0, sample_rate: 44_100, channels: 1, time_base: (1, 44_100),
             duration_seconds: None, extradata: Vec::new(), channel_mask: 0,
             attached: false, default: false, forced: false, language: None, title: None,
+            ..Default::default()
         };
         let packet = |pts: f64, value: i16| Packet {
-            stream: 0, kind: StreamKind::Audio, pts: Some(pts), duration: Some(0.01),
+            stream: 0, kind: StreamKind::Audio, pts: Some(pts), pts_ticks: None, duration: Some(0.01),
             payload: (0..441).flat_map(|_| value.to_le_bytes()).collect(),
         };
         let mut audio = EngineAudio::open(&info, 48_000, player_audio::mix::Layout::Mono).unwrap();

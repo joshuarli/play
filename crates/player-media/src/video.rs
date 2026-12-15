@@ -470,11 +470,7 @@ impl VideoSession {
             .find(|stream| stream.index == stream_index && stream.kind == StreamKind::Video)
             .ok_or_else(|| format!("no video stream {stream_index}"))?;
         check_dimensions(&info)?;
-        // SAFETY: the codec parameters outlive the session.
-        let parameters = session
-            .codecpar_ptr(stream_index)
-            .ok_or_else(|| "stream parameters vanished".to_string())?;
-        Self::open_decoder(None, stream_index, &info, parameters, hw, session.video_geometry(stream_index))
+        Self::open_decoder(None, stream_index, &info, hw, session.video_geometry(stream_index))
     }
 
     fn open_impl(
@@ -489,19 +485,57 @@ impl VideoSession {
             .find(|stream| stream.index == stream_index && stream.kind == StreamKind::Video)
             .ok_or_else(|| format!("no video stream {stream_index}"))?;
         check_dimensions(&info)?;
-        // SAFETY: the codec parameters outlive the session.
-        let parameters = owned
-            .codecpar_ptr(stream_index)
-            .ok_or_else(|| "stream parameters vanished".to_string())?;
         let geometry = owned.video_geometry(stream_index);
-        Self::open_decoder(session, stream_index, &info, parameters, hw, geometry)
+        Self::open_decoder(session, stream_index, &info, hw, geometry)
+    }
+
+    fn owned_parameters(info: &StreamInfo, codec_id: c_int) -> Result<*mut AvCodecParameters, String> {
+        // SAFETY: alloc returns a zeroed, live parameters block or null.
+        let mut parameters = unsafe { avcodec_parameters_alloc() };
+        if parameters.is_null() {
+            return Err("avcodec_parameters_alloc failed".to_string());
+        }
+        // SAFETY: parameters is live and exclusively owned here.
+        unsafe {
+            let params = &mut *parameters;
+            params.codec_type = AVMEDIA_TYPE_VIDEO;
+            params.codec_id = codec_id;
+            params.codec_tag = info.codec_tag;
+            params.format = info.format;
+            params.bit_rate = info.bit_rate;
+            params.bits_per_coded_sample = info.bits_per_coded_sample;
+            params.profile = info.profile;
+            params.level = info.level;
+            params.width = info.width;
+            params.height = info.height;
+            params.sample_aspect_ratio = AvRational { num: info.sample_aspect_ratio.0, den: info.sample_aspect_ratio.1 };
+            params.framerate = AvRational { num: info.framerate.0, den: info.framerate.1 };
+            params.field_order = info.field_order;
+            params.color_range = info.color_range;
+            params.color_primaries = info.color_primaries;
+            params.color_trc = info.color_trc;
+            params.color_space = info.color_space;
+            params.chroma_location = info.chroma_location;
+            params.video_delay = info.video_delay;
+            params.sample_rate = info.sample_rate;
+            if !info.extradata.is_empty() {
+                let buffer = av_mallocz(info.extradata.len() + 64) as *mut u8;
+                if buffer.is_null() {
+                    avcodec_parameters_free(&mut parameters);
+                    return Err("extradata allocation failed".to_string());
+                }
+                ptr::copy_nonoverlapping(info.extradata.as_ptr(), buffer, info.extradata.len());
+                params.extradata = buffer;
+                params.extradata_size = info.extradata.len() as c_int;
+            }
+        }
+        Ok(parameters)
     }
 
     fn open_decoder(
         session: Option<MediaSession>,
         stream_index: usize,
         info: &StreamInfo,
-        parameters: *const AvCodecParameters,
         hw: HwRequest,
         geometry: VideoGeometry,
     ) -> Result<Self, String> {
@@ -511,13 +545,18 @@ impl VideoSession {
         if codec.is_null() {
             return Err(format!("no decoder for '{}'", info.codec_name));
         }
+        let mut parameters = Self::owned_parameters(info, codec_id)?;
         // SAFETY: the codec pointer is valid.
         let context = unsafe { avcodec_alloc_context3(codec) };
         if context.is_null() {
+            // SAFETY: parameters came from owned_parameters.
+            unsafe { avcodec_parameters_free(&mut parameters) };
             return Err("avcodec_alloc_context3 failed".to_string());
         }
         let mut wanted: *mut c_int = ptr::null_mut();
         let open = Self::configure(context, parameters, info, hw, &mut wanted);
+        // SAFETY: parameters came from owned_parameters and the context copy is done.
+        unsafe { avcodec_parameters_free(&mut parameters) };
         if let Err(message) = open {
             // SAFETY: the context was allocated here and never opened.
             unsafe {
@@ -616,6 +655,16 @@ impl VideoSession {
     }
 
     pub fn send(&mut self, data: &[u8], pts_seconds: Option<f64>) -> Result<bool, String> {
+        let ticks = pts_seconds.map(|seconds| {
+            let (num, den) = self.time_base;
+            let den = if den == 0 { 1 } else { den };
+            let num = if num == 0 { 1 } else { num };
+            (seconds * den as f64 / num as f64).round() as i64
+        });
+        self.send_ticks(data, ticks)
+    }
+
+    pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
         // SAFETY: a packet carries one compressed frame.
         let packet = unsafe { av_packet_alloc() };
         if packet.is_null() {
@@ -631,12 +680,7 @@ impl VideoSession {
             }
             return Err(format!("av_new_packet failed: {status}"));
         }
-        let (num, den) = self.time_base;
-        let den = if den == 0 { 1 } else { den };
-        let num = if num == 0 { 1 } else { num };
-        let pts = pts_seconds
-            .map(|seconds| (seconds * den as f64 / num as f64).round() as i64)
-            .unwrap_or(AV_NOPTS_VALUE);
+        let pts = pts_ticks.unwrap_or(AV_NOPTS_VALUE);
         // SAFETY: av_new_packet sized the packet buffer to data.len() bytes and
         // the packet is live and exclusively owned until av_packet_free.
         unsafe {

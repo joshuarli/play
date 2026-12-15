@@ -227,6 +227,13 @@ fn collect_new(shared: &SharedVideo) -> Vec<DecodedFrame> {
         .collect()
 }
 
+fn send_packet(session: &mut VideoSession, packet: &Packet) -> Result<bool, String> {
+    match packet.pts_ticks {
+        Some(ticks) => session.send_ticks(&packet.payload, Some(ticks)),
+        None => session.send(&packet.payload, packet.pts),
+    }
+}
+
 impl VideoDecoder for EngineVideo {
     fn send(&mut self, packet: Packet) -> Result<(), String> {
         let mut guard = self.lock()?;
@@ -235,7 +242,8 @@ impl VideoDecoder for EngineVideo {
         };
         let fallback = packet.pts.unwrap_or(0.0);
         let mut attempts = 0;
-        while !shared.session.send(&packet.payload, packet.pts)? {
+        let mut sent = send_packet(&mut shared.session, &packet)?;
+        while !sent {
             match shared.session.receive()? {
                 Some(frame) => {
                     let time_base = shared.session.time_base();
@@ -248,6 +256,7 @@ impl VideoDecoder for EngineVideo {
             if attempts > MAX_QUEUED_FRAMES {
                 return Err("video decoder stalled".to_string());
             }
+            sent = send_packet(&mut shared.session, &packet)?;
         }
         harvest(shared, fallback)?;
         Ok(())

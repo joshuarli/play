@@ -16,6 +16,7 @@ pub struct Packet {
     pub stream: usize,
     pub kind: StreamKind,
     pub pts: Option<f64>,
+    pub pts_ticks: Option<i64>,
     pub duration: Option<f64>,
     pub payload: Vec<u8>,
 }
