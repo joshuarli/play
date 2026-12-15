@@ -160,7 +160,7 @@ if [ "$HOST_OS" = linux ]; then
         tar -xf "$WORK/libdrm-$LIBDRM_VERSION.tar.xz" -C "$WORK"
     fi
     rm -rf "$WORK/libdrm-build" "$VA_PREFIX"
-    "$MESON" setup "$WORK/libdrm-build" "$DRM_SRC" --prefix="$VA_PREFIX" --default-library=shared -Dbuildtype=release
+    "$MESON" setup "$WORK/libdrm-build" "$DRM_SRC" --prefix="$VA_PREFIX" --default-library=shared -Dbuildtype=release -Dman-pages=disabled
     "$NINJA" -C "$WORK/libdrm-build"
     "$MESON" install -C "$WORK/libdrm-build" --no-rebuild
     VA_SRC="$WORK/libva-$LIBVA_VERSION"
