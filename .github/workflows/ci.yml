@@ -68,7 +68,7 @@ jobs:
           listing=$(tar -tJf "$ARTIFACT")
           printf '%s\n' "$listing" | grep -qx 'README'
           printf '%s\n' "$listing" | grep -qx 'bin/player'
-          test -z "$(printf '%s\n' "$listing" | grep -vE '^(README|bin|bin/player|lib|lib/.*)$')"
+          test -z "$(printf '%s\n' "$listing" | grep -vE '^(README|bin/|bin/player|lib/|lib/.*)$')"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
