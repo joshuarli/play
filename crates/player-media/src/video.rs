@@ -2632,6 +2632,69 @@ mod tests {
     }
 
     #[test]
+    fn reset_then_decode_matches_fresh_decode() {
+        for name in ["h264.mp4", "hevc.mkv", "vp9.webm", "mpeg4.avi"] {
+            let decode_all = |with_reset_first: bool| -> Vec<Vec<Vec<u8>>> {
+                let path = fixture(name);
+                let mut session = MediaSession::open(&path).expect("fixture opens");
+                let info = session
+                    .streams()
+                    .into_iter()
+                    .find(|stream| stream.kind == StreamKind::Video)
+                    .expect("video stream");
+                let geometry = session.video_geometry(info.index);
+                let mut packets = Vec::new();
+                loop {
+                    match session.read_packet() {
+                        Ok(packet) => {
+                            if packet.stream_index == info.index {
+                                packets.push(packet);
+                            }
+                        }
+                        Err(crate::MediaError::Eof) => break,
+                        Err(error) => panic!("read packet: {error}"),
+                    }
+                }
+                let mut decoder = VideoSession::open_decoder_choice(
+                    None,
+                    info.index,
+                    &info,
+                    HwRequest::None,
+                    geometry,
+                    true,
+                )
+                .expect("decoder opens");
+                if with_reset_first {
+                    decoder.reset().expect("reset succeeds");
+                }
+                let mut planes = Vec::new();
+                for packet in &packets {
+                    let mut sent = decoder.send_ticks(&packet.data, packet.pts_ticks).expect("send");
+                    while !sent {
+                        if let Some(frame) = decoder.receive().expect("receive") {
+                            planes.push(trimmed_planes(&frame));
+                        }
+                        sent = decoder.send_ticks(&packet.data, packet.pts_ticks).expect("resend");
+                    }
+                    while let Some(frame) = decoder.receive().expect("harvest") {
+                        planes.push(trimmed_planes(&frame));
+                    }
+                }
+                decoder.drain().expect("drain");
+                while let Some(frame) = decoder.receive().expect("final harvest") {
+                    planes.push(trimmed_planes(&frame));
+                }
+                planes
+            };
+            assert_eq!(
+                decode_all(true),
+                decode_all(false),
+                "{name}: decode after reset matches fresh decode"
+            );
+        }
+    }
+
+    #[test]
     fn hevc_matches_libavcodec_on_hevc_fixture() {
         let reference = decode_forced("hevc.mkv", false);
         let candidate = decode_forced("hevc.mkv", true);
