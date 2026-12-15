@@ -1361,16 +1361,22 @@ impl VideoSession {
         let width = i32::try_from(image.width).unwrap_or(0);
         let height = i32::try_from(image.height).unwrap_or(0);
         let mut packed = [Vec::new(), Vec::new(), Vec::new()];
-        for (index, plane) in image.planes.iter().enumerate() {
+        for (index, plane) in image.planes.into_iter().enumerate() {
             let Some(slot) = packed.get_mut(index) else { break };
             let (row_bytes, rows) = owned_plane_dims(format, width, height, index)
                 .ok_or("unsupported JPEG plane shape")?;
             if row_bytes == 0 {
                 continue;
             }
-            for row in 0..rows {
-                let start = row * plane.stride;
-                slot.extend_from_slice(&plane.data[start..start + row_bytes]);
+            if plane.stride == row_bytes {
+                let mut data = plane.data;
+                data.truncate(row_bytes.saturating_mul(rows));
+                *slot = data;
+            } else {
+                for row in 0..rows {
+                    let start = row * plane.stride;
+                    slot.extend_from_slice(&plane.data[start..start + row_bytes]);
+                }
             }
         }
         let (colorspace, color_range) = match image.format {
@@ -1746,13 +1752,16 @@ impl VideoSession {
         };
         let width = i32::try_from(width).unwrap_or(0);
         let height = i32::try_from(height).unwrap_or(0);
+        let plane_count = frame.image_plane_count();
         let mut packed = [Vec::new(), Vec::new(), Vec::new()];
-        for (index, plane) in frame.image_planes().iter().enumerate() {
+        for (index, plane) in frame.planes.into_iter().take(plane_count).enumerate() {
             let Some(slot) = packed.get_mut(index) else { break };
             let (row_bytes, rows) = owned_plane_dims(format, width, height, index)
                 .ok_or("unsupported H.264 plane shape")?;
             if plane.stride == row_bytes {
-                slot.extend_from_slice(&plane.data[..row_bytes.saturating_mul(rows).min(plane.data.len())]);
+                let mut data = plane.data;
+                data.truncate(row_bytes.saturating_mul(rows).min(data.len()));
+                *slot = data;
             } else {
                 for row in 0..rows {
                     let start = row * plane.stride;
