@@ -269,7 +269,6 @@ pub mod decoder;
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]
 pub mod dpb;
-pub mod encoder;
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]
 pub mod hrd;
@@ -386,7 +385,6 @@ pub use dpb::{
     Dpb, DpbEntry, LongTermEntry, Marking, RefPicListParams, RefPicLists, ResolvedRps, RpsPocLists,
     build_rps_poc_lists, no_backward_pred_flag, select_col_pic,
 };
-pub use encoder::{H265Encoder, H265PcmEncoder, make_encoder};
 pub use hrd::HrdError;
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]
@@ -616,7 +614,6 @@ pub fn register(ctx: &mut RuntimeContext) {
             CodecInfo::new(id.into())
                 .decoder(decoder::make_decoder)
                 .decoder_options::<decoder::H265DecoderOptions>()
-                .encoder(encoder::make_encoder)
                 .tags([
                     CodecTag::fourcc(b"hvc1"),
                     CodecTag::fourcc(b"hev1"),
