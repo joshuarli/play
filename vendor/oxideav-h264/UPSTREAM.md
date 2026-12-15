@@ -12,4 +12,6 @@ Vendored as plain source for the RUST-7 H.264 software decoder. Local modificati
 
 - `BitReader::u` fast window extended to 32 bits: the previous 4-byte window covered reads up to 25 bits and wider reads (notably the CABAC engine's 32-bit lookahead refills on the serial parse path) fell back to a bit-by-bit loop. One 5-byte window path now serves all widths. Bench: H.264 1080p 316 to 323 fps, 4K 86 to 90 fps (lavc flat); 1200 vendored tests and Play differentials pass.
 
+- Residual-loop context bases hoisted: `sig_flag_ctx_base` / `last_flag_ctx_base` / `abs_level_ctx_base` and the `decode_*_with_base` variants in `cabac_ctx.rs` let `parse_residual_block_cabac` compute each block's ctxIdxOffset + blockCatOffset once instead of per coefficient; the original helpers delegate. Bench: H.264 1080p 323 to 330 fps, 4K neutral (lavc controls flat/drifting); 1200 vendored tests, differentials, corpus and seek pass. (A 32-bit CABAC engine rewrite was also tried and reverted as measured-neutral; see `docs/metrics.md`.)
+
 `git log -- vendor/oxideav-h264` lists every local change.

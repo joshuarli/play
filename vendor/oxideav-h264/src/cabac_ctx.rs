@@ -3384,11 +3384,36 @@ pub fn decode_significant_coeff_flag(
     field: bool,
     num_c8x8: u32,
 ) -> CabacResult<bool> {
-    let base = block_type.sig_coef_ctx_offset(field);
-    let cat_offset = block_type.sig_block_cat_offset();
+    decode_significant_coeff_flag_with_base(
+        dec,
+        ctxs,
+        block_type,
+        coeff_idx,
+        field,
+        num_c8x8,
+        sig_flag_ctx_base(block_type, field),
+    )
+}
+
+/// `ctxIdxOffset + ctxIdxBlockCatOffset` for
+/// [`decode_significant_coeff_flag`], hoisted by the residual loop.
+pub fn sig_flag_ctx_base(block_type: BlockType, field: bool) -> u32 {
+    block_type.sig_coef_ctx_offset(field) + block_type.sig_block_cat_offset()
+}
+
+/// [`decode_significant_coeff_flag`] with a precomputed
+/// [`sig_flag_ctx_base`].
+pub fn decode_significant_coeff_flag_with_base(
+    dec: &mut CabacDecoder<'_>,
+    ctxs: &mut CabacContexts,
+    block_type: BlockType,
+    coeff_idx: u32,
+    field: bool,
+    num_c8x8: u32,
+    base: u32,
+) -> CabacResult<bool> {
     let inc = sig_coeff_inc(block_type, coeff_idx, field, num_c8x8);
-    let ctx_idx = (base + cat_offset + inc) as usize;
-    let bin = dec.decode_decision(ctxs.at_mut(ctx_idx))?;
+    let bin = dec.decode_decision(ctxs.at_mut((base + inc) as usize))?;
     Ok(bin == 1)
 }
 
@@ -3402,11 +3427,36 @@ pub fn decode_last_significant_coeff_flag(
     field: bool,
     num_c8x8: u32,
 ) -> CabacResult<bool> {
-    let base = block_type.last_coef_ctx_offset(field);
-    let cat_offset = block_type.sig_block_cat_offset();
+    decode_last_significant_coeff_flag_with_base(
+        dec,
+        ctxs,
+        block_type,
+        coeff_idx,
+        field,
+        num_c8x8,
+        last_flag_ctx_base(block_type, field),
+    )
+}
+
+/// `ctxIdxOffset + ctxIdxBlockCatOffset` for
+/// [`decode_last_significant_coeff_flag`], hoisted by the residual loop.
+pub fn last_flag_ctx_base(block_type: BlockType, field: bool) -> u32 {
+    block_type.last_coef_ctx_offset(field) + block_type.sig_block_cat_offset()
+}
+
+/// [`decode_last_significant_coeff_flag`] with a precomputed
+/// [`last_flag_ctx_base`].
+pub fn decode_last_significant_coeff_flag_with_base(
+    dec: &mut CabacDecoder<'_>,
+    ctxs: &mut CabacContexts,
+    block_type: BlockType,
+    coeff_idx: u32,
+    field: bool,
+    num_c8x8: u32,
+    base: u32,
+) -> CabacResult<bool> {
     let inc = last_coeff_inc(block_type, coeff_idx, num_c8x8);
-    let ctx_idx = (base + cat_offset + inc) as usize;
-    let bin = dec.decode_decision(ctxs.at_mut(ctx_idx))?;
+    let bin = dec.decode_decision(ctxs.at_mut((base + inc) as usize))?;
     Ok(bin == 1)
 }
 
@@ -3426,9 +3476,33 @@ pub fn decode_coeff_abs_level_minus1(
     num_decoded_eq_1: u32,
     num_decoded_gt_1: u32,
 ) -> CabacResult<u32> {
+    decode_coeff_abs_level_minus1_with_base(
+        dec,
+        ctxs,
+        block_type,
+        num_decoded_eq_1,
+        num_decoded_gt_1,
+        abs_level_ctx_base(block_type),
+    )
+}
+
+/// `ctxIdxOffset + ctxIdxBlockCatOffset` for
+/// [`decode_coeff_abs_level_minus1`], hoisted by the residual loop.
+pub fn abs_level_ctx_base(block_type: BlockType) -> u32 {
+    block_type.abs_level_ctx_offset() + block_type.lvl_block_cat_offset()
+}
+
+/// [`decode_coeff_abs_level_minus1`] with a precomputed
+/// [`abs_level_ctx_base`].
+pub fn decode_coeff_abs_level_minus1_with_base(
+    dec: &mut CabacDecoder<'_>,
+    ctxs: &mut CabacContexts,
+    block_type: BlockType,
+    num_decoded_eq_1: u32,
+    num_decoded_gt_1: u32,
+    base: u32,
+) -> CabacResult<u32> {
     let start_bins = dec.bin_count();
-    let base = block_type.abs_level_ctx_offset();
-    let cat_offset = block_type.lvl_block_cat_offset();
     let u_coff: u32 = 14;
     // bin 0 ctxIdxInc — eq. (9-23).
     let inc0 = if num_decoded_gt_1 != 0 {
@@ -3436,7 +3510,7 @@ pub fn decode_coeff_abs_level_minus1(
     } else {
         core::cmp::min(4, 1 + num_decoded_eq_1)
     };
-    let ctx0 = (base + cat_offset + inc0) as usize;
+    let ctx0 = (base + inc0) as usize;
     let b0 = dec.decode_decision(ctxs.at_mut(ctx0))?;
     if b0 == 0 {
         dbg_emit(
@@ -3454,7 +3528,7 @@ pub fn decode_coeff_abs_level_minus1(
         0
     };
     let inc_rest = 5 + core::cmp::min(4u32 - cat_minus, num_decoded_gt_1);
-    let ctx_rest = (base + cat_offset + inc_rest) as usize;
+    let ctx_rest = (base + inc_rest) as usize;
     let mut prefix_val: u32 = 1;
     while prefix_val < u_coff {
         let bin = dec.decode_decision(ctxs.at_mut(ctx_rest))?;

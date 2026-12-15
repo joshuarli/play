@@ -47,6 +47,9 @@ use crate::cabac_ctx::{
     decode_mb_type_b, decode_mb_type_i, decode_mb_type_p, decode_mvd_lx,
     decode_prev_intra_pred_mode_flag, decode_ref_idx_lx, decode_rem_intra_pred_mode,
     decode_significant_coeff_flag, decode_transform_size_8x8_flag,
+    abs_level_ctx_base, decode_coeff_abs_level_minus1_with_base,
+    decode_last_significant_coeff_flag_with_base,
+    decode_significant_coeff_flag_with_base, last_flag_ctx_base, sig_flag_ctx_base,
 };
 use crate::cavlc::{CavlcError, CoeffTokenContext, parse_residual_block_cavlc};
 use crate::mv_deriv::{NeighbourSource, neighbour_4x4_map};
@@ -4513,13 +4516,19 @@ fn parse_residual_block_cabac(
     // §7.4.5.3.3 NumC8x8 — drives the eq. (9-22) chroma-DC ctxIdxInc
     // (Min(levelListIdx / NumC8x8, 2)); 2 at 4:2:2, 1 otherwise.
     let num_c8x8 = if chroma_array_type == 2 { 2 } else { 1 };
+    let sig_base = sig_flag_ctx_base(block_type, field);
+    let last_base = last_flag_ctx_base(block_type, field);
+    let abs_base = abs_level_ctx_base(block_type);
     let mut i: u32 = 0;
     while i + 1 < num_coeff_in_scan {
-        let sig = decode_significant_coeff_flag(cabac, ctxs, block_type, i, field, num_c8x8)?;
+        let sig = decode_significant_coeff_flag_with_base(
+            cabac, ctxs, block_type, i, field, num_c8x8, sig_base,
+        )?;
         significant[i as usize] = sig;
         if sig {
-            let last =
-                decode_last_significant_coeff_flag(cabac, ctxs, block_type, i, field, num_c8x8)?;
+            let last = decode_last_significant_coeff_flag_with_base(
+                cabac, ctxs, block_type, i, field, num_c8x8, last_base,
+            )?;
             if last {
                 num_coeff_in_scan = i + 1;
                 break;
@@ -4542,7 +4551,9 @@ fn parse_residual_block_cabac(
         if !significant[pos as usize] {
             continue;
         }
-        let abs_m1 = decode_coeff_abs_level_minus1(cabac, ctxs, block_type, num_eq1, num_gt1)?;
+        let abs_m1 = decode_coeff_abs_level_minus1_with_base(
+            cabac, ctxs, block_type, num_eq1, num_gt1, abs_base,
+        )?;
         let sign = decode_coeff_sign_flag(cabac)?;
         let val = ((abs_m1 + 1) as i32) * if sign { -1 } else { 1 };
         out.buf[pos as usize] = val;
