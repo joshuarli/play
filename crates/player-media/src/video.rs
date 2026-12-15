@@ -860,6 +860,19 @@ fn h264_decoder(extradata: &[u8]) -> Result<oxideav_h264::h264_decoder::H264Code
     Ok(decoder)
 }
 
+fn mpeg4_decoder(extradata: &[u8]) -> Result<oxideav_mpeg4video::decoder::Mpeg4VideoDecoder, String> {
+    let mut decoder = oxideav_mpeg4video::decoder::Mpeg4VideoDecoder::with_options(
+        oxideav_mpeg4video::DecodeOptions::ecosystem(),
+    );
+    decoder.set_threads(thread_count() as usize);
+    if !extradata.is_empty() {
+        decoder
+            .decode(extradata)
+            .map_err(|error| format!("mpeg4 extradata priming failed: {error}"))?;
+    }
+    Ok(decoder)
+}
+
 fn rav1d_decoder() -> Result<rav1d::rust_api::Decoder, String> {
     let mut settings = rav1d::rust_api::Settings::new();
     settings.set_n_threads(u32::try_from(thread_count()).unwrap_or(1));
@@ -1091,13 +1104,7 @@ impl VideoSession {
             });
         }
         if allow_rav1d && hw == HwRequest::None && info.codec_name == "mpeg4" {
-            let mut decoder = oxideav_mpeg4video::decoder::Mpeg4VideoDecoder::with_options(
-                oxideav_mpeg4video::DecodeOptions::ecosystem(),
-            );
-            decoder.set_threads(thread_count() as usize);
-            if !info.extradata.is_empty() {
-                let _ = decoder.decode(&info.extradata);
-            }
+            let decoder = mpeg4_decoder(&info.extradata)?;
             return Ok(VideoSession {
                 session,
                 stream_index,
@@ -2022,17 +2029,24 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
-        if let Decoder::Mpeg4(state) = &mut self.decoder {
-            let mut decoder = oxideav_mpeg4video::decoder::Mpeg4VideoDecoder::with_options(
-                oxideav_mpeg4video::DecodeOptions::ecosystem(),
-            );
-            decoder.set_threads(thread_count() as usize);
-            if !state.extradata.is_empty() {
-                let _ = decoder.decode(&state.extradata.clone());
-            }
-            state.decoder = decoder;
-            state.ready.clear();
-            return Ok(());
+        if matches!(self.decoder, Decoder::Mpeg4(_)) {
+            let extradata = match &self.decoder {
+                Decoder::Mpeg4(state) => state.extradata.clone(),
+                _ => Vec::new(),
+            };
+            return match mpeg4_decoder(&extradata) {
+                Ok(fresh) => {
+                    if let Decoder::Mpeg4(state) = &mut self.decoder {
+                        state.decoder = fresh;
+                        state.ready.clear();
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    self.decoder = Decoder::None;
+                    Err(format!("mpeg4 reset failed: {error}"))
+                }
+            };
         }
         if let Decoder::Mjpeg { ready } | Decoder::Png { ready } = &mut self.decoder {
             ready.clear();
@@ -2709,6 +2723,14 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn mpeg4_decoder_rejects_invalid_extradata() {
+        let mut garbage = vec![0u8, 0, 1, 0x20];
+        garbage.extend(std::iter::repeat_n(0xFFu8, 64));
+        assert!(mpeg4_decoder(&garbage).is_err(), "invalid VOL header must fail priming");
+        assert!(mpeg4_decoder(&[]).is_ok(), "empty extradata needs no priming");
+    }
 
     #[test]
     fn mpeg4_matches_libavcodec_within_idct_tolerance_on_mpeg4_fixture() {
