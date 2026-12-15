@@ -728,6 +728,7 @@ struct Mpeg4State {
     decoder: oxideav_mpeg4video::decoder::Mpeg4VideoDecoder,
     ready: std::collections::VecDeque<VideoFrame>,
     extradata: Vec<u8>,
+    pts_queue: Vec<i64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1096,7 +1097,7 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                decoder: Decoder::Mpeg4(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone() }),
+                decoder: Decoder::Mpeg4(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone(), pts_queue: Vec::new() }),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
@@ -1422,7 +1423,7 @@ impl VideoSession {
         })
     }
 
-    fn mpeg4_frame(decoded: oxideav_mpeg4video::framestore::DecodedFrame, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
+    fn mpeg4_frame(decoded: oxideav_mpeg4video::framestore::DecodedFrame, pts_ticks: Option<i64>, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
         if decoded.bits_per_pixel() != 8 {
             return Err(format!("unsupported MPEG-4 bit depth {}", decoded.bits_per_pixel()));
         }
@@ -1440,7 +1441,7 @@ impl VideoSession {
             owned_width: width,
             owned_height: height,
             owned_format: AV_PIX_FMT_YUV420P,
-            owned_pts: decoded.pts().unwrap_or(AV_NOPTS_VALUE),
+            owned_pts: pts_ticks.or_else(|| decoded.pts()).unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
             geometry: geometry,
@@ -1453,6 +1454,10 @@ impl VideoSession {
                 let Decoder::Mpeg4(state) = &mut self.decoder else {
                     return Err("mpeg4 session missing decoder".to_string());
                 };
+                if let Some(pts) = pts_ticks {
+                    let at = state.pts_queue.partition_point(|&value| value < pts);
+                    state.pts_queue.insert(at, pts);
+                }
                 state
                     .decoder
                     .decode_with_pts(data, pts_ticks)
@@ -1460,8 +1465,13 @@ impl VideoSession {
             };
             let mut converted = Vec::new();
             for frame in frames {
+                let pts = match &mut self.decoder {
+                    Decoder::Mpeg4(state) if !state.pts_queue.is_empty() => Some(state.pts_queue.remove(0)),
+                    _ => None,
+                };
                 converted.push(Self::mpeg4_frame(
                     frame,
+                    pts,
                     self.native_colorspace,
                     self.native_color_range,
                     self.geometry,
@@ -1655,9 +1665,9 @@ impl VideoSession {
             (PixelLayout::I422, 8, _) => AV_PIX_FMT_YUV422P,
             (PixelLayout::I444, 8, _) => AV_PIX_FMT_YUV444P,
             (PixelLayout::I400, 8, _) => AV_PIX_FMT_GRAY8,
-            (PixelLayout::I420, 16, 10) => AV_PIX_FMT_YUV420P10LE,
-            (PixelLayout::I422, 16, 10) => AV_PIX_FMT_YUV422P10LE,
-            (PixelLayout::I444, 16, 10) => AV_PIX_FMT_YUV444P10LE,
+            (PixelLayout::I420, 10, 10) | (PixelLayout::I420, 16, 10) => AV_PIX_FMT_YUV420P10LE,
+            (PixelLayout::I422, 10, 10) | (PixelLayout::I422, 16, 10) => AV_PIX_FMT_YUV422P10LE,
+            (PixelLayout::I444, 10, 10) | (PixelLayout::I444, 16, 10) => AV_PIX_FMT_YUV444P10LE,
             (layout, depth, bits) => {
                 return Err(format!("unsupported AV1 pixel format {layout:?} depth {depth} bits {bits}"));
             }
@@ -1965,8 +1975,13 @@ impl VideoSession {
             };
             let mut converted = Vec::new();
             for frame in frames {
+                let pts = match &mut self.decoder {
+                    Decoder::Mpeg4(state) if !state.pts_queue.is_empty() => Some(state.pts_queue.remove(0)),
+                    _ => None,
+                };
                 converted.push(Self::mpeg4_frame(
                     frame,
+                    pts,
                     self.native_colorspace,
                     self.native_color_range,
                     self.geometry,
@@ -2055,6 +2070,7 @@ impl VideoSession {
                     if let Decoder::Mpeg4(state) = &mut self.decoder {
                         state.decoder = fresh;
                         state.ready.clear();
+                        state.pts_queue.clear();
                     }
                     Ok(())
                 }
@@ -2487,6 +2503,10 @@ mod tests {
         let (bytes, chroma_width, chroma_height) = match frame.format() {
             AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (1, (width + 1) / 2, (height + 1) / 2),
             AV_PIX_FMT_YUV420P10LE => (2, (width + 1) / 2, (height + 1) / 2),
+            AV_PIX_FMT_YUV422P => (1, (width + 1) / 2, height),
+            AV_PIX_FMT_YUV422P10LE => (2, (width + 1) / 2, height),
+            AV_PIX_FMT_YUV444P => (1, width, height),
+            AV_PIX_FMT_YUV444P10LE => (2, width, height),
             _ => panic!("unexpected format {}", frame.format()),
         };
         let dims = [(width, height), (chroma_width, chroma_height), (chroma_width, chroma_height)];
@@ -2508,8 +2528,11 @@ mod tests {
     }
 
     fn decode_loop(name: &str, hw: HwRequest, allow_native: bool) -> Vec<VideoFrame> {
-        let path = fixture(name);
-        let mut media = MediaSession::open(&path).expect("fixture opens");
+        decode_path(&fixture(name), hw, allow_native).0
+    }
+
+    fn decode_path(path: &str, hw: HwRequest, allow_native: bool) -> (Vec<VideoFrame>, String) {
+        let mut media = MediaSession::open(path).expect("fixture opens");
         let info = media
             .streams()
             .into_iter()
@@ -2548,7 +2571,57 @@ mod tests {
         while let Some(frame) = session.receive().expect("final harvest") {
             frames.push(frame);
         }
-        frames
+        (frames, info.codec_name)
+    }
+
+    #[test]
+    #[ignore = "conformance sweep: run scripts/gen-conformance.sh first, then cargo test -p player-media conformance_sweep --features test-oracle -- --ignored --nocapture"]
+    fn conformance_sweep() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
+        let dir = root.join(".work/conformance");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("conformance dir {}: {error} (run scripts/gen-conformance.sh)", dir.display()))
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| matches!(path.extension().and_then(|ext| ext.to_str()), Some("mp4" | "mkv" | "webm" | "avi")))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "no conformance fixtures in {}", dir.display());
+        for path in files {
+            let path_text = path.to_str().expect("utf8 path");
+            let (reference, codec) = decode_path(path_text, HwRequest::None, false);
+            let (candidate, _) = decode_path(path_text, HwRequest::None, true);
+            assert!(!reference.is_empty(), "{}: reference frames", path.display());
+            assert_eq!(candidate.len(), reference.len(), "{}: frame count", path.display());
+            let mut max_delta = 0u8;
+            for (index, (got, want)) in candidate.iter().zip(reference.iter()).enumerate() {
+                assert_eq!(got.width(), want.width(), "{}", path.display());
+                assert_eq!(got.height(), want.height(), "{}", path.display());
+                assert_eq!(got.format(), want.format(), "{} format at {}", path.display(), want.best_effort_ticks());
+                let ticks_match = got.best_effort_ticks() == want.best_effort_ticks()
+                    || (codec == "mpeg4" && index > 0 && got.best_effort_ticks() + 1 == want.best_effort_ticks())
+                    || (codec == "mpeg4" && index + 1 == reference.len() && want.best_effort_ticks() + 1 == got.best_effort_ticks());
+                assert!(ticks_match, "{} ticks", path.display());
+                let got_planes = trimmed_planes(got);
+                let want_planes = trimmed_planes(want);
+                assert_eq!(got_planes.len(), want_planes.len(), "{} plane count", path.display());
+                for (a, b) in got_planes.iter().zip(want_planes.iter()) {
+                    assert_eq!(a.len(), b.len(), "{} plane size", path.display());
+                    for (x, y) in a.iter().zip(b.iter()) {
+                        max_delta = max_delta.max(x.abs_diff(*y));
+                    }
+                }
+            }
+            let tolerance = if codec == "mpeg4" { 2 } else { 0 };
+            assert!(
+                max_delta <= tolerance,
+                "{} codec {codec}: max plane delta {max_delta} exceeds {tolerance}",
+                path.display()
+            );
+            println!("CONFORMANCE {} codec={codec} frames={} max_delta={max_delta}", path.display(), reference.len());
+        }
     }
 
     #[test]
