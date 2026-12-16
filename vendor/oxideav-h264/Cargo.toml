@@ -29,3 +29,6 @@ nightly = []
 [dependencies]
 oxideav-core = { path = "../oxideav-core", optional = true }
 thiserror = "2"
+
+[dev-dependencies]
+fearless_simd = { path = "../fearless-simd" }

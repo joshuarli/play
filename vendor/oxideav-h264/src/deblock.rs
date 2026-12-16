@@ -763,6 +763,7 @@ impl<const N: usize> EdgeLines<N> {
 /// invocation than the autovectorized i32 kernel, with conversion
 /// amortized to nothing inside the u8 load/store. Only the `Samples::U8`
 /// paths instantiate this; deeper content keeps the i32 lines.
+#[derive(Copy, Clone)]
 pub(crate) struct EdgeLines16<const N: usize = EDGE_LINES> {
     pub(crate) p: [[i16; N]; 4],
     pub(crate) q: [[i16; N]; 4],

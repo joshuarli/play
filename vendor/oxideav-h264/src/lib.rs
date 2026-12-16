@@ -55,6 +55,7 @@
 // `reconstruct` unused. Suppress crate-wide rather than gating each
 // helper individually (same approach as oxideav-png).
 #![cfg_attr(not(feature = "registry"), allow(dead_code))]
+#![cfg_attr(feature = "nightly", feature(portable_simd))]
 
 pub(crate) mod bitstream;
 pub(crate) mod cabac;
@@ -64,6 +65,8 @@ pub(crate) mod cavlc;
 pub mod deblock;
 #[cfg(test)]
 mod deblock_spike;
+#[cfg(test)]
+mod deblock_simd_witness;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod decoder;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API

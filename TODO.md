@@ -23,6 +23,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** instrument `seek_to_child`'s chosen parent data_pos and the `next_header` result after it in vendor/symphonia-format-mkv/src/demuxer.rs; the fix is expected to be small (position arithmetic or restore-on-error masking a real positioning bug). Do not re-record goldens; the golden behavior is mpv-correct. `unsupported.event-order` missing `video-reconfig` is a separate transitional artifact, not part of this defect.
 - **Effort:** M
 
+### PLAY-78 · P3 · fearless_simd qualification follow-ups: x86-64, Forge, disassembly
+
+- **Area:** Playback
+- **Where:** `vendor/oxideav-h264/src/deblock_simd_witness.rs`, [verdict](docs/fearless-simd-verdict.md).
+- **Problem:** the fearless_simd verdict qualified the crate on aarch64 only. Three legs of the owner directive remain open: (1) x86-64 correctness and AVX2 codegen parity — the witness harness is portable and can run on instabox as-is; (2) the Forge-backend comparison of the witness kernels against LLVM; (3) direct disassembly confirmation of the autovec kernel's vectorization — timing parity with explicit NEON is strong inference, but the kache build shim currently shadows test-binary artifacts and needs working around.
+- **Recommendation:** run the witness on instabox x86-64 first (cheap, harness is ready); then reduce any Forge codegen divergence on the same kernels into compiler tickets. Adopt fearless_simd into the PLAY-77 interpolation increment regardless — the verdict's adoption case rests on saturating/widening operations autovectorization cannot express, not on the open legs.
+- **Effort:** M
+
+
 ### PLAY-77 · P2 · H.264 interpolation narrowing: per-position range analysis and i16 slice
 
 - **Area:** Playback
