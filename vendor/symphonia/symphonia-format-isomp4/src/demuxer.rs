@@ -12,10 +12,11 @@ use symphonia_core::errors::{
     Error, Result, SeekErrorKind, decode_error, seek_error, unsupported_error,
 };
 use symphonia_core::formats::prelude::*;
+use symphonia_core::formats::TrackFlags;
 use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
 use symphonia_core::formats::well_known::FORMAT_ID_ISOMP4;
 use symphonia_core::io::*;
-use symphonia_core::meta::{Metadata, MetadataLog};
+use symphonia_core::meta::{Metadata, MetadataBuilder, MetadataLog, Tag};
 use symphonia_core::units::Time;
 
 use std::collections::HashMap;
@@ -68,8 +69,14 @@ fn rotation_degrees(a: f64, b: f64) -> Option<i32> {
 }
 
 impl TrackState {
-    pub fn make(track_num: usize, trak: &TrakAtom, timespan: &TimeSpan) -> (Self, Track) {
+    pub fn make(track_num: usize, trak: &TrakAtom, timespan: &TimeSpan, movie_timescale: u32) -> (Self, Track) {
         let mut track = Track::new(trak.tkhd.id);
+
+        // Track header flag 0x1 (enabled): an enabled track maps to the
+        // default disposition, matching libavformat's mov demuxer.
+        if trak.tkhd.flags & 0x1 != 0 {
+            track.with_flags(TrackFlags::DEFAULT);
+        }
 
         // Create the codec parameters using the sample description atom.
         if let Some(mut codec_params) = trak.mdia.minf.stbl.stsd.make_codec_params() {
@@ -98,10 +105,32 @@ impl TrackState {
             track.with_codec_params(codec_params);
         }
 
-        // Populate timing information.
+        // Populate timing information. When the track carries an edit
+        // list, the presentation duration is the sum of the segment
+        // durations (movie timescale) rather than the raw mdhd media
+        // duration: the edit list is where AAC encoder priming and
+        // padding are trimmed (libavformat mov.c applies the same
+        // accounting). Only forward-rate edits participate; anything
+        // exotic falls back to the raw media duration.
+        let duration = match trak.edts.as_ref().and_then(|edts| edts.elst.as_ref()) {
+            Some(elst)
+                if !elst.entries.is_empty()
+                    && elst.entries.iter().all(|entry| {
+                        entry.media_rate_int == 1 && entry.media_time >= 0
+                    }) =>
+            {
+                let segments: u64 = elst.entries.iter().map(|entry| entry.segment_duration).sum();
+                let scaled = u128::from(segments)
+                    * u128::from(timespan.timescale.get())
+                    / u128::from(movie_timescale.max(1));
+                Duration::new(u64::try_from(scaled).unwrap_or(u64::MAX))
+            }
+            _ => timespan.duration,
+        };
+
         track
             .with_time_base(TimeBase::from_recip(timespan.timescale))
-            .with_duration(timespan.duration);
+            .with_duration(duration);
 
         // If the track is an audio track, and the timescale is equal to the sample rate, then the
         // number of frames is equal to the duration. This is the case for almost all audio tracks.
@@ -331,8 +360,34 @@ impl<'s> IsoMp4Reader<'s> {
             }
         }
 
-        if let Some(rev) = moov.take_metadata() {
+        // FFmpeg-compatible container keys (libavformat mov.c): the
+        // brand fields of the ftyp atom surface as metadata so consumers
+        // can identify the file type family without re-parsing.
+        let ftyp = ftyp.expect("ftyp is checked for None above");
+        let brand_tags = {
+            let minor = u32::from_be_bytes(ftyp.minor);
+            let fourcc = |brand: &symphonia_core::common::FourCc| {
+                String::from_utf8_lossy(&brand.get()).into_owned()
+            };
+            let compatible: String = ftyp.compatible.iter().map(fourcc).collect();
+            vec![
+                Tag::new_from_parts("major_brand", fourcc(&ftyp.major), None),
+                Tag::new_from_parts("minor_version", minor.to_string(), None),
+                Tag::new_from_parts("compatible_brands", compatible, None),
+            ]
+        };
+        if let Some(mut rev) = moov.take_metadata() {
+            for tag in brand_tags {
+                rev.media.tags.push(tag);
+            }
             metadata.push(rev);
+        }
+        else {
+            let mut builder = MetadataBuilder::new(crate::atoms::ilst::ISOMP4_METADATA_INFO);
+            for tag in brand_tags {
+                builder.add_tag(tag);
+            }
+            metadata.push(builder.build());
         }
 
         // Create a track and track state for each Track (trak) atom.
@@ -362,7 +417,7 @@ impl<'s> IsoMp4Reader<'s> {
                 TimeSpan::new(trak.mdia.mdhd.timescale, duration)
             };
 
-            let (track_state, track) = TrackState::make(t, trak, &timespan);
+            let (track_state, track) = TrackState::make(t, trak, &timespan, moov.mvhd.timescale.get());
 
             tracks.push(track);
             track_states.push(track_state);

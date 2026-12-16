@@ -280,6 +280,12 @@ impl<'s> MkvReader<'s> {
         let mut tracks = Vec::new();
         let mut track_states = HashMap::new();
 
+        // The segment duration is stored in Matroska ticks; one track
+        // timebase unit spans `track_timestamp_scale` ticks, so the
+        // per-track duration in timebase units is the tick count divided
+        // by the scale (1.0 for all common content).
+        let segment_duration = info.duration.map(|duration| duration.get());
+
         for track in segment_tracks.tracks {
             // The track's timebase is scaled by the track timestamp scale.
             let track_time_base = time_base
@@ -310,6 +316,11 @@ impl<'s> MkvReader<'s> {
             }
 
             tr.with_flags(track.flags);
+
+            if let Some(ticks) = segment_duration {
+                let track_units = ticks as f64 / track.track_timestamp_scale;
+                tr.with_duration(Duration::new(track_units.round() as u64));
+            }
 
             if let Some(codec_params) = make_track_codec_params(track)? {
                 tr.with_codec_params(codec_params);

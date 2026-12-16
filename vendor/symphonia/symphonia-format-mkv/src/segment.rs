@@ -387,7 +387,10 @@ impl EbmlElement<MkvSchema> for TrackElement {
         let mut default_decoded_field_duration = None;
         let mut track_timestamp_scale = None;
         let mut seek_pre_roll = None;
-        let mut flags = Default::default();
+        // FlagDefault is mandatory with a schema-defined default of 1
+        // (set): when the element is absent the track IS default, so the
+        // bit starts set and a present element can clear it.
+        let mut flags = TrackFlags::DEFAULT;
 
         while let Some(child) = it.next_header()? {
             match child.element_type() {
@@ -465,8 +468,8 @@ impl EbmlElement<MkvSchema> for TrackElement {
                 }
                 MkvElement::FlagDefault => {
                     // Mandatory element. Schema-defined default is 1 (set).
-                    if it.read_u64_default(1)? == 1 {
-                        flags |= TrackFlags::DEFAULT;
+                    if it.read_u64_default(1)? == 0 {
+                        flags.remove(TrackFlags::DEFAULT);
                     }
                 }
                 MkvElement::FlagForced => {

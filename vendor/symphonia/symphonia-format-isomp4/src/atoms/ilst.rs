@@ -23,7 +23,7 @@ use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, ReadAtom, Result, d
 
 use log::{debug, warn};
 
-const ISOMP4_METADATA_INFO: MetadataInfo = MetadataInfo {
+pub(crate) const ISOMP4_METADATA_INFO: MetadataInfo = MetadataInfo {
     metadata: METADATA_ID_ISOMP4,
     short_name: "isomp4",
     long_name: "ISO Base Media File Format",
