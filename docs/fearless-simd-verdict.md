@@ -150,6 +150,32 @@ control was inlined into the benchmark closure, so this inspection does not
 isolate its complete production codegen. These observations do not establish
 AVX2 parity or compare shipped player artifacts.
 
+Additional verification at Play `f63fa3fa3714f9d68383673ce87d4e5c294186cf`
+includes the production simple-position interpolation change. On native Linux
+x86-64 musl, the coordinator ran LLVM and Forge backend `98425f71` with the
+pinned nightly in fresh release test builds: all four selected checks passed
+(three deblock differentials and the production luma/chroma interpolation
+reference test), with 10/10 strict target links under `--no-store
+--no-llvm-fallback`. On native Linux arm64 GNU, [Forge run 49898611913](https://github.com/laputa-systems/forge/actions/runs/49898611913)
+used the same nightly with backend `16cda4f7` and a temporary workflow; LLVM
+and strict Forge passed the same checks plus the NEON differential, with
+39/39 strict target links across Play and upstream test workloads. These are
+release test binaries, not the shipped player or integrated playback tests.
+
+A separate `perf record -e cycles:u -F 997` run sampled ten successful
+executions of each release witness on one cpu-slot logical CPU, outside the
+timing comparison; each accumulator was `101004000`. `perf report
+--no-children` attributed 24.34% of Forge's approximately 3,000 samples to
+the std::simd function, 16.78% to the benchmark closure, 16.23% to the AVX2
+add helper, and 9.81% to the AVX2 select helper. In LLVM's approximately
+1,000 samples, the i16 control accounted for 29.62%, the benchmark closure
+15.34%, and the AVX2 add helper 9.32%. Neither recording lost samples. These
+are shares within each combined workload, not comparisons of absolute costs;
+Forge inlines the control into the benchmark closure and LLVM inlines other
+work there. The profiles identify relevant code to investigate, but cannot
+assign the paired CPU gap to one operation or establish an integrated decoder
+limiter.
+
 To reproduce, copy `vendor/oxideav-h264`, `vendor/oxideav-core`, and
 `vendor/fearless-simd` to sibling directories in an isolated scratch directory,
 retain the H.264 lockfile and append an empty `[workspace]` to its scratch
