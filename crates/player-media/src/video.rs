@@ -111,6 +111,14 @@ unsafe extern "C" fn pick_format(ctx: *mut AvCodecContext, formats: *const c_int
 const FRAME_THREADS_MAX: usize = 8;
 
 fn thread_count() -> i64 {
+    // PLAYER_MEDIA_THREADS is a measurement knob for serial-vs-threaded
+    // profiling, not a supported playback setting.
+    if let Some(threads) = std::env::var("PLAYER_MEDIA_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+    {
+        return threads.clamp(1, FRAME_THREADS_MAX as i64);
+    }
     let parallelism = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
