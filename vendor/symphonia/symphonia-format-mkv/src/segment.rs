@@ -356,6 +356,7 @@ pub(crate) struct TrackElement {
     pub(crate) uid: NonZeroU64,
     pub(crate) lang: String,
     pub(crate) lang_bcp47: Option<String>,
+    pub(crate) name: Option<String>,
     pub(crate) codec_id: String,
     pub(crate) codec_private: Option<Box<[u8]>>,
     pub(crate) codec_delay: MatroskaTicks,
@@ -377,6 +378,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
         let mut uid = None;
         let mut lang = None;
         let mut lang_bcp47 = None;
+        let mut name = None;
         let mut audio = None;
         let mut video = None;
         let mut block_addition_mappings = Vec::new();
@@ -415,6 +417,10 @@ impl EbmlElement<MkvSchema> for TrackElement {
                 MkvElement::LanguageBcp47 => {
                     // Non-mandatory element. No schema-defined default.
                     lang_bcp47 = Some(it.read_string_no_default()?);
+                }
+                MkvElement::Name => {
+                    // Non-mandatory element. No schema-defined default.
+                    name = Some(it.read_string_no_default()?);
                 }
                 MkvElement::CodecId => {
                     // Mandatory element. No schema-defined default.
@@ -526,6 +532,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
             uid: uid.ok_or(EbmlError::ElementError("mkv: missing track uid"))?,
             lang,
             lang_bcp47,
+            name,
             codec_id: codec_id.ok_or(EbmlError::ElementError("mkv: missing codec id"))?,
             codec_private,
             codec_delay,

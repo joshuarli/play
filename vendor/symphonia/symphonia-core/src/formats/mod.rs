@@ -245,6 +245,8 @@ pub struct Track {
     pub codec_params: Option<CodecParameters>,
     /// The language of the track. May be unknown or not set.
     pub language: Option<String>,
+    /// The title (name) of the track. May be unknown or not set.
+    pub title: Option<String>,
     /// The timebase of the track.
     ///
     /// The timebase is the length of time in seconds of a single tick of a timestamp or duration.
@@ -284,6 +286,7 @@ impl Track {
             id,
             codec_params: None,
             language: None,
+            title: None,
             time_base: None,
             num_frames: None,
             duration: None,
@@ -316,6 +319,12 @@ impl Track {
     /// Provide the track language.
     pub fn with_language(&mut self, language: &str) -> &mut Self {
         self.language = Some(language.to_string());
+        self
+    }
+
+    /// Provide the track title.
+    pub fn with_title(&mut self, title: &str) -> &mut Self {
+        self.title = Some(title.to_string());
         self
     }
 

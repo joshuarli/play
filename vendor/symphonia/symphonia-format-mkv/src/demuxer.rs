@@ -317,6 +317,10 @@ impl<'s> MkvReader<'s> {
 
             tr.with_flags(track.flags);
 
+            if let Some(name) = &track.name {
+                tr.with_title(name);
+            }
+
             if let Some(ticks) = segment_duration {
                 let track_units = ticks as f64 / track.track_timestamp_scale;
                 tr.with_duration(Duration::new(track_units.round() as u64));

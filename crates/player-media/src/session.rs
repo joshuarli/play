@@ -514,6 +514,7 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
             default: flags.contains(TrackFlags::DEFAULT),
             forced: flags.contains(TrackFlags::FORCED),
             language: track.language.clone(),
+            title: track.title.clone(),
             ..Default::default()
         };
         match &track.codec_params {
@@ -1234,10 +1235,17 @@ impl MediaSession {
         }
         if let Some(reader) = &self.symphonia {
             let reader = reader.borrow();
-            return match reader.tracks().get(index).and_then(|track| track.language.as_ref()) {
-                Some(language) => vec![("language".to_string(), language.clone())],
-                None => Vec::new(),
+            let Some(track) = reader.tracks().get(index) else {
+                return Vec::new();
             };
+            let mut entries = Vec::new();
+            if let Some(language) = track.language.as_ref() {
+                entries.push(("language".to_string(), language.clone()));
+            }
+            if let Some(title) = track.title.as_ref() {
+                entries.push(("title".to_string(), title.clone()));
+            }
+            return entries;
         }
         #[cfg(feature = "test-oracle")]
         {
