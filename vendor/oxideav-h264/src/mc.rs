@@ -296,6 +296,87 @@ fn half16<S: Simd>(simd: S, v: i16x16<S>, max_v: i16x16<S>) -> i16x16<S> {
     ((v + i16x16::splat(simd, 16)) >> 5).max(i16x16::splat(simd, 0)).min(max_v)
 }
 
+/// The simple-position row loop, stamped into each level's `kernel!`
+/// so the body is textually inside the target-feature context. Written
+/// once here so every level executes identical arithmetic. Relies on
+/// the small `#[inline(always)]` helpers inlining into the kernel —
+/// verified on x86-64 (witness: helper composition at full speed
+/// inside `kernel!`, no composition outside it).
+macro_rules! narrow_simple_rows {
+    ($simd:ident, $win:expr, $ws:expr, $x_frac:expr, $y_frac:expr, $w:expr, $h:expr, $dst:expr, $dst_stride:expr) => {{
+        let one = i16x16::splat($simd, 1);
+        let vmax = i16x16::splat($simd, 255);
+        for y in 0..$h {
+            let drow = &mut $dst[y * $dst_stride..y * $dst_stride + $w];
+            if $y_frac == 0 {
+                // Horizontal-only family: FIR across shifted positions
+                // of one row, then optional average with G.
+                let b = half16($simd, fir6_i16($simd, $win, (y + 2) * $ws, 1), vmax);
+                let out = match $x_frac {
+                    1 => {
+                        let g = i16x16::from_slice($simd, &$win[(y + 2) * $ws + 2..(y + 2) * $ws + 2 + 16]);
+                        (g + b + one) >> 1
+                    }
+                    2 => b,
+                    _ => {
+                        let g = i16x16::from_slice($simd, &$win[(y + 2) * $ws + 3..(y + 2) * $ws + 3 + 16]);
+                        (g + b + one) >> 1
+                    }
+                };
+                store_row($simd, out, $w, drow);
+            } else if $x_frac == 0 {
+                // Vertical-only family: FIR across rows.
+                let hh = half16($simd, fir6_i16($simd, $win, y * $ws + 2, $ws), vmax);
+                let out = match $y_frac {
+                    1 => {
+                        let g = i16x16::from_slice($simd, &$win[(y + 2) * $ws + 2..(y + 2) * $ws + 2 + 16]);
+                        (g + hh + one) >> 1
+                    }
+                    2 => hh,
+                    _ => {
+                        let g = i16x16::from_slice($simd, &$win[(y + 3) * $ws + 2..(y + 3) * $ws + 2 + 16]);
+                        (g + hh + one) >> 1
+                    }
+                };
+                store_row($simd, out, $w, drow);
+            } else {
+                // Diagonal simple family (e/g/p/r): average of the
+                // horizontal and vertical half results.
+                let by = if $y_frac == 1 { 2usize } else { 3 };
+                let hx = if $x_frac == 1 { 2usize } else { 3 };
+                let b = half16($simd, fir6_i16($simd, $win, (y + by) * $ws, 1), vmax);
+                let hh = half16($simd, fir6_i16($simd, $win, y * $ws + hx, $ws), vmax);
+                store_row($simd, (b + hh + one) >> 1, $w, drow);
+            }
+        }
+    }};
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod narrow_simple_kernels {
+    use super::*;
+    fearless_simd::kernel! {
+        pub(super) fn narrow_simple_rows_avx2(token: Avx2, win: &[i16], ws: usize, x_frac: u8, y_frac: u8, w: usize, h: usize, dst: &mut [i32], dst_stride: usize) {
+            narrow_simple_rows!(token, win, ws, x_frac, y_frac, w, h, dst, dst_stride)
+        }
+    }
+    fearless_simd::kernel! {
+        pub(super) fn narrow_simple_rows_sse42(token: Sse4_2, win: &[i16], ws: usize, x_frac: u8, y_frac: u8, w: usize, h: usize, dst: &mut [i32], dst_stride: usize) {
+            narrow_simple_rows!(token, win, ws, x_frac, y_frac, w, h, dst, dst_stride)
+        }
+    }
+    fearless_simd::kernel! {
+        pub(super) fn narrow_simple_rows_sse2(token: Sse2, win: &[i16], ws: usize, x_frac: u8, y_frac: u8, w: usize, h: usize, dst: &mut [i32], dst_stride: usize) {
+            narrow_simple_rows!(token, win, ws, x_frac, y_frac, w, h, dst, dst_stride)
+        }
+    }
+}
+
+
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use narrow_simple_kernels::*;
+
 /// PLAY-77 narrow path for simple fractional positions on 8-bit
 /// content. Returns `false` when the source is not u8 or the position
 /// is a cascade, leaving the caller on the wide path.
@@ -335,54 +416,46 @@ fn narrow_simple_luma(
     }
 
     let level = fearless_simd::Level::new();
-    fearless_simd::dispatch!(level, simd => {
-        let one = i16x16::splat(simd, 1);
-        let vmax = i16x16::splat(simd, 255);
-        for y in 0..h {
-            let drow = &mut dst[y * dst_stride..y * dst_stride + w];
-            if y_frac == 0 {
-                // Horizontal-only family: FIR across shifted positions
-                // of one row, then optional average with G.
-                let b = half16(simd, fir6_i16(simd, &win, (y + 2) * ws, 1), vmax);
-                let out = match x_frac {
-                    1 => {
-                        let g = i16x16::from_slice(simd, &win[(y + 2) * ws + 2..(y + 2) * ws + 2 + 16]);
-                        (g + b + one) >> 1
-                    }
-                    2 => b,
-                    _ => {
-                        let g = i16x16::from_slice(simd, &win[(y + 2) * ws + 3..(y + 2) * ws + 3 + 16]);
-                        (g + b + one) >> 1
-                    }
-                };
-                store_row(simd, out, w, drow);
-            } else if x_frac == 0 {
-                // Vertical-only family: FIR across rows.
-                let hh = half16(simd, fir6_i16(simd, &win, y * ws + 2, ws), vmax);
-                let out = match y_frac {
-                    1 => {
-                        let g = i16x16::from_slice(simd, &win[(y + 2) * ws + 2..(y + 2) * ws + 2 + 16]);
-                        (g + hh + one) >> 1
-                    }
-                    2 => hh,
-                    _ => {
-                        let g = i16x16::from_slice(simd, &win[(y + 3) * ws + 2..(y + 3) * ws + 2 + 16]);
-                        (g + hh + one) >> 1
-                    }
-                };
-                store_row(simd, out, w, drow);
-            } else {
-                // Diagonal simple family (e/g/p/r): average of the
-                // horizontal and vertical half results.
-                let by = if y_frac == 1 { 2usize } else { 3 };
-                let hx = if x_frac == 1 { 2usize } else { 3 };
-                let b = half16(simd, fir6_i16(simd, &win, (y + by) * ws, 1), vmax);
-                let hh = half16(simd, fir6_i16(simd, &win, y * ws + hx, ws), vmax);
-                store_row(simd, (b + hh + one) >> 1, w, drow);
-            }
+    // x86-64 runtime dispatch: the kernel body must be textually
+    // inside a `kernel!` (#[target_feature]) function for the
+    // fearless ops to inline at all — helpers composed through
+    // `dispatch!` alone compile to one non-inlined call per op on
+    // stable Rust (x86 witness: 1096ns vs 18ns per 16x16 block).
+    // `narrow_simple_rows!` stamps the one body into each level's
+    // kernel, so all levels execute identical arithmetic.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if let Some(avx2) = level.as_avx2() {
+            narrow_simple_rows_avx2(avx2, &win, ws, x_frac, y_frac, w, h, dst, dst_stride);
+            return true;
         }
-    });
-    true
+        if let Some(sse42) = level.as_sse4_2() {
+            narrow_simple_rows_sse42(sse42, &win, ws, x_frac, y_frac, w, h, dst, dst_stride);
+            return true;
+        }
+        if let Some(sse2) = level.as_sse2() {
+            narrow_simple_rows_sse2(sse2, &win, ws, x_frac, y_frac, w, h, dst, dst_stride);
+            return true;
+        }
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // aarch64: NEON is baseline, so the plain generic composition
+        // inlines fully — no kernel! wrapper needed (and the extra
+        // target-feature boundary measurably costs here). Same macro
+        // body, same arithmetic.
+        if let Some(neon) = level.as_neon() {
+            narrow_simple_rows!(neon, &win, ws, x_frac, y_frac, w, h, dst, dst_stride);
+            return true;
+        }
+        return false;
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = level;
+        false
+    }
 }
 
 #[inline(always)]

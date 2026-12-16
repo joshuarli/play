@@ -106,10 +106,65 @@ owner constraint against rewriting competitive kernels stands. fearless_simd
 earns its place on the kernels where the required arithmetic is inexpressible
 in autovectorizable scalar Rust — the simple interpolation positions first.
 
+## x86-64 qualification addendum (2026-12-16, PLAY-78 leg 1)
+
+The x86-64 leg ran on instabox (AMD EPYC, AVX2 + partial AVX512, rustc
+1.99 stable) and produced the verdict's most important portability
+finding: **on x86-64 the composition pattern matters absolutely, and
+the obvious one is broken.**
+
+Measured on the witness kernels (release, per 16x16 block):
+
+| pattern | vertical kernel |
+|---|---|
+| generic `S: Simd` function through `dispatch!` | 1096 ns |
+| `kernel!` wrapping a call to that generic function | 1098 ns |
+| same, with `#[inline(always)]` on the generic | unchanged |
+| textual body inside `kernel!` | **18.3 ns** |
+| textual body inside `kernel!` + small `#[inline(always)]` helpers | **18.4 ns** |
+| textual body inside the `dispatch!` closure itself | 39.1 ns |
+| autovectorized scalar i16 (for reference) | 28.5 ns |
+| autovectorized scalar i32, the pre-integration production shape | 96.1 ns |
+
+Root cause, confirmed by disassembly: fearless_simd's x86 op
+implementations are `#[target_feature]` kernel functions, and stable
+Rust never inlines those into callers compiled without the feature —
+so in any composition through ordinary functions, every single vector
+op remains an out-of-line call (~160 calls per 16x16 block here).
+Inlining only happens when the user's kernel body is *lexically inside*
+a target-feature context: the `kernel!` macro (or upstream's `#[simd]`
+proc-macro, which we do not vendor per the dependency-free-core owner
+direction). Small `#[inline(always)]` helpers do inline into that
+context, so kernels can still be factored — but the driving loop itself
+must be textual. On aarch64 none of this applies: NEON is baseline, so
+every pattern inlines and all measure the same — which is why the
+aarch64-only qualification missed it, and why the aarch64 production
+win in `f429bb5` was real there while the same code was a latent x86-64
+regression (the pre-integration scalar autovectorizes fine on x86:
+vertical 96 ns, and even the narrow scalar shape reaches 28.5 ns
+because x86 LLVM vectorizes the column access aarch64 cannot).
+
+Consequences, all validated before this note landed:
+
+1. Production `mc.rs` is restructured: the row-loop body is written
+   once in `macro_rules! narrow_simple_rows` and stamped into per-level
+   `kernel!` functions (Neon / Avx2 / Sse4.2 / Sse2), selected manually
+   at runtime — one arithmetic definition, every level inlining.
+2. The corrected x86-64 kernel is *faster* than the best
+   autovectorized scalar (18.3 vs 28.5 ns vertical), so the
+   interpolation adoption remains a measured win on x86-64 too —
+   roughly 5x against the pre-integration shape — but only in the
+   `kernel!` structure.
+3. Any future fearless_simd kernel work must follow the same rule:
+   body textual inside `kernel!`, helpers small and `#[inline(always)]`,
+   verified by witness on both architectures before integration.
+
+The remaining gaps below are unchanged.
+
 ## Qualification gaps (follow-ups, not blocking)
 
-- x86-64 qualification (correctness + AVX2 codegen parity) on instabox —
-  the witness harness is portable and ready; not yet run.
+- x86-64 correctness of the restructured production kernels on instabox —
+  vendored suite; measured in the same session as this addendum.
 - Forge-backend comparison of the witness kernels — the Forge/LLVM codegen
   leg of the owner directive; not yet run.
 - Disassembly inspection of the shipped autovec kernel — the timing parity
