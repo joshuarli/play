@@ -16,17 +16,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** `os-boundaries`
 - **Effort:** S
 
-### PLAY-32 · P2 · Complete the direct VideoToolbox presentation comparison
-
-- **Area:** Performance
-- **Where:** `crates/player-output/src/context.rs`, `crates/player-output/src/iosurface.rs`, `crates/player-display/src/mac.rs`, `scripts/patches/libplacebo-metal.patch`.
-- **Problem:** Metal imports supported VideoToolbox NV12 and P010 IOSurfaces directly using a four-entry lease queue that retains the surfaces through GPU completion. Vulkan, unsupported direct imports, and `videotoolbox-copy` transfer frames to software. Commit `5a9f6cd` records passing native pixel and lifetime checks, including decoder teardown, seek and same-target fallback. A qualified windowed CPU/RSS comparison is still pending.
-- **Recommendation:** With the owner's permission, rebuild the original software-transfer baseline from the parent of `5a9f6cd` and compare it with the candidate on the same Mac and display using `--hwdec=videotoolbox --gpu-api=metal --ao=null`. Use the `video-1080p` and `video-4k` fixtures in `scripts/bench.py` and record CPU, RSS, and drops over at least five interleaved runs per side. Record the exact revisions and runtime on each side. Use `--hwdec=videotoolbox-copy` on the candidate as a same-build control.
-- **Fix with:** `make-it-fast`
-- **Effort:** S
-
-## P3
-
 ### PLAY-26 · P3 · SubRip formatting is discarded instead of rendered
 
 - **Area:** Types
