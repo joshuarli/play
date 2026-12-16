@@ -27,8 +27,8 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 
 - **Area:** Playback
 - **Where:** `vendor/oxideav-h264/src/deblock_simd_witness.rs`, [verdict](docs/fearless-simd-verdict.md).
-- **Problem:** the fearless_simd verdict qualified the crate on aarch64 only. Three legs of the owner directive remain open: (1) x86-64 correctness and AVX2 codegen parity — the witness harness is portable and can run on instabox as-is; (2) the Forge-backend comparison of the witness kernels against LLVM; (3) direct disassembly confirmation of the autovec kernel's vectorization — timing parity with explicit NEON is strong inference, but the kache build shim currently shadows test-binary artifacts and needs working around.
-- **Recommendation:** run the witness on instabox x86-64 first (cheap, harness is ready); then reduce any Forge codegen divergence on the same kernels into compiler tickets. Adopt fearless_simd into the PLAY-77 interpolation increment regardless — the verdict's adoption case rests on saturating/widening operations autovectorization cannot express, not on the open legs.
+- **Problem:** native Linux x86-64 witness differentials pass under LLVM and strict Forge on one AVX2-selected CPU. The busy-host paired combined witness used a median 2.75× as much process CPU under Forge; explicit AVX2 paths call per-operation helpers. See the [verdict](docs/fearless-simd-verdict.md) for limits and reproduction. Alternative CPU dispatch levels, shipped player disassembly, and integrated decoder performance remain unqualified.
+- **Recommendation:** reduce the Forge regression to a compiler witness and diagnose it without changing the production decoder; qualify other CPU dispatch levels and inspect the shipped artifacts when available. The adoption case for PLAY-77 still rests on operations scalar autovectorization cannot express, not this deblock witness.
 - **Effort:** M
 
 
