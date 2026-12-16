@@ -56,6 +56,16 @@ pub struct BitReader<'a> {
     byte_pos: usize,
     /// Offset of the next bit within `data[byte_pos]`. 0 = MSB.
     bit_pos: u8,
+    /// The stream bits starting at `(byte_pos, bit_pos)`, MSB-aligned:
+    /// bit 63 is the next bit to consume. Reloading is a pure function
+    /// of the logical position, so a refill never loses state. Reads
+    /// past the end of the stream are length-checked against
+    /// `bits_remaining` before the cache is consulted, so the zero
+    /// padding the refill assembles past the end never reaches a
+    /// result.
+    cache: u64,
+    /// Bits the cache currently holds, zero padding included.
+    cache_bits: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -69,7 +79,30 @@ impl<'a> BitReader<'a> {
             rbsp_stop_bit,
             byte_pos: 0,
             bit_pos: 0,
+            cache: 0,
+            cache_bits: 0,
         }
+    }
+
+    /// Reload the cache from the logical position. A pure function of
+    /// `(byte_pos, bit_pos)`: eight bytes from `byte_pos`, zero-filled
+    /// past the end of the stream, shifted past the consumed bits of
+    /// the first byte.
+    fn refill(&mut self) {
+        let word = if self.byte_pos + 8 <= self.data.len() {
+            u64::from_be_bytes(
+                self.data[self.byte_pos..self.byte_pos + 8]
+                    .try_into()
+                    .expect("the branch bounds byte_pos + 8 within data"),
+            )
+        } else {
+            let mut buf = [0u8; 8];
+            let avail = self.data.len().saturating_sub(self.byte_pos).min(8);
+            buf[..avail].copy_from_slice(&self.data[self.byte_pos..self.byte_pos + avail]);
+            u64::from_be_bytes(buf)
+        };
+        self.cache = word << self.bit_pos;
+        self.cache_bits = 64 - self.bit_pos as u32;
     }
 
     /// `(byte_index, bit_index)`. `bit_index` is 0..=7, MSB-first.
@@ -101,14 +134,12 @@ impl<'a> BitReader<'a> {
         if bits == 0 {
             return Ok(0);
         }
-        // The bits sit in the five bytes from `byte_pos` (bit_pos
-        // <= 7 and bits <= 32 span at most 39 bits); bytes past the
-        // end read as zero and are never part of the result.
-        let mut word = 0u64;
-        for k in 0..5 {
-            word = (word << 8) | *self.data.get(self.byte_pos + k).unwrap_or(&0) as u64;
+        if self.cache_bits < bits {
+            self.refill();
         }
-        let value = ((word << self.bit_pos) >> (40 - bits)) as u32 & (u32::MAX >> (32 - bits));
+        let value = (self.cache >> (64 - bits)) as u32;
+        self.cache <<= bits;
+        self.cache_bits -= bits;
         let pos = self.bit_pos as u32 + bits;
         self.byte_pos += (pos / 8) as usize;
         self.bit_pos = (pos % 8) as u8;
@@ -120,22 +151,30 @@ impl<'a> BitReader<'a> {
     /// of the stream, with the number of bits actually present. The
     /// padding never lies about presence: callers validate codeword
     /// lengths against the returned count.
-    pub fn peek_upto(&self, bits: u32) -> (u32, u32) {
+    pub fn peek_upto(&mut self, bits: u32) -> (u32, u32) {
         debug_assert!(bits <= 32);
         let avail = core::cmp::min(self.bits_remaining() as u32, bits);
         if avail == 0 {
             return (0, 0);
         }
-        let mut word = 0u64;
-        for k in 0..5 {
-            word = (word << 8) | *self.data.get(self.byte_pos + k).unwrap_or(&0) as u64;
+        if self.cache_bits < bits {
+            self.refill();
         }
-        let value = ((word << self.bit_pos) >> (40 - bits)) as u32 & (u32::MAX >> (32 - bits));
+        let value = (self.cache >> (64 - bits)) as u32;
         (value, avail)
     }
 
     /// Consume `bits` bits known to be present.
     pub fn advance(&mut self, bits: u32) {
+        if self.cache_bits >= bits {
+            self.cache = self.cache.checked_shl(bits).unwrap_or(0);
+            self.cache_bits -= bits;
+        } else {
+            // Rare and never hot: consuming more than the cache holds
+            // leaves it inconsistent with the new position, so force
+            // the next read to reload.
+            self.cache_bits = 0;
+        }
         let pos = self.bit_pos as u32 + bits;
         self.byte_pos += (pos / 8) as usize;
         self.bit_pos = (pos % 8) as u8;
@@ -270,7 +309,12 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_bit_unchecked(&mut self) -> u8 {
-        let bit = (self.data[self.byte_pos] >> (7 - self.bit_pos)) & 1;
+        if self.cache_bits == 0 {
+            self.refill();
+        }
+        let bit = (self.cache >> 63) as u8;
+        self.cache <<= 1;
+        self.cache_bits -= 1;
         self.bit_pos += 1;
         if self.bit_pos == 8 {
             self.bit_pos = 0;
