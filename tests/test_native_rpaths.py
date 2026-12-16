@@ -21,6 +21,9 @@ class NativeRpathTest(unittest.TestCase):
             crates = workspace / "crates"
             crates.mkdir()
             shutil.copytree(ROOT / "crates/player-build", crates / "player-build")
+            pin = workspace / "vendor/ffmpeg"
+            pin.mkdir(parents=True)
+            shutil.copy2(ROOT / "vendor/ffmpeg/PIN", pin / "PIN")
             app = crates / "generation-probe"
             (app / "src").mkdir(parents=True)
             (workspace / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n')
@@ -70,6 +73,9 @@ class NativeRpathTest(unittest.TestCase):
                 crates = workspace / "crates"
                 crates.mkdir(parents=True)
                 shutil.copytree(ROOT / "crates/player-build", crates / "player-build")
+                pin = workspace / "vendor/ffmpeg"
+                pin.mkdir(parents=True)
+                shutil.copy2(ROOT / "vendor/ffmpeg/PIN", pin / "PIN")
                 app = crates / "rpath-probe"
                 (app / "src").mkdir(parents=True)
                 (workspace / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n')

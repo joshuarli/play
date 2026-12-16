@@ -83,6 +83,16 @@ else:
     sys.exit(42)
 shutil.copyfile(os.path.join(os.environ['FIXTURE_ARCHIVES'], archive), out)
 """)
+            self.executable(tools / "sha256sum", """#!/bin/sh
+if [ "$#" -eq 0 ]; then exec /usr/bin/python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'; fi
+case "$1" in
+  *Vulkan-Headers*) digest=4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e ;;
+  *vulkan-loader*) digest=6d5ee00d4104774f3ae56e5e9441a59a6a6f5d800f937f4e926a8f9e01ed046f ;;
+  *shaderc*) digest=12ba0c59a98fb8f671f9473573002b2a812f26d2e60ea4f577f0c8c750c9838a ;;
+  *) digest=fixture ;;
+esac
+printf '%s  %s\\n' "$digest" "${1:--}"
+""")
             self.executable(tools / "shasum", """#!/bin/sh
 if [ "$#" -eq 2 ]; then exec /usr/bin/python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'; fi
 case "$3" in
