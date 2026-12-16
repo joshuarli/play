@@ -2,8 +2,6 @@
  "eof-reason": "error",
  "event-order": [
   "start-file",
-  "video-reconfig",
-  "video-reconfig",
   "end-file"
  ],
  "fixture": "unsupported",
