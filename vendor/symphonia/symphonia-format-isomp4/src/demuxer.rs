@@ -78,6 +78,15 @@ impl TrackState {
             track.with_flags(TrackFlags::DEFAULT);
         }
 
+        // Media header language and handler name, matching the stream
+        // metadata libavformat's mov demuxer exposes.
+        if !trak.mdia.mdhd.language.is_empty() {
+            track.with_language(&trak.mdia.mdhd.language);
+        }
+        if !trak.mdia.hdlr.name.is_empty() {
+            track.with_handler_name(&trak.mdia.hdlr.name);
+        }
+
         // Create the codec parameters using the sample description atom.
         if let Some(mut codec_params) = trak.mdia.minf.stbl.stsd.make_codec_params() {
             if let CodecParameters::Video(video) = &mut codec_params {

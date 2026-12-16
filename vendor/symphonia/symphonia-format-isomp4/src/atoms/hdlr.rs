@@ -72,7 +72,9 @@ impl Atom for HdlrAtom {
                 .min(MAX_HDLR_NAME_BYTES as u64);
 
             let buf = it.read_boxed_slice_exact(size as usize)?;
-            String::from_utf8_lossy(&buf).to_string()
+            // The name is a C string in practice: ffmpeg's mov demuxer
+            // exposes it without the trailing NULs.
+            String::from_utf8_lossy(&buf).trim_end_matches('\0').to_string()
         };
 
         Ok(HdlrAtom { handler_type, name })

@@ -247,6 +247,10 @@ pub struct Track {
     pub language: Option<String>,
     /// The title (name) of the track. May be unknown or not set.
     pub title: Option<String>,
+    /// The handler name of the track (ISO-BMFF `hdlr`), if the container
+    /// carries one. Not a title: it names the component handling the
+    /// media, such as "SoundHandler".
+    pub handler_name: Option<String>,
     /// The timebase of the track.
     ///
     /// The timebase is the length of time in seconds of a single tick of a timestamp or duration.
@@ -287,6 +291,7 @@ impl Track {
             codec_params: None,
             language: None,
             title: None,
+            handler_name: None,
             time_base: None,
             num_frames: None,
             duration: None,
@@ -325,6 +330,12 @@ impl Track {
     /// Provide the track title.
     pub fn with_title(&mut self, title: &str) -> &mut Self {
         self.title = Some(title.to_string());
+        self
+    }
+
+    /// Provide the track handler name.
+    pub fn with_handler_name(&mut self, handler_name: &str) -> &mut Self {
+        self.handler_name = Some(handler_name.to_string());
         self
     }
 

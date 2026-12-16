@@ -1245,6 +1245,9 @@ impl MediaSession {
             if let Some(title) = track.title.as_ref() {
                 entries.push(("title".to_string(), title.clone()));
             }
+            if let Some(handler_name) = track.handler_name.as_ref() {
+                entries.push(("handler_name".to_string(), handler_name.clone()));
+            }
             return entries;
         }
         #[cfg(feature = "test-oracle")]
