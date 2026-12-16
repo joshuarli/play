@@ -22,6 +22,7 @@
 use std::sync::OnceLock;
 
 use crate::sample_plane::{Sample, Samples, SamplesRef};
+use fearless_simd::{i16x16, prelude::*};
 
 /// Largest window a kernel gathers: a 16x16 luma block plus the
 /// 6-tap filter margins (2 before, 3 after) in each direction.
@@ -245,6 +246,145 @@ fn copy_short<S: Sample>(dst: &mut [i32], src: &[S]) {
     }
 }
 
+// --------------------------------------------------------------------
+// PLAY-77 narrow interpolation: explicit i16 SIMD kernels for the
+// simple fractional positions on 8-bit content. The vertical access
+// shape is the interpolation cost center (witness: 22x against the
+// production loop shape); it vectorizes only in explicit rowwise form
+// with contiguous row loads, which the autovectorizer cannot derive.
+// Horizontal and diagonal-simple share the same FIR-of-shifted-rows
+// shape. Cascade positions (j/i/k/q) stay on the wide i32 path: their
+// intermediates do not fit i16.
+//
+// Width handling: output rows are at most 16 lanes, so one i16x16
+// covers every block width. Window storage is the fixed 21x21 scratch
+// regardless of block size, so 16-lane loads are always in bounds;
+// lanes beyond the block width compute garbage that the partial store
+// discards.
+// --------------------------------------------------------------------
+
+const TAPS_I16: [i16; 6] = [1, -5, 20, 20, -5, 1];
+
+/// Six-tap FIR across vector lanes: `acc[x] = sum_k TAPS[k] * base[k][x]`
+/// where `base[k]` is `off + k * step` into the window — contiguous
+/// 16-lane loads in every case.
+#[inline(always)]
+fn fir6_i16<S: Simd>(simd: S, win: &[i16], off: usize, step: usize) -> i16x16<S> {
+    let mut acc = i16x16::splat(simd, 0);
+    for (k, &coeff) in TAPS_I16.iter().enumerate() {
+        let row = i16x16::from_slice(simd, &win[off + k * step..off + k * step + 16]);
+        acc = acc + row * i16x16::splat(simd, coeff);
+    }
+    acc
+}
+
+/// Narrow kernels over the i16 window for one output row `y` of a block
+/// of width `w`. Returns the row's outputs.
+#[inline(always)]
+fn store_row<S: Simd>(simd: S, v: i16x16<S>, w: usize, drow: &mut [i32]) {
+    let arr: [i16; 16] = v.into();
+    for (d, &val) in drow.iter_mut().zip(arr.iter()).take(w) {
+        *d = i32::from(val);
+    }
+    let _ = simd;
+}
+
+/// clip1((v + 16) >> 5) over i16 lanes — the half-sample rounding and
+/// clipping shared by all simple-position kernels.
+#[inline(always)]
+fn half16<S: Simd>(simd: S, v: i16x16<S>, max_v: i16x16<S>) -> i16x16<S> {
+    ((v + i16x16::splat(simd, 16)) >> 5).max(i16x16::splat(simd, 0)).min(max_v)
+}
+
+/// PLAY-77 narrow path for simple fractional positions on 8-bit
+/// content. Returns `false` when the source is not u8 or the position
+/// is a cascade, leaving the caller on the wide path.
+#[allow(clippy::too_many_arguments)]
+fn narrow_simple_luma(
+    src: &PlaneSrc<'_>,
+    int_x: i32,
+    int_y: i32,
+    x_frac: u8,
+    y_frac: u8,
+    w: usize,
+    h: usize,
+    dst: &mut [i32],
+    dst_stride: usize,
+) -> bool {
+    // Cascade positions keep the wide path.
+    if x_frac != 0 && y_frac != 0 && (x_frac == 2 || y_frac == 2) {
+        return false;
+    }
+    // Narrowing applies only to 8-bit sources.
+    let is_u8 = match src {
+        PlaneSrc::Flat { data, .. } => matches!(data, SamplesRef::U8(_)),
+        PlaneSrc::Banded { .. } => matches!(src.row(0), SamplesRef::U8(_)),
+    };
+    if !is_u8 {
+        return false;
+    }
+    let ws = w + 5;
+    let mut win32 = [0i32; WIN * WIN];
+    gather(src, int_x - 2, int_y - 2, ws, h + 5, &mut win32, ws);
+    // Narrow the window once; the copy vectorizes and costs a few ns
+    // against the hundreds the vertical shape saves. (A direct gather16
+    // is the follow-up harvest if integrated measurement validates.)
+    let mut win = [0i16; WIN * WIN];
+    for (d, &v) in win.iter_mut().zip(win32.iter()) {
+        *d = v as i16;
+    }
+
+    let level = fearless_simd::Level::new();
+    fearless_simd::dispatch!(level, simd => {
+        let one = i16x16::splat(simd, 1);
+        let vmax = i16x16::splat(simd, 255);
+        for y in 0..h {
+            let drow = &mut dst[y * dst_stride..y * dst_stride + w];
+            if y_frac == 0 {
+                // Horizontal-only family: FIR across shifted positions
+                // of one row, then optional average with G.
+                let b = half16(simd, fir6_i16(simd, &win, (y + 2) * ws, 1), vmax);
+                let out = match x_frac {
+                    1 => {
+                        let g = i16x16::from_slice(simd, &win[(y + 2) * ws + 2..(y + 2) * ws + 2 + 16]);
+                        (g + b + one) >> 1
+                    }
+                    2 => b,
+                    _ => {
+                        let g = i16x16::from_slice(simd, &win[(y + 2) * ws + 3..(y + 2) * ws + 3 + 16]);
+                        (g + b + one) >> 1
+                    }
+                };
+                store_row(simd, out, w, drow);
+            } else if x_frac == 0 {
+                // Vertical-only family: FIR across rows.
+                let hh = half16(simd, fir6_i16(simd, &win, y * ws + 2, ws), vmax);
+                let out = match y_frac {
+                    1 => {
+                        let g = i16x16::from_slice(simd, &win[(y + 2) * ws + 2..(y + 2) * ws + 2 + 16]);
+                        (g + hh + one) >> 1
+                    }
+                    2 => hh,
+                    _ => {
+                        let g = i16x16::from_slice(simd, &win[(y + 3) * ws + 2..(y + 3) * ws + 2 + 16]);
+                        (g + hh + one) >> 1
+                    }
+                };
+                store_row(simd, out, w, drow);
+            } else {
+                // Diagonal simple family (e/g/p/r): average of the
+                // horizontal and vertical half results.
+                let by = if y_frac == 1 { 2usize } else { 3 };
+                let hx = if x_frac == 1 { 2usize } else { 3 };
+                let b = half16(simd, fir6_i16(simd, &win, (y + by) * ws, 1), vmax);
+                let hh = half16(simd, fir6_i16(simd, &win, y * ws + hx, ws), vmax);
+                store_row(simd, (b + hh + one) >> 1, w, drow);
+            }
+        }
+    });
+    true
+}
+
 #[inline(always)]
 fn tap6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
     a - 5 * b + 20 * c + 20 * d - 5 * e + f
@@ -277,6 +417,11 @@ pub(crate) fn luma(
     if x_frac == 0 && y_frac == 0 {
         // Table 8-12 — G: the integer samples themselves.
         gather(src, int_x, int_y, w, h, dst, dst_stride);
+        return;
+    }
+    if max_v == 255
+        && narrow_simple_luma(src, int_x, int_y, x_frac, y_frac, w, h, dst, dst_stride)
+    {
         return;
     }
     let ws = w + 5;

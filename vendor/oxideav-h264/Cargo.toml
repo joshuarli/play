@@ -27,8 +27,6 @@ registry = ["dep:oxideav-core"]
 nightly = []
 
 [dependencies]
+fearless_simd = { path = "../fearless-simd" }
 oxideav-core = { path = "../oxideav-core", optional = true }
 thiserror = "2"
-
-[dev-dependencies]
-fearless_simd = { path = "../fearless-simd" }
