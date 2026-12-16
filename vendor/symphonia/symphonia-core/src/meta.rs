@@ -859,6 +859,16 @@ impl MetadataLog {
         self.revisions.push_back(rev);
     }
 
+    /// Gets a mutable reference to the latest, and therefore newest, revision of the metadata.
+    pub fn latest_mut(&mut self) -> Option<&mut MetadataRevision> {
+        self.revisions.back_mut()
+    }
+
+    /// Returns `true` if the log contains no revisions.
+    pub fn is_empty(&self) -> bool {
+        self.revisions.is_empty()
+    }
+
     /// Moves all metadata revisions from another metadata log to the end of this log.
     pub fn append(&mut self, other: &mut MetadataLog) {
         self.revisions.append(&mut other.revisions);

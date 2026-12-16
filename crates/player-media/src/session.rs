@@ -601,10 +601,16 @@ fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
             StandardTag::AlbumArtist(_) => "album_artist",
             StandardTag::Composer(_) => "composer",
             StandardTag::Genre(_) => "genre",
-            StandardTag::RecordingYear(_) => "date",
+            StandardTag::RecordingYear(_) | StandardTag::RecordingDate(_) => "date",
             StandardTag::TrackNumber(_) => "track",
             StandardTag::DiscNumber(_) => "disc",
             StandardTag::Comment(_) => "comment",
+            StandardTag::Encoder(_) => "encoder",
+            // Fragments of a compound raw value (e.g. the totals half of
+            // "2/12") carry no ffmpeg-contract key of their own: the raw
+            // key belongs to the primary fragment, which the dedup in
+            // metadata() already emitted. Suppress them.
+            StandardTag::TrackTotal(_) | StandardTag::DiscTotal(_) => return String::new(),
             _ => return tag.raw.key.to_ascii_lowercase(),
         };
         return name.to_string();
@@ -1207,9 +1213,22 @@ impl MediaSession {
             let mut out = Vec::new();
             if let Some(revision) = reader.metadata().skip_to_latest() {
                 let revision = revision.clone();
+                // ffmpeg exposes one metadata entry per raw comment.
+                // Symphonia may split one comment into several standard
+                // tags (the totals half of "2/12"); dedup by the raw key
+                // so compound comments surface exactly once.
+                let mut seen = std::collections::HashSet::new();
                 for tag in &revision.media.tags {
+                    let key = pilot_tag_key(tag);
+                    if key.is_empty() {
+                        // Split-off fragments never consume the raw key.
+                        continue;
+                    }
+                    if !seen.insert(tag.raw.key.to_ascii_lowercase()) {
+                        continue;
+                    }
                     if let symphonia::core::meta::RawValue::String(value) = &tag.raw.value {
-                        out.push((pilot_tag_key(tag), value.to_string()));
+                        out.push((key, value.to_string()));
                     }
                 }
             }

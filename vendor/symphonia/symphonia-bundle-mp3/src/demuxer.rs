@@ -428,10 +428,26 @@ impl<'s> MpaReader<'s> {
 
         track.with_codec_params(CodecParameters::Audio(codec_params));
 
+        // The encoder version string from a validated LAME tag, surfaced as metadata below.
+        let mut xing_encoder = None;
+
         // Check if there is a Xing/Info tag contained in the first frame.
         if let Some(info_tag) = try_read_info_tag(&packet, &header) {
             // The LAME tag contains ReplayGain and padding information.
             if let Some(lame_tag) = info_tag.lame {
+                // The encoder field is a fixed-size 9-byte string, NUL-terminated when shorter.
+                let encoder = lame_tag
+                    .encoder
+                    .split('\0')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_string();
+
+                if !encoder.is_empty() {
+                    xing_encoder = Some(encoder);
+                }
+
                 track.with_delay(lame_tag.enc_delay).with_padding(lame_tag.enc_padding);
             }
 
@@ -479,12 +495,51 @@ impl<'s> MpaReader<'s> {
         let first_packet_pos = mss.pos();
         let next_packet_ts = Timestamp::from(-i64::from(track.delay.unwrap_or(0)));
 
+        let mut metadata = opts.external_data.metadata.unwrap_or_default();
+
+        // Surface the Xing/Info encoder string as an `encoder` tag, matching libavformat. Tags
+        // from the stream itself (e.g. ID3v2 TSSE) take precedence over it.
+        if let Some(encoder) = xing_encoder {
+            use symphonia_core::meta::{MetadataBuilder, MetadataInfo, StandardTag, Tag, METADATA_ID_NULL};
+
+            let value = std::sync::Arc::new(encoder);
+
+            let has_encoder = metadata.latest_mut().is_some_and(|rev| {
+                rev.media.tags.iter().any(|tag| {
+                    matches!(tag.std, Some(StandardTag::Encoder(_)))
+                        || tag.raw.key.eq_ignore_ascii_case("encoder")
+                })
+            });
+
+            if !has_encoder {
+                let tag = Tag::new_from_parts(
+                    "encoder",
+                    (*value).clone(),
+                    Some(StandardTag::Encoder(value)),
+                );
+
+                if let Some(rev) = metadata.latest_mut() {
+                    rev.media.tags.push(tag);
+                }
+                else {
+                    let mut builder = MetadataBuilder::new(MetadataInfo {
+                        metadata: METADATA_ID_NULL,
+                        short_name: "xing",
+                        long_name: "Xing/Info Tag",
+                    });
+
+                    builder.add_tag(tag);
+                    metadata.push(builder.build());
+                }
+            }
+        }
+
         Ok(MpaReader {
             reader: mss,
             media_info: MediaInfo::from_track(&track),
             tracks: vec![track],
             chapters: opts.external_data.chapters,
-            metadata: opts.external_data.metadata.unwrap_or_default(),
+            metadata,
             first_packet_pos,
             next_packet_ts,
         })
