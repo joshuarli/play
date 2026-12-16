@@ -454,11 +454,13 @@ impl<'s> MkvReader<'s> {
                 _ => return seek_error(SeekErrorKind::Unseekable),
             };
 
-            // Convert the cue point's timestamp (Matroska ticks) into Segment ticks for the cluster
-            // state.
-            let timestamp = target_cue_point.time.into_segment_ticks(
-                self.media_info.time_base.expect("media info time base always populated"),
-            );
+            // Cue point times are already Segment ticks (scaled by the
+            // segment's TimestampScale), not nanoseconds — the type they are
+            // stored in is misdocumented. Converting them again through
+            // `into_segment_ticks` would divide by the nanosecond factor a
+            // second time and collapse the cluster timestamp to ~0, shifting
+            // every post-seek packet a full seek-target early.
+            let timestamp = SegmentTicks::from(target_cue_point.time.get());
 
             // Update the current cluster metadata.
             self.current_cluster =
@@ -477,10 +479,9 @@ impl<'s> MkvReader<'s> {
 
         if mode == SeekMode::Coarse {
             // Land on the cue point's cluster so decoding starts at a keyframe.
-            let actual_ts = {
-                let factor = (1_000_000_000 * u64::from(tb.numer.get())) / u64::from(tb.denom.get());
-                Timestamp::new((cue_time / factor) as i64)
-            };
+            // The cue time is in Segment ticks, which are the track time base
+            // units in this demuxer, so it is already the actual ts.
+            let actual_ts = Timestamp::new(cue_time as i64);
             return Ok(SeekedTo { track_id: id, required_ts: ts, actual_ts });
         }
 

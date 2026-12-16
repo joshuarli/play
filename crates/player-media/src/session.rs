@@ -1951,6 +1951,55 @@ mod tests {
         }
     }
 
+
+    /// PLAY-76 regression pin: a matroska cue-based seek must land on the
+    /// keyframe cluster covering the target and timestamp packets in
+    /// segment-tick units — before the fix, the cluster timestamp was
+    /// divided down to ~0 and every post-seek packet appeared a full
+    /// seek-target early, so the engine dropped all of them as late.
+    #[test]
+    fn mkv_seek_lands_at_keyframe_with_correct_pts() {
+        use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+        use symphonia::core::io::MediaSourceStream;
+        use symphonia::core::meta::MetadataOptions;
+        use symphonia::core::units::Timestamp;
+
+        let path = fixture("vp9.webm");
+        let file = std::fs::File::open(&path).expect("fixture file");
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let hint = symphonia::core::formats::probe::Hint::new();
+        let mut reader = symphonia::default::get_probe()
+            .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+            .expect("probe");
+        let track = reader.tracks().first().expect("track");
+        let track_id = track.id;
+        let tb = track_time_base(track);
+        assert_eq!(tb, (1, 1000), "vp9 fixture time base");
+        let ts = Timestamp::new(1000);
+        let seeked = reader
+            .seek(SeekMode::Coarse, SeekTo::Timestamp { track_id, ts })
+            .expect("seek succeeds");
+        assert_eq!(seeked.actual_ts.get(), 1000, "lands on the 1.0s cue");
+        // The first video packet after the seek must be the keyframe at
+        // ~1.0s (pts in milliseconds), not file-start content.
+        let mut first_video_pts = None;
+        for _ in 0..12 {
+            match reader.next_packet() {
+                Ok(Some(packet)) => {
+                    if first_video_pts.is_none() && packet.track_id == track_id {
+                        first_video_pts = Some(packet.pts.get());
+                    }
+                }
+                _ => break,
+            }
+        }
+        let pts = first_video_pts.expect("a video packet follows the seek");
+        assert!(
+            (950..=1050).contains(&pts),
+            "first post-seek video pts {pts}ms is the keyframe near 1000ms"
+        );
+    }
+
     #[test]
     fn opens_and_lists_av_streams() {
         let session = open("h264.mp4");
