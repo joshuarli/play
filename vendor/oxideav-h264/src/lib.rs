@@ -67,6 +67,8 @@ pub mod deblock;
 mod deblock_spike;
 #[cfg(test)]
 mod deblock_simd_witness;
+#[cfg(test)]
+mod mc_simd_witness;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod decoder;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
