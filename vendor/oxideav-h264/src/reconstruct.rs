@@ -4737,6 +4737,34 @@ fn write_block_luma(
     residual_4x4: &[i32; 16],
     bit_depth: u32,
 ) {
+    // Interior macroblocks write row-wise: one offset computation per
+    // row instead of a bounds-checked scalar store per sample. The
+    // values and locations are exactly the scalar path's.
+    let interior = {
+        let w = pic.width_in_samples as i32;
+        let h = pic.height_in_samples as i32;
+        let ys = writer.luma_y_stride();
+        writer.mb_px >= 0
+            && writer.mb_py >= 0
+            && writer.mb_px + 16 <= w
+            && writer.mb_py + 15 * ys < h
+    };
+    if interior {
+        let wu = pic.width_in_samples as usize;
+        let ys = writer.luma_y_stride() as usize;
+        for yy in 0..4usize {
+            let mut row = [0i32; 4];
+            for xx in 0..4usize {
+                let pred_idx = ((by as usize) + yy) * 16 + (bx as usize) + xx;
+                row[xx] = clip_sample(pred_mb[pred_idx] + residual_4x4[yy * 4 + xx], bit_depth);
+            }
+            let o = (writer.mb_py as usize + ((by as usize) + yy) * ys) * wu
+                + writer.mb_px as usize
+                + bx as usize;
+            pic.luma.write_i32(o, &row);
+        }
+        return;
+    }
     for yy in 0..4 {
         for xx in 0..4 {
             let pred_idx = ((by as usize) + yy) * 16 + (bx as usize) + xx;
