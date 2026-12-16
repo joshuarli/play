@@ -3055,6 +3055,7 @@ fn ft_provider(
         keys: [list_0.to_vec(), list_1.to_vec()],
         unit_keys: [list_0_unit_keys, list_1_unit_keys],
         pair_fields: [pairs(&list_0_pair_keys), pairs(&list_1_pair_keys)],
+        colocated_failed: std::cell::Cell::new(false),
     }
 }
 
@@ -3482,7 +3483,7 @@ impl H264CodecDecoder {
         let job_errors = self.ft_job_errors.clone();
         ft.pool.spawn(move || {
             let job_planes = planes.clone();
-            let mut ftp = ftp;
+            let ftp = ftp;
             // However the job ends, it frees its slot.
             struct Done(Arc<crate::frame_thread::JobsFinished>);
             impl Drop for Done {
@@ -3492,19 +3493,15 @@ impl H264CodecDecoder {
             }
             let _done = Done(finished);
             crate::frame_thread::run_job(&job_planes, move || {
-                // §8.4.1 — the co-located motion of the references the
-                // temporal-direct slices derive from.
-                for w in ftp.works.iter_mut() {
-                    if !w.refs.resolve_colocated_motion() {
-                        // The co-located reference content-failed: its
-                        // motion never published, so the temporal-direct
-                        // slices cannot derive faithfully. That is the
-                        // silent coverage drop of any content failure,
-                        // not a worker failure.
-                        planes.fail_content();
-                        return;
-                    }
-                }
+                // §8.4.1 — temporal-direct slices resolve the co-located
+                // motion of RefPicList1[0] progressively at row
+                // granularity inside the derivation (see
+                // `FtProvider::colocated_motion`): the job no longer
+                // blocks here on the reference picture's whole-picture
+                // motion before its own entropy parse can start. A
+                // co-located reference that content-fails surfaces
+                // through the failed per-row waits as this picture's
+                // own coverage drop.
                 let outcome = reconstruct::fused_decode_picture(
                     &mut samples,
                     &mut grid,

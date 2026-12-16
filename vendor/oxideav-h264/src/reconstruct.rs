@@ -8030,8 +8030,8 @@ fn colocated_block<'a, R: RefPicProvider>(
         (8 * (y_m / 8) + 4 * (x_col / 8) + 2 * ((y_m % 8) / 4) + ((x_col % 8) / 4)) as usize;
 
     // ---- read (mvCol, refIdxCol) -------------------------------------
-    let l0 = col_pic.colocated_l0(mb_addr_col, col_blk4);
-    let l1 = col_pic.colocated_l1(mb_addr_col, col_blk4);
+    let l0 = ref_pics.colocated_motion(col_pic, false, mb_addr_col, col_blk4);
+    let l1 = ref_pics.colocated_motion(col_pic, true, mb_addr_col, col_blk4);
     let is_intra =
         l0.as_ref().map(|t| t.2).unwrap_or(false) || l1.as_ref().map(|t| t.2).unwrap_or(false);
     let (mv_col_i16, ref_idx_col, used_l1) = if is_intra {
@@ -13748,12 +13748,31 @@ impl FusedDrive<'_> {
     fn publish_upto(&mut self, end: usize) {
         if let Some(p) = self.planes {
             while self.published < end.min(self.mb_h as usize) {
-                p.publish(
-                    self.published,
-                    &self.pic.luma,
-                    &self.pic.cb,
-                    &self.pic.cr,
-                );
+                let b = self.published;
+                // The row's motion derivation completed with its
+                // reconstruction: publish it ahead of the pixels so a
+                // temporal-direct dependent pipelines at row
+                // granularity rather than blocking on the picture's
+                // whole derivation.
+                let mbw = self.mb_w as usize;
+                let lo = b * mbw;
+                let hi = (lo + mbw).min(self.grid.info.len());
+                let mut band = crate::frame_thread::MotionBand {
+                    mv_l0: Vec::with_capacity((hi - lo) * 16),
+                    mv_l1: Vec::with_capacity((hi - lo) * 16),
+                    ref_l0: Vec::with_capacity((hi - lo) * 4),
+                    ref_l1: Vec::with_capacity((hi - lo) * 4),
+                    is_intra: Vec::with_capacity(hi - lo),
+                };
+                for info in &self.grid.info[lo..hi] {
+                    band.mv_l0.extend_from_slice(&info.mv_l0);
+                    band.mv_l1.extend_from_slice(&info.mv_l1);
+                    band.ref_l0.extend_from_slice(&info.ref_idx_l0);
+                    band.ref_l1.extend_from_slice(&info.ref_idx_l1);
+                    band.is_intra.push(info.is_intra);
+                }
+                p.set_motion_band(b, band);
+                p.publish(b, &self.pic.luma, &self.pic.cb, &self.pic.cr);
                 self.published += 1;
             }
         }
@@ -13914,6 +13933,15 @@ impl<R: RefPicProvider> crate::slice_data::MbWalkSink for FusedSink<'_, '_, R> {
             if ft_validate_inter_refs(&parts, &self.slice.refs, cat).is_err() {
                 self.failed = true;
                 return true;
+            }
+            // A progressive co-located motion wait that failed inside
+            // the derivation is the same coverage drop as a pixel-band
+            // wait failure: the reference picture content-failed and
+            // this slice cannot be faithful.
+            if self.slice.refs.ft_colocated_failed() {
+                d.aborted = true;
+                self.failed = true;
+                return false;
             }
             let (mb_x, mb_y) = d.grid.mb_xy(addr);
             let job = InterMbJob {

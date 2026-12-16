@@ -30,6 +30,33 @@ use std::sync::Arc;
 pub trait RefPicProvider {
     fn ref_pic(&self, list: u8, idx: u32) -> Option<&Picture>;
 
+    /// §8.4.1.2 — the co-located block's L0/L1 motion of `col_pic`
+    /// for temporal-direct derivation. The default reads the
+    /// picture's grids (populated at finalize); frame-threaded
+    /// providers override to serve the motion progressively at row
+    /// granularity while the reference picture is still decoding.
+    fn colocated_motion(
+        &self,
+        col_pic: &Picture,
+        l1: bool,
+        mb_addr: u32,
+        blk4: usize,
+    ) -> Option<((i16, i16), i8, bool)> {
+        if l1 {
+            col_pic.colocated_l1(mb_addr, blk4)
+        } else {
+            col_pic.colocated_l0(mb_addr, blk4)
+        }
+    }
+
+    /// Frame-threaded providers set this when a progressive co-located
+    /// motion wait fails (the reference picture content-failed), so the
+    /// fused walk can fail the slice as it does for a pixel-band wait
+    /// failure. Serial providers never serve progressive motion.
+    fn ft_colocated_failed(&self) -> bool {
+        false
+    }
+
     /// §8.4.1.2.3 — POC of the picture at `(list, idx)`.
     /// Default implementation delegates to `ref_pic`. Callers can
     /// override for efficiency.

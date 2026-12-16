@@ -49,6 +49,21 @@ pub(crate) enum JobOutcome {
     Failed,
 }
 
+/// One macroblock row of a picture's derived motion (§8.4.1 output),
+/// published progressively at row granularity. Temporal-direct
+/// dependents consume the co-located row as soon as it exists instead
+/// of waiting for the reference picture's whole derivation — the
+/// whole-picture `motion` OnceLock remains for the finalize path.
+pub(crate) struct MotionBand {
+    /// `mv_l0` / `mv_l1` hold 16 entries per macroblock of the row in
+    /// raster order; the ref-index grids 4 and `is_intra` 1.
+    pub(crate) mv_l0: Vec<(i16, i16)>,
+    pub(crate) mv_l1: Vec<(i16, i16)>,
+    pub(crate) ref_l0: Vec<i8>,
+    pub(crate) ref_l1: Vec<i8>,
+    pub(crate) is_intra: Vec<bool>,
+}
+
 /// The sample planes of a picture being reconstructed on the worker
 /// pool, published one macroblock row (16 luma rows, `MbHeightC`
 /// chroma rows) at a time, plus its finished output frame.
@@ -66,6 +81,9 @@ pub struct SharedPlanes {
     /// Number of bands published, or `usize::MAX` once the job failed.
     progress: Mutex<usize>,
     cond: Condvar,
+    /// Per-row motion publication parallel to `luma` (band `b` is set
+    /// before `progress` passes it, so [`Self::wait_band`] implies it).
+    motion_bands: Vec<OnceLock<MotionBand>>,
     /// The §C.4 output frame, set when the whole picture is done.
     #[cfg(feature = "registry")]
     output: Mutex<Option<VideoFrame>>,
@@ -94,6 +112,7 @@ impl SharedPlanes {
             luma: mk(),
             cb: mk(),
             cr: mk(),
+            motion_bands: (0..bands).map(|_| OnceLock::new()).collect(),
             progress: Mutex::new(0),
             cond: Condvar::new(),
             #[cfg(feature = "registry")]
@@ -170,6 +189,23 @@ impl SharedPlanes {
         }
         drop(p);
         self.cond.notify_all();
+    }
+
+    /// Publish row `b`'s derived motion. Must precede the matching
+    /// pixel-band publication so a passed [`Self::wait_band`] implies
+    /// the motion row is visible.
+    pub(crate) fn set_motion_band(&self, b: usize, band: MotionBand) {
+        let _ = self.motion_bands[b].set(band);
+    }
+
+    /// Row `b`'s motion once published (acquire-fast path, no lock).
+    pub(crate) fn motion_band(&self, b: usize) -> Option<&MotionBand> {
+        self.motion_bands.get(b)?.get()
+    }
+
+    /// The luma-plane width in macroblocks.
+    pub(crate) fn width_in_mbs(&self) -> usize {
+        self.width.div_ceil(16)
     }
 
     /// Block until bands `0..=b` are published. `false` when the job
@@ -282,6 +318,7 @@ impl JobsFinished {
         }
     }
 }
+
 
 type Task = Box<dyn FnOnce() + Send>;
 
@@ -422,6 +459,13 @@ pub(crate) struct FtProvider {
     pub(crate) keys: [Vec<u32>; 2],
     pub(crate) unit_keys: [Vec<u32>; 2],
     pub(crate) pair_fields: [Vec<Option<FieldPair>>; 2],
+    /// Set when a progressive co-located motion wait fails — the
+    /// reference picture's job content-failed, so the slices deriving
+    /// from it cannot be faithful. The fused walk observes this per
+    /// macroblock and fails the slice, the same coverage drop as a
+    /// pixel-band wait failure. Per-job state: the provider never
+    /// leaves its worker thread.
+    pub(crate) colocated_failed: std::cell::Cell<bool>,
 }
 
 impl FtProvider {
@@ -509,5 +553,58 @@ impl RefPicProvider for FtProvider {
             .get(idx as usize)?
             .as_ref()?;
         Some(if bottom { bot } else { top })
+    }
+
+    fn colocated_motion(
+        &self,
+        col_pic: &Picture,
+        l1: bool,
+        mb_addr: u32,
+        blk4: usize,
+    ) -> Option<((i16, i16), i8, bool)> {
+        // Progressive resolution applies when colPic is the
+        // frame-threaded RefPicList1[0] picture itself — identity by
+        // allocation address. FT-eligible content is frame-only, so
+        // colPic never resolves to a pair field here; anything else
+        // falls back to the clone's grids (empty in the progressive
+        // design — the conservative failure path).
+        let ft = self
+            .refs
+            .get(1)?
+            .first()?
+            .as_ref()
+            .filter(|r| r.planes.is_some() && std::ptr::eq(&*r.pic, col_pic));
+        let Some(r) = ft else {
+            return if l1 {
+                col_pic.colocated_l1(mb_addr, blk4)
+            } else {
+                col_pic.colocated_l0(mb_addr, blk4)
+            };
+        };
+        let planes = r.planes.as_ref()?;
+        let mbw = planes.width_in_mbs();
+        if mbw == 0 {
+            return None;
+        }
+        let band = (mb_addr as usize) / mbw;
+        // Fast path first: a published band never unpublishes, so the
+        // OnceLock read needs no lock. The slow path blocks until the
+        // reference picture's row completes — row-granular instead of
+        // the whole-picture wait this replaces.
+        if planes.motion_band(band).is_none() && !planes.wait_band(band) {
+            self.colocated_failed.set(true);
+            return None;
+        }
+        let m = planes.motion_band(band)?;
+        let local = (mb_addr as usize) - band * mbw;
+        let (mvs, refs) = if l1 { (&m.mv_l1, &m.ref_l1) } else { (&m.mv_l0, &m.ref_l0) };
+        let mv = *mvs.get(local * 16 + blk4)?;
+        let ri = *refs.get(local * 4 + blk4 / 4)?;
+        let is_intra = m.is_intra.get(local).copied().unwrap_or(false);
+        Some((mv, ri, is_intra))
+    }
+
+    fn ft_colocated_failed(&self) -> bool {
+        self.colocated_failed.get()
     }
 }
