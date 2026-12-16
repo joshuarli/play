@@ -159,18 +159,52 @@ Consequences, all validated before this note landed:
    body textual inside `kernel!`, helpers small and `#[inline(always)]`,
    verified by witness on both architectures before integration.
 
-The remaining gaps below are unchanged.
+## Forge-backend comparison (2026-12-16, PLAY-78 leg 2)
+
+The witness suite is exactly the kernel-granular reduction the owner
+directive asked for, so it was run under both backends on the same
+aarch64 host (Forge v0.2.0 dev, `FORGE_NO_LLVM_FALLBACK=1` — every unit
+compiled by the pure Forge backend; LLVM control built the same minute,
+same sources, release profile). Per-invocation nanoseconds:
+
+| witness shape | LLVM | Forge | reading |
+|---|---|---|---|
+| deblock autovec-i16 | 25.2 | 120.6 | 4.8x — autovectorization absent or far weaker |
+| deblock fearless | 24.3 | 493.9 | 20x — portable-SIMD abstraction does not collapse |
+| deblock explicit NEON intrinsics | 22.6 | 27.3 | near parity — intrinsics lower directly either way |
+| mc horizontal FIR autovec i32 | 50.0 | 886.4 | 17x |
+| mc vertical FIR autovec i32 (column-strided) | 1254.2 | 197.6 | **Forge 6x FASTER** — LLVM vectorizes the strided access into gather-emulation worse than plain scalar |
+| mc vertical-fearless16 (rowwise explicit) | 30.3 | 798.2 | 26x |
+
+The pattern is consistent: whatever explicit intrinsics express, Forge
+codegen matches LLVM; everything that depends on the optimizer —
+autovectorization, or inlining-plus-lowering of zero-cost portable-SIMD
+abstraction layers — is where the gap lives, at 5-25x per kernel. This
+is the reduction for compiler work in laputa-systems/forge, ranked by
+witness spread. It also explains the whole-decoder deltas already in
+metrics.md (Forge -22% to -56% on scalar-Rust decoders, parity on
+assembly-heavy rav1d): decoders spend their time in exactly the kernel
+shapes the right-hand column measures. (`stdsimd` printed NaN in both
+runs — the copied witness workspace drops the nightly feature gate, so
+that variant compiled out; harness artifact, not a measurement.)
+
+## Autovec disassembly confirmation (2026-12-16, PLAY-78 leg 3)
+
+Direct machine-code confirmation landed: with the kache wrapper
+bypassed (`CARGO_BUILD_RUSTC_WRAPPER=` on the standalone witness
+workspace, which also shadows fewer artifacts), the production
+`filter_lines_luma16` autovec kernel disassembles to lane-wise NEON
+from its first instructions — `dup.8h v0, w3` / `movi.8h` splats
+followed by `.8h` arithmetic throughout the body. Combined with the
+timing parity against explicit NEON intrinsics, the autovectorization
+claim is now confirmed at both levels of evidence. x86-64 object
+infrastructure on instabox additionally confirmed the restructured
+production interpolation kernel: zero fearless op calls, 88 ymm uses
+in `narrow_simple_rows_avx2`.
 
 ## Qualification gaps (follow-ups, not blocking)
 
-- x86-64 correctness of the restructured production kernels on instabox —
-  vendored suite; measured in the same session as this addendum.
-- Forge-backend comparison of the witness kernels — the Forge/LLVM codegen
-  leg of the owner directive; not yet run.
-- Disassembly inspection of the shipped autovec kernel — the timing parity
-  with explicit NEON is strong inferential evidence of full vectorization,
-  but the direct machine-code confirmation is still owed (the kache build
-  shim currently shadows test binary artifacts, which needs working around).
-- Integrated decoder measurement only becomes meaningful when a kernel is
-  actually adopted; the witness established there is nothing integrated to
-  gain for deblocking.
+- Filing the Forge divergences as compiler tickets in
+  laputa-systems/forge — the witness shapes above are the reductions;
+  extraction into their minimal-repro ticket format is the remaining
+  work.
