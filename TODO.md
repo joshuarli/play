@@ -1,11 +1,36 @@
 Prefix: PLAY
-Next: 75
+Next: 78
 
 # Backlog
 
 Priorities are assigned by impact and likelihood. Source-confirmed paths are distinguished from hardware checks and historical measurements that remain unproven on the current build.
 
 ## P2
+
+### PLAY-75 · P2 · Symphonia mkv track names do not surface as stream titles
+
+- **Area:** Playback
+- **Where:** `vendor/symphonia/symphonia-format-mkv/src/segment.rs` (TrackElement parse), `crates/player-media/src/session.rs` (`stream_metadata`, `pilot_streams`).
+- **Problem:** matroska track `Name` elements (0x536e) are not parsed, so per-stream titles never reach the track list — `multiaudio.tracks` in the traces gate expects `title: English`/`title: Japanese` on the audio tracks. symphonia's metadata model is container-level only (no per-track metadata revisions), so the chain needs either a `title` addition to the vendored `Track` struct or per-track metadata support; both diverge the vendored fork further from upstream and should be designed against what upstream would accept.
+- **Recommendation:** Parse `MkvElement::Name` in TrackElement, plumb it to `StreamInfo.title` through whichever symphonia mechanism upstream would adopt, and verify `multiaudio.tracks` matches the oracle in the traces gate.
+- **Effort:** S
+
+### PLAY-76 · P2 · Trace oracle event-order diffs: no playback-restart after seeks past EOF
+
+- **Area:** Playback
+- **Where:** `crates/player-media/src/session.rs` (`seek_seconds` symphonia path), `crates/player-engine/src/backend.rs:162`.
+- **Problem:** the frozen oracle traces expect a `playback-restart` after a seek beyond the stream end (the harness seeks to duration+30): avformat's backward seek landed near the final keyframe and playback restarted briefly before EOF. The symphonia demuxer seek evidently reaches EOF without producing frames, so no restart fires — vp9, vp9-webvtt, vfr, hevc, av1 and unsupported trace event-orders diff on this shape. `unsupported.event-order` additionally misses `video-reconfig` entirely. Whether the oracle or the new behavior is the better contract is a design question (ending immediately past EOF is arguably correct); resolve it before either fixing the seek path or re-recording those goldens.
+- **Recommendation:** trace what the symphonia seek returns for a past-EOF timestamp in isomp4/mkv, compare against the avformat seek semantics the oracle was recorded with, then either emulate the land-at-last-keyframe behavior or make the reasoned contract change with owner sign-off.
+- **Effort:** M
+
+### PLAY-77 · P2 · H.264 interpolation narrowing: per-position range analysis and i16 slice
+
+- **Area:** Playback
+- **Where:** `vendor/oxideav-h264/src/mc.rs` (`luma`, `chroma`, `tap6`).
+- **Problem:** interpolation is the next kernel family by measured share (15.0% of sintel serial decode). First-pass tap6 intermediates on raw 8-bit samples fit i16 ([-2550, 10710], 3x headroom), but the j-position cascades apply tap6 to unclipped first-pass outputs and reach ±428400 — they cannot narrow without the bias/separation tricks ffmpeg's NEON uses. The simple positions (a/b/c/d/h/n and the e/g/p/r diagonal averages) can narrow because they only ever filter raw samples.
+- **Recommendation:** measure fractional-position prevalence on realistic content first; narrow the simple positions to i16 with the deblock witness pattern (differential correctness then integrated measurement), and analyse the cascade positions separately — ffmpeg/dav1d solve them with per-position kernels using careful signedness tricks. Verify byte-exactness across the conformance sweep for every position class.
+- **Effort:** L
+
 
 ### PLAY-21 · P2 · Terminal-launched macOS keyboard focus still needs owner verification
 
