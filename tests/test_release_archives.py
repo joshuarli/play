@@ -23,13 +23,16 @@ class ReleaseArchiveTest(unittest.TestCase):
             manifest = root / ".work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/manifest.json"
             manifest.parent.mkdir(parents=True)
             manifest.write_text(
-                '{"sources":{"ffmpeg":{"version":"9.1"}},"producer":{"commit":"test"}}'
+                '{"sources":{"ffmpeg":{"version":"9.1","commit":"test"}}}'
             )
+            licenses = manifest.parent / "licenses"
+            licenses.mkdir()
+            (licenses / "FFmpeg-COPYING.LGPLv2.1").write_text("lgpl")
             shutil.copy(ROOT / "scripts/release-linux.sh", scripts)
             scripts_to_stub = {
                 scripts / "build-linux.sh": "exit 0",
                 scripts / "audit-linux.sh": 'printf "audit %s\\n" "${PLAYER:-initial}"',
-                scripts / "package-linux.sh": 'tar -cJf "$2" -C "$1" README bin lib',
+                scripts / "package-linux.sh": 'tar -cJf "$2" -C "$1" README bin lib licenses',
                 scripts / "apk": (
                     "printf '%s-1 installed\\n' musl zlib vulkan-loader "
                     "wayland-libs-client fontconfig harfbuzz freetype"
