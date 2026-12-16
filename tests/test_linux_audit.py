@@ -43,13 +43,13 @@ class LinuxAuditTest(unittest.TestCase):
 case "$1" in
   -SW) [ "${AUDIT_FIXTURE_FAIL:-}" = sections ] && exit 1; printf '%s\\n' '  [35] .got PROGBITS' ;;
   -sW) [ "${AUDIT_FIXTURE_FAIL:-}" = symbols ] && exit 1; printf '%b' "$AUDIT_FIXTURE_ELF_SYMBOLS" ;;
-  *) printf '%s\\n' ' 0x (NEEDED) Shared library: [libavformat.so.61]' ' 0x (NEEDED) Shared library: [libavcodec.so.61]' ' 0x (NEEDED) Shared library: [libavutil.so.59]' ' 0x (NEEDED) Shared library: [libswscale.so.8]' ' 0x (RUNPATH) Library runpath: [$ORIGIN/../lib]' ;;
+  *) printf '%s\\n' ' 0x (NEEDED) Shared library: [libavcodec.so.61]' ' 0x (NEEDED) Shared library: [libavutil.so.59]' ' 0x (RUNPATH) Library runpath: [$ORIGIN/../lib]' ;;
 esac
 ''')
             self.executable(tools / "nm", '''#!/bin/sh
 case "$1" in
   --defined-only) printf '%b' "$AUDIT_FIXTURE_SYMBOLS" ;;
-  -D) [ "$2" = --undefined-only ] && printf '                 U avformat_open_input\\n' ;;
+  -D) [ "$2" = --undefined-only ] && printf '                 U avcodec_send_packet\\n' ;;
   *) printf '00000000 T player_engine\\n' ;;
 esac
 exit 0

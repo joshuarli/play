@@ -170,7 +170,7 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
     def test_bundle_refuses_homebrew_and_unpinned_ffmpeg_links(self):
         for extra, message in (
             ("/opt/homebrew/lib/libz.1.dylib", "Homebrew dependency in"),
-            ("/usr/local/lib/libavcodec.62.dylib", "'/usr/local/lib/libavcodec.62.dylib', '@rpath/libavcodec.63.dylib'"),
+            ("/usr/local/lib/libavcodec.62.dylib", "'/usr/local/lib/libavcodec.62.dylib'"),
         ):
             with self.subTest(extra=extra), self.fixture() as (root, environment, log):
                 result = self.bundle(root, dict(environment, FAKE_EXTRA_DEP=extra))

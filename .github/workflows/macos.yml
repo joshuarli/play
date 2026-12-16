@@ -96,8 +96,9 @@ jobs:
           smoke=$(mktemp -d)
           tar -xJf "$ARTIFACT" -C "$smoke"
           player="$smoke/Player.app/Contents/MacOS/player"
-          test -f "$smoke/Player.app/Contents/Frameworks/libavcodec.63.dylib"
-          test -f "$smoke/Player.app/Contents/Resources/licenses/FFmpeg-COPYING.LGPLv2.1"
+          # macOS production links no FFmpeg (RUST-8): decode is Rust-native
+          # and VideoToolbox, so the bundle carries no libav* dylibs.
+          test -z "$(find "$smoke/Player.app/Contents/Frameworks" -name 'libav*' -o -name 'libsw*')"
           "$player" --version
           python3 - "$smoke/tone.wav" <<'PY'
           import struct, sys

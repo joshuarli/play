@@ -11,8 +11,8 @@ ALLOWED_NEEDED=(
     libc.musl-x86_64.so.1 libz.so.1
     librust_fontconfig.so.5.0.2 libharfbuzz.so.0 libfreetype.so.6
 )
-FFMPEG_NEEDED_PATTERN='^lib(av[a-z]*|sw[a-z]*|postproc|dav1d)\.so'
-FFMPEG_SYMBOLS='^(av|avio|avformat|avcodec|avfilter|avutil|sws|swr|ff|dav1d)_'
+FFMPEG_NEEDED_PATTERN='^lib(av[a-z]*|sw[a-z]*|postproc)\.so'
+FFMPEG_SYMBOLS='^(av|avio|avformat|avcodec|avfilter|avutil|sws|swr|ff)_'
 EXPECTED_RUNPATH=${PLAYER_FFMPEG_RPATH-\$ORIGIN/../lib}
 [ "$EXPECTED_RUNPATH" = none ] && EXPECTED_RUNPATH=
 RETIRED_TEXT_STACK='libass|fribidi|pango|cairo|pixman'
@@ -38,7 +38,7 @@ done
 mapfile -t ffmpeg_sonames < <(python3 - "$RUNTIME/share/ffmpeg-build/manifest.json" <<'PY'
 import json, sys
 libraries = json.load(open(sys.argv[1]))["libraries"]
-for name in ("libavformat", "libavcodec", "libavutil"):
+for name in ("libavcodec", "libavutil"):
     print(libraries[name]["soname"])
 PY
 )
@@ -63,7 +63,7 @@ check "NEEDED inside the allowed set" "$([ ${#extra[@]} -eq 0 ] && echo 1 || ech
 
 linked_ffmpeg=$(printf '%s\n' "${needed[@]}" | rg "$FFMPEG_NEEDED_PATTERN" | sort | tr '\n' ' ')
 want_ffmpeg=$(printf '%s\n' "${ffmpeg_sonames[@]}" | sort | tr '\n' ' ')
-check "FFmpeg NEEDED is exactly the vendored runtime libraries" \
+check "FFmpeg NEEDED is exactly the vendored decode libraries" \
     "$([ "$linked_ffmpeg" = "$want_ffmpeg" ] && echo 1 || echo 0)" "have: $linked_ffmpeg want: $want_ffmpeg"
 
 retired=$(printf '%s\n' "${needed[@]}" | rg -i "$RETIRED_TEXT_STACK" || true)
@@ -109,7 +109,7 @@ check "no network imports" "$([ -z "$imports" ] && echo 1 || echo 0)" "$imports"
 tls=$(strings -a "$PLAYER" | rg -i 'libssl\.so|libcrypto\.so|libgnutls|libcurl|ca-certificates\.crt' | head -3 || true)
 check "no TLS or curl libraries" "$([ -z "$tls" ] && echo 1 || echo 0)" "$tls"
 
-imported=$(nm -D --undefined-only "$PLAYER" | awk '{print $NF}' | rg -c '^avformat_open_input(@|$)' || true)
+imported=$(nm -D --undefined-only "$PLAYER" | awk '{print $NF}' | rg -c '^avcodec_send_packet(@|$)' || true)
 check "FFmpeg imported from the shared runtime" "$([ "${imported:-0}" = 1 ] && echo 1 || echo 0)"
 exported=$(nm -D --defined-only "$PLAYER" | awk '{print $NF}' | rg "$FFMPEG_SYMBOLS" | head -3 || true)
 check "no FFmpeg symbols exported" "$([ -z "$exported" ] && echo 1 || echo 0)" "$exported"
