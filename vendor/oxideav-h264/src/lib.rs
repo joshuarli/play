@@ -62,6 +62,8 @@ pub(crate) mod cabac_ctx;
 pub(crate) mod cavlc;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod deblock;
+#[cfg(test)]
+mod deblock_spike;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod decoder;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
