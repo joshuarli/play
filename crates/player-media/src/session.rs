@@ -312,7 +312,7 @@ impl LocalSource {
 }
 
 fn local_io(error: LocalFileError) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+    std::io::Error::other(error.to_string())
 }
 
 impl std::io::Read for LocalSource {
@@ -492,7 +492,7 @@ fn video_extradata(params: &symphonia::core::codecs::video::VideoCodecParameters
     params.extra_data.first().map_or_else(Vec::new, |item| item.data.to_vec())
 }
 
-fn pilot_streams(reader: &Box<dyn symphonia::core::formats::FormatReader>, visuals: &[symphonia::core::meta::Visual]) -> Vec<StreamInfo> {
+fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &[symphonia::core::meta::Visual]) -> Vec<StreamInfo> {
     use symphonia::core::audio::Channels;
     use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::TrackFlags;
@@ -782,9 +782,7 @@ fn avi_pilot_open(path: &std::path::Path) -> Option<oxideav_avi::demuxer::AviDem
     }
     for stream in demuxer.streams() {
         let params = &stream.params;
-        if avi_codec_name(params.codec_id.as_str()).is_none() {
-            return None;
-        }
+        avi_codec_name(params.codec_id.as_str())?;
         match params.media_type {
             MediaType::Audio => {}
             MediaType::Video => {
@@ -1069,7 +1067,7 @@ impl MediaSession {
         if let Some(reader) = &self.symphonia {
             let mut reader = reader.borrow_mut();
             let visuals = pilot_visuals(&mut reader);
-            return pilot_streams(&reader, &visuals);
+            return pilot_streams(&**reader, &visuals);
         }
         #[cfg(feature = "test-oracle")]
         {
@@ -1502,7 +1500,9 @@ impl MediaSession {
     }
 
     fn read_packet_symphonia(&mut self) -> Result<Packet, MediaError> {
-        let reader = self.symphonia.as_ref().expect("symphonia session");
+        let Some(reader) = self.symphonia.as_ref() else {
+            unreachable!("read_packet_symphonia requires a symphonia session")
+        };
         let mut reader = reader.borrow_mut();
         let packet = match reader.next_packet() {
             Ok(Some(packet)) => packet,
@@ -1550,7 +1550,9 @@ impl MediaSession {
 
     fn read_packet_avi(&mut self) -> Result<Packet, MediaError> {
         use oxideav_core::Demuxer as _;
-        let demuxer = self.avi.as_ref().expect("avi session");
+        let Some(demuxer) = self.avi.as_ref() else {
+            unreachable!("read_packet_avi requires an avi session")
+        };
         let mut demuxer = demuxer.borrow_mut();
         let packet = match demuxer.next_packet() {
             Ok(packet) => packet,
@@ -1689,18 +1691,17 @@ impl MediaSession {
         if !seconds.is_finite() || seconds < 0.0 {
             return Err(MediaError::Seek("invalid seek target".to_owned()));
         }
-        if self.symphonia.is_some() && self.symphonia_eof {
+        if self.symphonia_eof && let Some(symphonia) = &self.symphonia {
             // The fork's isomp4 reader does not re-prime its atom iterator
             // when seeking out of EOF; reopening is the pilot workaround.
-            let path = self.symphonia_path.clone().expect("pilot path");
+            let Some(path) = self.symphonia_path.clone() else {
+                unreachable!("a symphonia session always carries its path")
+            };
             let reopened = symphonia_pilot_open(&path)
                 .ok_or_else(|| MediaError::Seek("pilot reopen failed".to_string()))?;
-            *self.symphonia.as_ref().expect("symphonia session").borrow_mut() = reopened;
+            *symphonia.borrow_mut() = reopened;
             self.symphonia_eof = false;
-            self.time_bases = self
-                .symphonia
-                .as_ref()
-                .expect("symphonia session")
+            self.time_bases = symphonia
                 .borrow()
                 .tracks()
                 .iter()

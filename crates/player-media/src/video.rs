@@ -236,8 +236,8 @@ fn owned_plane_dims(format: c_int, width: i32, height: i32, index: usize) -> Opt
         _ => return None,
     };
     let (chroma_width, chroma_height) = match format {
-        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV420P10LE | AV_PIX_FMT_YUVJ420P => ((width + 1) / 2, (height + 1) / 2),
-        AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV422P10LE | AV_PIX_FMT_YUVJ422P => ((width + 1) / 2, height),
+        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUV420P10LE | AV_PIX_FMT_YUVJ420P => (width.div_ceil(2), height.div_ceil(2)),
+        AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV422P10LE | AV_PIX_FMT_YUVJ422P => (width.div_ceil(2), height),
         _ => (width, height),
     };
     match index {
@@ -521,14 +521,14 @@ impl VideoFrame {
             return Ok(pixels);
         }
         let (cw, ch, bytes, kind) = match format {
-            AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => ((sw + 1) / 2, (sh + 1) / 2, 1, 0),
-            AV_PIX_FMT_YUV422P => ((sw + 1) / 2, sh, 1, 0),
+            AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (sw.div_ceil(2), sh.div_ceil(2), 1, 0),
+            AV_PIX_FMT_YUV422P => (sw.div_ceil(2), sh, 1, 0),
             AV_PIX_FMT_YUV444P => (sw, sh, 1, 0),
-            AV_PIX_FMT_NV12 => ((sw + 1) / 2, (sh + 1) / 2, 1, 1),
-            AV_PIX_FMT_NV21 => ((sw + 1) / 2, (sh + 1) / 2, 1, 2),
-            AV_PIX_FMT_YUV420P10LE => ((sw + 1) / 2, (sh + 1) / 2, 2, 0),
-            AV_PIX_FMT_P010LE => ((sw + 1) / 2, (sh + 1) / 2, 2, 1),
-            AV_PIX_FMT_YUV422P10LE => ((sw + 1) / 2, sh, 2, 0),
+            AV_PIX_FMT_NV12 => (sw.div_ceil(2), sh.div_ceil(2), 1, 1),
+            AV_PIX_FMT_NV21 => (sw.div_ceil(2), sh.div_ceil(2), 1, 2),
+            AV_PIX_FMT_YUV420P10LE => (sw.div_ceil(2), sh.div_ceil(2), 2, 0),
+            AV_PIX_FMT_P010LE => (sw.div_ceil(2), sh.div_ceil(2), 2, 1),
+            AV_PIX_FMT_YUV422P10LE => (sw.div_ceil(2), sh, 2, 0),
             AV_PIX_FMT_YUV444P10LE => (sw, sh, 2, 0),
             _ => return Err(format!("unsupported pixel format {format} for rgb24 conversion")),
         };
@@ -577,15 +577,15 @@ impl VideoFrame {
     fn vt_transfer_to_software(&self) -> Result<VideoFrame, String> {
         let buffer = self.vt_buffer;
         crate::vt::lock_buffer(buffer)?;
-        let result = (|| {
+        let result = {
             let bytes = if self.owned_format == AV_PIX_FMT_P010LE { 2 } else { 1 };
             let width = crate::vt::plane_width(buffer, 0);
             let height = crate::vt::plane_height(buffer, 0);
-            let chroma_width = (width + 1) / 2;
-            let chroma_height = (height + 1) / 2;
+            let chroma_width = width.div_ceil(2);
+            let chroma_height = height.div_ceil(2);
             fn push_samples(dst: &mut Vec<u8>, src: &[u8], bytes: usize) {
                 if bytes == 2 {
-                    for pair in src.chunks_exact(2) {
+                    for pair in src.as_chunks::<2>().0 {
                         dst.extend_from_slice(&((u16::from_le_bytes([pair[0], pair[1]]) >> 6).to_le_bytes()));
                     }
                 } else {
@@ -628,7 +628,7 @@ impl VideoFrame {
                 owned_color_range: self.owned_color_range,
                 geometry: self.geometry,
             })
-        })();
+        };
         crate::vt::unlock_buffer(buffer);
         result
     }
@@ -751,10 +751,10 @@ enum Decoder {
         wanted: *mut c_int,
     },
     Rav1d(Rav1dState),
-    Vp9(Vp9State),
-    H264(H264State),
-    Hevc(HevcState),
-    Mpeg4(Mpeg4State),
+    Vp9(Box<Vp9State>),
+    H264(Box<H264State>),
+    Hevc(Box<HevcState>),
+    Mpeg4(Box<Mpeg4State>),
     Mjpeg {
         ready: std::collections::VecDeque<VideoFrame>,
     },
@@ -1040,7 +1040,7 @@ impl VideoSession {
                 return Ok(VideoSession {
                     session,
                     stream_index,
-                    decoder: Decoder::Hevc(HevcState { decoder, params, nal_len, buffer: std::collections::BTreeMap::new(), ready: std::collections::VecDeque::new() }),
+                    decoder: Decoder::Hevc(Box::new(HevcState { decoder, params, nal_len, buffer: std::collections::BTreeMap::new(), ready: std::collections::VecDeque::new() })),
                     native_colorspace: info.color_space,
                     native_color_range: info.color_range,
                     time_base: info.time_base,
@@ -1054,7 +1054,7 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                decoder: Decoder::H264(H264State { decoder, extradata: info.extradata.clone() }),
+                decoder: Decoder::H264(Box::new(H264State { decoder, extradata: info.extradata.clone() })),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
@@ -1065,7 +1065,7 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                decoder: Decoder::Vp9(Vp9State { decoder: vp9_decoder() }),
+                decoder: Decoder::Vp9(Box::new(Vp9State { decoder: vp9_decoder() })),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
@@ -1088,7 +1088,7 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                decoder: Decoder::Mpeg4(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone(), pts_queue: Vec::new() }),
+                decoder: Decoder::Mpeg4(Box::new(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone(), pts_queue: Vec::new() })),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 time_base: info.time_base,
@@ -1310,7 +1310,7 @@ impl VideoSession {
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
-            geometry: geometry,
+            geometry,
         })
     }
 
@@ -1391,7 +1391,7 @@ impl VideoSession {
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
-            geometry: geometry,
+            geometry,
         })
     }
 
@@ -1416,7 +1416,7 @@ impl VideoSession {
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
-            geometry: geometry,
+            geometry,
         })
     }
 
@@ -1441,7 +1441,7 @@ impl VideoSession {
             owned_pts: pts_ticks.or_else(|| decoded.pts()).unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
-            geometry: geometry,
+            geometry,
         })
     }
 
@@ -1686,7 +1686,7 @@ impl VideoSession {
             owned_colorspace: picture.matrix_coefficients() as c_int,
             owned_color_range: color_range,
             rav1d: Some(picture),
-            geometry: geometry,
+            geometry,
         })
     }
 
@@ -1743,7 +1743,7 @@ impl VideoSession {
             owned_pts: frame.pts.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
-            geometry: geometry,
+            geometry,
         })
     }
 
@@ -1795,7 +1795,7 @@ impl VideoSession {
             owned_pts: frame.pts.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
-            geometry: geometry,
+            geometry,
         })
     }
 
@@ -1876,7 +1876,7 @@ impl VideoSession {
             owned_pts: pts.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
-            geometry: geometry,
+            geometry,
         })
     }
 
@@ -2532,10 +2532,10 @@ mod tests {
     fn trimmed_planes(frame: &VideoFrame) -> Vec<Vec<u8>> {
         let (width, height) = (frame.width().max(0) as usize, frame.height().max(0) as usize);
         let (bytes, chroma_width, chroma_height) = match frame.format() {
-            AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (1, (width + 1) / 2, (height + 1) / 2),
-            AV_PIX_FMT_YUV420P10LE => (2, (width + 1) / 2, (height + 1) / 2),
-            AV_PIX_FMT_YUV422P => (1, (width + 1) / 2, height),
-            AV_PIX_FMT_YUV422P10LE => (2, (width + 1) / 2, height),
+            AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (1, width.div_ceil(2), height.div_ceil(2)),
+            AV_PIX_FMT_YUV420P10LE => (2, width.div_ceil(2), height.div_ceil(2)),
+            AV_PIX_FMT_YUV422P => (1, width.div_ceil(2), height),
+            AV_PIX_FMT_YUV422P10LE => (2, width.div_ceil(2), height),
             AV_PIX_FMT_YUV444P => (1, width, height),
             AV_PIX_FMT_YUV444P10LE => (2, width, height),
             _ => panic!("unexpected format {}", frame.format()),
@@ -3045,7 +3045,7 @@ mod tests {
                 println!(
                     "BENCH {} {} {}x{} size={size} frames={frames} median={median:.3}s fps={:.1} ms_per_frame={:.3} samples=[{}]",
                     path.display(),
-                    format!("{codec}/{label}"),
+                    format_args!("{codec}/{label}"),
                     width,
                     height,
                     *frames as f64 / median,
@@ -3061,7 +3061,7 @@ mod tests {
     fn vt_reorder_depth_derives_from_stream_sps() {
         for (name, hevc) in [("h264.mp4", false), ("hevc.mkv", true)] {
             let path = fixture(name);
-            let mut session = MediaSession::open(&path).expect("fixture opens");
+            let session = MediaSession::open(&path).expect("fixture opens");
             let info = session
                 .streams()
                 .into_iter()

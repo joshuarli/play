@@ -166,6 +166,11 @@ pub(crate) struct VtOutput {
     pub pts_seconds: Option<f64>,
 }
 
+// SAFETY: VtOutput carries a retained CVPixelBuffer ownership token;
+// CFRetain/CFRelease are thread-safe, the producer retains in the callback
+// and only the consumer releases, and the transfer itself is mutex-guarded.
+unsafe impl Send for VtOutput {}
+
 struct VtInner {
     queue: Mutex<VecDeque<Result<VtOutput, OSStatus>>>,
 }
@@ -240,7 +245,7 @@ fn pixel_format_attributes(pixel_format: u32) -> *mut c_void {
         if dict.is_null() {
             return dict;
         }
-        let mut value = pixel_format;
+        let value = pixel_format;
         let number = CFNumberCreate(kCFAllocatorDefault, 3, &raw const value as *const c_void);
         if !number.is_null() {
             CFDictionarySetValue(dict, kCVPixelBufferPixelFormatTypeKey, number);
@@ -394,7 +399,6 @@ impl VtDecoder {
     pub(crate) fn new(extradata: &[u8], ten_bit: bool) -> Result<Self, String> {
         let (sps, pps, nal_header_length, _profile) =
             parse_avcc_extradata(extradata).ok_or("malformed avcC extradata")?;
-        let nal_header_length = nal_header_length;
         let pointers = [sps.as_ptr(), pps.as_ptr()];
         let mut lengths = [sps.len(), pps.len()];
         let mut format_description: CMFormatDescriptionRef = ptr::null();
@@ -627,11 +631,6 @@ impl Drop for VtDecoder {
     }
 }
 
-pub(crate) fn retain_buffer(buffer: CVPixelBufferRef) -> CVPixelBufferRef {
-    // SAFETY: buffer is a live CVPixelBuffer handed to us by VideoToolbox.
-    unsafe { CFRetain(buffer as CFTypeRef) as CVPixelBufferRef }
-}
-
 pub(crate) fn release_buffer(buffer: CVPixelBufferRef) {
     if !buffer.is_null() {
         // SAFETY: buffer was retained by retain_buffer or the callback.
@@ -688,11 +687,6 @@ pub(crate) fn plane_height(buffer: CVPixelBufferRef, plane: usize) -> usize {
 pub(crate) fn pixel_format_type(buffer: CVPixelBufferRef) -> u32 {
     // SAFETY: buffer is a live retained CVPixelBuffer.
     unsafe { CVPixelBufferGetPixelFormatType(buffer) }
-}
-
-pub(crate) fn make_time(seconds: f64) -> CMTime {
-    // SAFETY: CMTimeMakeWithSeconds is a pure constructor.
-    unsafe { CMTimeMakeWithSeconds(seconds, 1_000_000) }
 }
 
 

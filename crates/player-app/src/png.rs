@@ -93,7 +93,7 @@ mod tests {
             .read_to_end(&mut raw)
             .expect("IDAT inflates");
         let mut expected = Vec::new();
-        for row in pixels.chunks_exact(16) {
+        for row in pixels.as_chunks::<16>().0 {
             expected.push(0);
             expected.extend_from_slice(row);
         }
