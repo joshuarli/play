@@ -127,6 +127,141 @@ pub(crate) fn filter_lines_luma16_fearless<S: Simd>(
     r_q2.store_slice(&mut e.q[2]);
 }
 
+
+// --------------------------------------------------------------------
+// u8/saturating reformulation (autovectorization witness).
+//
+// The same kernel rearranged so every operation except the delta
+// intermediate is u8-lane arithmetic, using three exactness
+// arguments:
+//
+// * abs differences of u8 samples fit u8 exactly, and alpha <= 255 /
+//   beta <= 18 at 8-bit, so the decision logic is u8 throughout.
+// * When the filter is on, the beta constraints bound the pre-clip
+//   delta to [-100, 100]: |p1-p0|, |q1-q0| <= beta - 1 <= 17 give
+//   (p1-q1) <= 34 - (q0-p0), so ((q0-p0)*4 + (p1-q1) + 4) >> 3 peaks
+//   at (3*254 + 34 + 4) >> 3 = 100. The clipped delta fits i8/u8
+//   magnitudes, so applying it as u8 saturating add/sub of its split
+//   positive and negative parts is bit-exact against clip3(0, 255).
+// * p1 + clip3(-t0, t0, (p2 + avg - 2*p1) >> 1) is exactly
+//   clamp((p2 + avg) >> 1, p1 - t0, p1 + t0): floor((X - 2*p1)/2)
+//   equals floor(X/2) - p1 for integer p1, and u8-saturating bounds
+//   are exact because the target never leaves [0, 255] (a negative
+//   lower clip would require target < 0; a saturated upper bound
+//   cannot bind either).
+//
+// The strong (bS = 4) path keeps the production i16 weighted sums;
+// its u8 hierarchical-average reformulation is a separate question.
+//
+// VERDICT (2026-12-16, recorded in metrics.md): measured out, do not
+// adopt. As portable scalar Rust the shape runs 8x slower than the
+// autovec-i16 control (212 vs 26 ns — LLVM does not vectorize the
+// mixed-width loop), and ffmpeg's own hand-tuned u8 NEON loop filter
+// measures at parity with the autovec control on the same host, so
+// even a perfect explicit transcription has no headroom: the kernel
+// is dependency-chain/access bound, not lane-width bound. The code
+// and its differential tests are retained as the executable record
+// of the exactness arguments above.
+// --------------------------------------------------------------------
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_lines_luma16_u8auto(
+    e: &mut EdgeLines16<16>,
+    bs: &[i32; 16],
+    tc0: &[i32; 16],
+    alpha: i32,
+    beta: i32,
+    max: i32,
+) {
+    let alpha = alpha as u8;
+    let beta = beta as u8;
+    let max = max as i16;
+    let strong_near = (alpha >> 2).wrapping_add(2);
+    for k in 0..16 {
+        let (p0, p1, p2, p3) = (
+            e.p[0][k] as u8,
+            e.p[1][k] as u8,
+            e.p[2][k] as u8,
+            e.p[3][k] as u8,
+        );
+        let (q0, q1, q2, q3) = (
+            e.q[0][k] as u8,
+            e.q[1][k] as u8,
+            e.q[2][k] as u8,
+            e.q[3][k] as u8,
+        );
+        let b = bs[k];
+        let on = (b != 0)
+            & (p0.abs_diff(q0) < alpha)
+            & (p1.abs_diff(p0) < beta)
+            & (q1.abs_diff(q0) < beta);
+        let ap = p2.abs_diff(p0) < beta;
+        let aq = q2.abs_diff(q0) < beta;
+        let t0 = tc0[k] as u8;
+        let tc = t0 + ap as u8 + aq as u8;
+        // delta: the one i16 intermediate; in [-100, 100] when on.
+        let dq = (((q0 as i16 - p0 as i16) << 2) + (p1 as i16 - q1 as i16) + 4) >> 3;
+        let delta = dq.max(-(tc as i16)).min(tc as i16);
+        let dpos = delta.max(0) as u8;
+        let dneg = (-delta).max(0) as u8;
+        let n_p0 = p0.saturating_add(dpos).saturating_sub(dneg);
+        let n_q0 = q0.saturating_add(dneg).saturating_sub(dpos);
+        let avg = ((p0 as u16 + q0 as u16 + 1) >> 1) as u8;
+        let tp = ((p2 as u16 + avg as u16) >> 1) as u8;
+        let tq = ((q2 as u16 + avg as u16) >> 1) as u8;
+        let adj_p1 = tp.clamp(p1.saturating_sub(t0), p1.saturating_add(t0));
+        let adj_q1 = tq.clamp(q1.saturating_sub(t0), q1.saturating_add(t0));
+        let n_p1 = if ap { adj_p1 } else { p1 };
+        let n_q1 = if aq { adj_q1 } else { q1 };
+        // Strong path: production i16 weighted sums, unchanged.
+        let (p0w, p1w, p2w, p3w) = (p0 as i16, p1 as i16, p2 as i16, p3 as i16);
+        let (q0w, q1w, q2w, q3w) = (q0 as i16, q1 as i16, q2 as i16, q3 as i16);
+        let near = (p0w - q0w).abs() < strong_near as i16;
+        let sp = ap & near;
+        let sq = aq & near;
+        let s_p0 = if sp {
+            (p2w + 2 * p1w + 2 * p0w + 2 * q0w + q1w + 4) >> 3
+        } else {
+            (2 * p1w + p0w + q1w + 2) >> 2
+        };
+        let s_p1 = if sp { (p2w + p1w + p0w + q0w + 2) >> 2 } else { p1w };
+        let s_p2 = if sp {
+            (2 * p3w + 3 * p2w + p1w + p0w + q0w + 4) >> 3
+        } else {
+            p2w
+        };
+        let s_q0 = if sq {
+            (p1w + 2 * p0w + 2 * q0w + 2 * q1w + q2w + 4) >> 3
+        } else {
+            (2 * q1w + q0w + p1w + 2) >> 2
+        };
+        let s_q1 = if sq { (p0w + q0w + q1w + q2w + 2) >> 2 } else { q1w };
+        let s_q2 = if sq {
+            (2 * q3w + 3 * q2w + q1w + q0w + p0w + 4) >> 3
+        } else {
+            q2w
+        };
+        let strong = b >= 4;
+        let pick = |orig: u8, normal: u8, strong_v: i16| {
+            if !on {
+                orig as i16
+            } else if strong {
+                strong_v
+            } else {
+                normal as i16
+            }
+        };
+        let _ = max;
+        e.p[0][k] = pick(p0, n_p0, s_p0);
+        e.p[1][k] = pick(p1, n_p1, s_p1);
+        e.p[2][k] = pick(p2, p2, s_p2);
+        e.q[0][k] = pick(q0, n_q0, s_q0);
+        e.q[1][k] = pick(q1, n_q1, s_q1);
+        e.q[2][k] = pick(q2, q2, s_q2);
+    }
+}
+
 // --------------------------------------------------------------------
 // std::simd portable transcription (nightly feature only).
 // --------------------------------------------------------------------
@@ -566,6 +701,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn u8auto_matches_i32_luma() {
+        let mut rng = Rng(0x243F6A8885A308D3);
+        for case in 0..2000 {
+            let (e, bs, tc0, alpha, beta) = gen_case(&mut rng);
+            check_case(case, &e, &bs, &tc0, alpha, beta, |e16| {
+                filter_lines_luma16_u8auto(e16, &bs, &tc0, alpha, beta, 255);
+            });
+        }
+    }
+
+    /// Edge-directed cases: extreme pixel values at the constraint
+    /// boundaries — the wrap-safety and saturation-exactness arguments
+    /// are exercised at their edges here, not just in random space.
+    #[test]
+    fn u8auto_matches_i32_luma_edge_directed() {
+        let mut case = 100000usize;
+        for &(alpha, beta, tc) in &[
+            (255i32, 18i32, 25i32),
+            (255, 18, 0),
+            (4, 2, 25),
+            (16, 18, 13),
+        ] {
+            for seed in 0..200u64 {
+                let mut rng = Rng(0x9E3779B97F4A7C15 ^ seed.wrapping_mul(0x2545F4914F6CDD1D));
+                let mut e = EdgeLines16::<16> {
+                    p: [[0i16; 16]; 4],
+                    q: [[0i16; 16]; 4],
+                };
+                // pixels clustered near 0 or 255 with the constraint-
+                // binding offsets: exercises saturation boundaries.
+                for i in 0..4 {
+                    for k in 0..16 {
+                        let base_p = if rng.next() % 2 == 0 { 0 } else { 255 };
+                        let base_q = if rng.next() % 2 == 0 { 0 } else { 255 };
+                        e.p[i][k] = (base_p as i64 + (rng.next() % 32) as i64 - 16).clamp(0, 255) as i16;
+                        e.q[i][k] = (base_q as i64 + (rng.next() % 32) as i64 - 16).clamp(0, 255) as i16;
+                    }
+                }
+                let bs: [i32; 16] = std::array::from_fn(|k| [0, 1, 2, 3, 4][(seed as usize + k) % 5]);
+                let tc0: [i32; 16] = [tc; 16];
+                case += 1;
+                check_case(case, &e, &bs, &tc0, alpha, beta, |e16| {
+                    filter_lines_luma16_u8auto(e16, &bs, &tc0, alpha, beta, 255);
+                });
+            }
+        }
+    }
+
     #[cfg(feature = "nightly")]
     #[test]
     fn stdsimd_matches_i32_luma() {
@@ -694,9 +878,20 @@ mod tests {
         #[cfg(not(target_arch = "aarch64"))]
         let neon_ns = f64::NAN;
 
+        let t4 = std::time::Instant::now();
+        for _ in 0..rounds {
+            for (e, bs, tc0, alpha, beta) in &cases {
+                let mut lines = *e;
+                filter_lines_luma16_u8auto(&mut lines, bs, tc0, *alpha, *beta, 255);
+                consume_lines(&lines, &mut acc);
+            }
+        }
+        let u8auto_ns = t4.elapsed().as_nanos() as f64 / (rounds * 64) as f64;
+
         println!(
             "WITNESS deblock-luma16 per-invocation ns: autovec-i16={autovec_ns:.1} \
-             fearless={fearless_ns:.1} stdsimd={stdsimd_ns:.1} neon={neon_ns:.1} (acc {acc})"
+             fearless={fearless_ns:.1} stdsimd={stdsimd_ns:.1} neon={neon_ns:.1} \
+             u8auto={u8auto_ns:.1} (acc {acc})"
         );
     }
 }
