@@ -76,6 +76,7 @@ if [ -n "$VENDOR_FILES" ]; then
     INPUT_HASH=$({ cat "$0"; printf '%s\n' "$CONFIGURE_ARGS"; printf '%s\n' "$VENDOR_FILES" | (cd "$ROOT" && xargs sha256sum); } | sha256sum | awk '{print $1}') || INPUT_HASH=""
 fi
 if [ -n "$INPUT_HASH" ] && [ -f "$PREFIX/share/ffmpeg-build/manifest.json" ] &&
+    [ -f "$BUILD/config.h" ] &&
     [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard vendor/ffmpeg)" ] &&
     [ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("input_sha256", ""))' "$PREFIX/share/ffmpeg-build/manifest.json")" = "$INPUT_HASH" ]; then
     printf 'vendored FFmpeg up to date: %s\n' "$PREFIX"
