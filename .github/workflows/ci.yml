@@ -41,6 +41,7 @@ jobs:
             .work/deps/player-linux/target
             .work/deps/rust-fontconfig
             .work/deps/ffmpeg-runtime
+            .work/tmp/ffmpeg-vendored
             .work/home/cargo
           key: player-linux-deps-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |

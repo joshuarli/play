@@ -102,7 +102,7 @@ ARCHIVE="$WORK/dav1d-$DAV1D_COMMIT.tar.gz"
 if [ -f "$ARCHIVE" ]; then
     verify_archive "$ARCHIVE" "$DAV1D_SHA256"
 else
-    curl -fsSL -o "$ARCHIVE.tmp" "https://code.videolan.org/videolan/dav1d/-/archive/$DAV1D_COMMIT/dav1d-$DAV1D_COMMIT.tar.gz"
+    curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused -o "$ARCHIVE.tmp" "https://code.videolan.org/videolan/dav1d/-/archive/$DAV1D_COMMIT/dav1d-$DAV1D_COMMIT.tar.gz"
     verify_archive "$ARCHIVE.tmp" "$DAV1D_SHA256"
     mv "$ARCHIVE.tmp" "$ARCHIVE"
 fi
@@ -174,7 +174,7 @@ fetch_archive() {
     if [ -f "$3" ]; then
         verify_archive "$3" "$2"
     else
-        curl -fsSL -o "$3.tmp" "$1"
+        curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused -o "$3.tmp" "$1"
         verify_archive "$3.tmp" "$2"
         mv "$3.tmp" "$3"
     fi
