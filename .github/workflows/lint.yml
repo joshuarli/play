@@ -26,8 +26,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-    env:
-      KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'docker/linux/Dockerfile') }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -70,6 +68,9 @@ jobs:
           target: x86_64-unknown-linux-musl-lint
 
       - name: lint
+        env:
+          # Compiler outputs are keyed by the native inputs too, since the build scripts only link what those produce.
+          KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'docker/linux/Dockerfile') }}
         run: make lint
 
       - uses: laputa-systems/buildlib/kache-save@v0.15.0

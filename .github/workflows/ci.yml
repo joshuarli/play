@@ -133,9 +133,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-    env:
-      # Compiler outputs are keyed by the native inputs too, since the build scripts only link what those produce.
-      KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'docker/linux/Dockerfile') }}
     strategy:
       fail-fast: false
       matrix:
@@ -195,6 +192,8 @@ jobs:
       - name: Test
         env:
           SHARD: ${{ matrix.shard }}
+          # Compiler outputs are keyed by the native inputs too, since the build scripts only link what those produce.
+          KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'docker/linux/Dockerfile') }}
         run: scripts/linux-container.sh tests/run.sh shard "$SHARD"
 
       - name: FFmpeg checkasm
