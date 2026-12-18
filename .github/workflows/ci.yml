@@ -184,6 +184,12 @@ jobs:
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
+      - name: Time the gpu gate live (temporary)
+        if: matrix.shard == 'gpu'
+        run: |
+          scripts/linux-container.sh tests/run.sh fixtures
+          scripts/linux-container.sh python3 tests/wayland.py
+
       - name: Test
         env:
           SHARD: ${{ matrix.shard }}
@@ -193,7 +199,7 @@ jobs:
 
       - name: Show what the gate cached (temporary)
         if: matrix.shard == 'gpu'
-        run: du -sh .work/* .work/home/* .work/home/.cache/* .work/home/.cache || true
+        run: du -sh .work/home/.cache/* .work/home/.cache || true
 
       - name: Save the shader cache
         if: ${{ !cancelled() && matrix.shard == 'gpu' && steps.shaders.outputs.cache-hit != 'true' }}
