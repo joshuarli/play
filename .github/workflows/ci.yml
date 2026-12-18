@@ -163,6 +163,16 @@ jobs:
         with:
           target: x86_64-unknown-linux-musl-test
 
+      - name: Restore the shader cache
+        id: shaders
+        if: matrix.shard == 'gpu'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .work/home/.cache
+          key: player-linux-shaders-v1-${{ github.sha }}
+          restore-keys: |
+            player-linux-shaders-v1-
+
       - name: Install the player under test
         env:
           GH_TOKEN: ${{ github.token }}
@@ -181,13 +191,16 @@ jobs:
           KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'docker/linux/Dockerfile') }}
         run: scripts/linux-container.sh tests/run.sh shard "$SHARD"
 
-      - name: Diagnose the gpu gate (temporary)
+      - name: Show what the gate cached (temporary)
         if: matrix.shard == 'gpu'
-        run: scripts/linux-container.sh python3 tests/wayland.py
+        run: du -sh .work/* .work/home/* .work/home/.cache/* .work/home/.cache || true
 
-      - name: Fail the rust shard (temporary)
-        if: matrix.shard == 'rust'
-        run: exit 1
+      - name: Save the shader cache
+        if: ${{ !cancelled() && matrix.shard == 'gpu' && steps.shaders.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .work/home/.cache
+          key: ${{ steps.shaders.outputs.cache-primary-key }}
 
       - name: FFmpeg checkasm
         if: matrix.shard == 'rest'
