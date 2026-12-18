@@ -2605,11 +2605,12 @@ LINUX_SUITE = [
 
 # CI runs the Linux suite as shards, one job each. A shard is "fixtures" (which every gate reads) and its gates; the shards
 # together run every gate of LINUX_SUITE exactly once (tests/test_harness.py checks it), so adding a gate to LINUX_SUITE
-# adds it to "rest" until it is named here. The two named gates dominate the suite (run 49933641591: linux-gpu-next
-# 382 s, linux-rust-link 374 s; the other 18 gates together about 110 s), so each gets a job of its own.
+# adds it to "rest" until it is named here. Two gates compile the workspace in the dev profile (linux-gpu-next through
+# "cargo run -p player-gui", linux-rust-link through "cargo test"); they share a compiler cache, so they share a shard.
+# Recorded times (run 49933641591, cold target directory): linux-gpu-next 382 s, linux-rust-link 374 s, the other 18 gates
+# together about 110 s.
 LINUX_SHARDS = {
-    "gpu": ["linux-gpu-next"],
-    "rust": ["linux-rust-link"],
+    "native": ["linux-gpu-next", "linux-rust-link"],
 }
 LINUX_SHARDS["rest"] = [
     name for name in LINUX_SUITE

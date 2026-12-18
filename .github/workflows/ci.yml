@@ -121,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [gpu, rust, rest]
+        shard: [native, rest]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -158,20 +158,10 @@ jobs:
 
       - name: Restore the compiler cache
         id: kache
-        if: matrix.shard == 'rust'
+        if: matrix.shard == 'native'
         uses: laputa-systems/buildlib/kache-restore@v0.15.0
         with:
           target: x86_64-unknown-linux-musl-test
-
-      - name: Restore the shader cache
-        id: shaders
-        if: matrix.shard == 'gpu'
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: .work/home/.cache
-          key: player-linux-shaders-v1-${{ github.sha }}
-          restore-keys: |
-            player-linux-shaders-v1-
 
       - name: Install the player under test
         env:
@@ -184,29 +174,12 @@ jobs:
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Time the gpu gate live (temporary)
-        if: matrix.shard == 'gpu'
-        run: |
-          scripts/linux-container.sh tests/run.sh fixtures
-          scripts/linux-container.sh python3 tests/wayland.py
-
       - name: Test
         env:
           SHARD: ${{ matrix.shard }}
           # Compiler outputs are keyed by the native inputs too, since the build scripts only link what those produce.
           KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'docker/linux/Dockerfile') }}
         run: scripts/linux-container.sh tests/run.sh shard "$SHARD"
-
-      - name: Show what the gate cached (temporary)
-        if: matrix.shard == 'gpu'
-        run: du -sh .work/home/.cache/* .work/home/.cache || true
-
-      - name: Save the shader cache
-        if: ${{ !cancelled() && matrix.shard == 'gpu' && steps.shaders.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: .work/home/.cache
-          key: ${{ steps.shaders.outputs.cache-primary-key }}
 
       - name: FFmpeg checkasm
         if: matrix.shard == 'rest'
@@ -236,7 +209,7 @@ jobs:
           test -z "$(printf '%s\n' "$listing" | grep -vE '^(README|bin/|bin/player|lib/|lib/.*|licenses/|licenses/.*)$')"
 
       - uses: laputa-systems/buildlib/kache-save@v0.15.0
-        if: ${{ !cancelled() && matrix.shard == 'rust' }}
+        if: ${{ !cancelled() && matrix.shard == 'native' }}
         with:
           key: ${{ steps.kache.outputs.key }}
           cache-hit: ${{ steps.kache.outputs.cache-hit }}
