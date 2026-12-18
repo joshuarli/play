@@ -181,6 +181,14 @@ jobs:
           KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'docker/linux/Dockerfile') }}
         run: scripts/linux-container.sh tests/run.sh shard "$SHARD"
 
+      - name: Diagnose the gpu gate (temporary)
+        if: matrix.shard == 'gpu'
+        run: scripts/linux-container.sh python3 tests/wayland.py
+
+      - name: Fail the rust shard (temporary)
+        if: matrix.shard == 'rust'
+        run: exit 1
+
       - name: FFmpeg checkasm
         if: matrix.shard == 'rest'
         run: scripts/linux-container.sh sh -c 'scripts/build-ffmpeg-vendored.sh x86_64-unknown-linux-musl && scripts/checkasm.sh x86_64-unknown-linux-musl'
