@@ -24,6 +24,12 @@ class GateRegistryTest(unittest.TestCase):
             self.assertEqual(len(suite), len(set(suite)))
             self.assertEqual([name for name in suite if name not in harness.GATES], [])
 
+    def test_linux_shards_run_every_linux_gate_exactly_once(self):
+        sharded = [name for gates in harness.LINUX_SHARDS.values() for name in gates]
+        self.assertEqual(sorted(sharded), sorted(name for name in harness.LINUX_SUITE if name != "fixtures"))
+        for gates in harness.LINUX_SHARDS.values():
+            self.assertTrue(gates)
+
     def test_gates_are_callables_taking_results_and_arguments(self):
         for name, handler in harness.GATES.items():
             self.assertTrue(callable(handler), name)

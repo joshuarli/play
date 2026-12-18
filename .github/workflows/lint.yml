@@ -13,17 +13,68 @@ concurrency:
 
 defaults:
   run:
-    shell: bash -euo pipefail {0}
+    shell: sh -eu {0}
+
+env:
+  # scripts/linux-container.sh runs this image when it exists and builds it otherwise.
+  PLAYER_LINUX_IMAGE: player-linux
 
 jobs:
   lint:
     name: lint
     runs-on: ubuntu-26.04
+    timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'docker/linux/Dockerfile') }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+
+      # The Linux workflow's build job saves these; lint only reads them, and builds whatever is missing.
+      - name: Restore dependencies
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            .work/deps/linux
+            .work/deps/rust-fontconfig
+            .work/deps/ffmpeg-runtime
+            .work/deps/dav1d-vendored
+            .work/deps/zlib-vendored
+            .work/deps/va-vendored
+            .work/tmp/ffmpeg-vendored
+            .work/tools/gluon
+            .work/home/cargo
+          key: player-linux-deps-v3-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            player-linux-deps-v3-
+
+      - name: Restore the build image
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/player-linux-image.tar
+          key: player-linux-image-v1-${{ hashFiles('docker/linux/Dockerfile', 'rust-toolchain.toml') }}
+
+      - name: Load the build image
+        run: |
+          if [ -f "$RUNNER_TEMP/player-linux-image.tar" ]; then
+              docker load -i "$RUNNER_TEMP/player-linux-image.tar"
+          fi
+
+      - name: Restore the compiler cache
+        id: kache
+        uses: laputa-systems/buildlib/kache-restore@v0.15.0
+        with:
+          target: x86_64-unknown-linux-musl-lint
+
       - name: lint
         run: make lint
+
+      - uses: laputa-systems/buildlib/kache-save@v0.15.0
+        if: ${{ !cancelled() }}
+        with:
+          key: ${{ steps.kache.outputs.key }}
+          cache-hit: ${{ steps.kache.outputs.cache-hit }}
+          container: 'true'

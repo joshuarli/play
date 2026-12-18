@@ -18,6 +18,7 @@ class LinuxContainerTest(unittest.TestCase):
             (root / "scripts").mkdir()
             (root / "tools").mkdir()
             shutil.copy2(ROOT / "scripts/linux-container.sh", root / "scripts/linux-container.sh")
+            shutil.copy2(ROOT / "scripts/file-gid.py", root / "scripts/file-gid.py")
             docker = root / "tools/docker"
             docker.write_text('''#!/bin/sh
 if [ "$1" = build ]; then
@@ -51,6 +52,40 @@ exit 2
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("docker build did not return an image ID", result.stderr)
             self.assertEqual(result.stdout, "")
+
+    def test_runs_the_prepared_image_without_building(self):
+        scratch = ROOT / ".work/tmp"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch, prefix="linux-container-test-") as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            (root / "tools").mkdir()
+            shutil.copy2(ROOT / "scripts/linux-container.sh", root / "scripts/linux-container.sh")
+            shutil.copy2(ROOT / "scripts/file-gid.py", root / "scripts/file-gid.py")
+            docker = root / "tools/docker"
+            docker.write_text('''#!/bin/sh
+case "$1" in
+    build) exit 3 ;;
+    image) [ "$5" = prepared ] || exit 1; printf '%s\\n' "$PREPARED_ID"; exit 0 ;;
+    run) shift; printf '%s\\n' "$@"; exit 0 ;;
+esac
+exit 2
+''')
+            docker.chmod(0o755)
+            prepared = "sha256:" + "c" * 64
+            kache_store = root / "kache"
+            environment = dict(os.environ, PATH=str(root / "tools") + os.pathsep + os.environ["PATH"],
+                               PLAYER_LINUX_IMAGE="prepared", PREPARED_ID=prepared,
+                               RUSTC_WRAPPER="kache", KACHE_CACHE_DIR=str(kache_store))
+            result = subprocess.run([str(root / "scripts/linux-container.sh"), "echo", "hello"],
+                                    env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            arguments = result.stdout.split()
+            self.assertIn(f"{kache_store}:/kache", arguments)
+            self.assertIn("RUSTC_WRAPPER=kache", arguments)
+            self.assertLess(arguments.index(prepared), arguments.index("echo"))
+            self.assertEqual(arguments[-1], "hello")
+            self.assertTrue(kache_store.is_dir())
 
 
 if __name__ == "__main__":
