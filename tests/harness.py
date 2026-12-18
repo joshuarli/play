@@ -2607,8 +2607,9 @@ LINUX_SUITE = [
 # together run every gate of LINUX_SUITE exactly once (tests/test_harness.py checks it), so adding a gate to LINUX_SUITE
 # adds it to "rest" until it is named here. Two gates compile the workspace in the dev profile (linux-gpu-next through
 # "cargo run -p player-gui", linux-rust-link through "cargo test"); they share a compiler cache, so they share a shard.
-# Recorded times (run 49933641591, cold target directory): linux-gpu-next 382 s, linux-rust-link 374 s, the other 18 gates
-# together about 110 s.
+# Recorded times: with a cold target directory linux-gpu-next took 382 s and linux-rust-link 374 s (run 49933641591) and
+# the shard that holds both took 485 s (run 50357429844); with the compiler cache warm the shard takes 46 to 52 s of tests
+# (attempts 2 and 3 of that run). The other 18 gates together take about 110 s.
 LINUX_SHARDS = {
     "native": ["linux-gpu-next", "linux-rust-link"],
 }
