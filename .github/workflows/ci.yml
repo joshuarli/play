@@ -2,7 +2,7 @@ name: Linux
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
   workflow_call:
   workflow_dispatch:
@@ -15,30 +15,31 @@ concurrency:
 
 defaults:
   run:
-    shell: bash -euo pipefail {0}
+    shell: sh -eu {0}
 
 env:
   ARTIFACT: player-x86_64-linux-musl.tar.xz
+  # scripts/linux-container.sh runs this image when it exists and builds it otherwise.
+  PLAYER_LINUX_IMAGE: player-linux
 
 jobs:
-  linux:
-    name: Linux x86-64 musl
+  build:
+    name: Build Linux x86-64 musl
     runs-on: ubuntu-26.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     permissions:
-      actions: write
       contents: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - name: Cache dependencies
-        uses: actions/cache@v6.1.0
+      - name: Restore dependencies
+        id: deps
+        uses: actions/cache/restore@v6.1.0
         with:
           path: |
             .work/deps/linux
-            .work/deps/player-linux/target
             .work/deps/rust-fontconfig
             .work/deps/ffmpeg-runtime
             .work/deps/dav1d-vendored
@@ -47,28 +48,156 @@ jobs:
             .work/tmp/ffmpeg-vendored
             .work/tools/gluon
             .work/home/cargo
-          key: player-linux-deps-v2-${{ hashFiles('.github/workflows/ci.yml', 'scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: player-linux-deps-v3-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/**', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            player-linux-deps-v2-
+            player-linux-deps-v3-
+
+      - name: Restore the build image
+        id: image
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/player-linux-image.tar
+          key: player-linux-image-v1-${{ hashFiles('docker/linux/Dockerfile', 'rust-toolchain.toml') }}
+
+      - name: Load or build the build image
+        run: |
+          if [ -f "$RUNNER_TEMP/player-linux-image.tar" ]; then
+              docker load -i "$RUNNER_TEMP/player-linux-image.tar"
+          else
+              scripts/linux-container.sh true
+              docker save -o "$RUNNER_TEMP/player-linux-image.tar" player-linux
+          fi
+
+      - name: Save the build image
+        if: steps.image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/player-linux-image.tar
+          key: ${{ steps.image.outputs.cache-primary-key }}
 
       - name: Build release tarball
         run: make linux
+
+      - name: Save dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            .work/deps/linux
+            .work/deps/rust-fontconfig
+            .work/deps/ffmpeg-runtime
+            .work/deps/dav1d-vendored
+            .work/deps/zlib-vendored
+            .work/deps/va-vendored
+            .work/tmp/ffmpeg-vendored
+            .work/tools/gluon
+            .work/home/cargo
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: player-x86_64-linux-musl
+          path: |
+            dist/${{ env.ARTIFACT }}
+            dist/${{ env.ARTIFACT }}.sha256
+          if-no-files-found: error
+
+      # The test shards run this binary; it is the unstripped one that scripts/release-linux.sh packages.
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: player-linux-binary
+          path: build-linux/bin/mpv
+          retention-days: 1
+          if-no-files-found: error
+
+  test:
+    name: Test Linux x86-64 musl (${{ matrix.shard }})
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [native, rest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore dependencies
+        id: deps
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            .work/deps/linux
+            .work/deps/rust-fontconfig
+            .work/deps/ffmpeg-runtime
+            .work/deps/dav1d-vendored
+            .work/deps/zlib-vendored
+            .work/deps/va-vendored
+            .work/tmp/ffmpeg-vendored
+            .work/tools/gluon
+            .work/home/cargo
+          key: player-linux-deps-v3-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/**', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          fail-on-cache-miss: true
+
+      - name: Restore the build image
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/player-linux-image.tar
+          key: player-linux-image-v1-${{ hashFiles('docker/linux/Dockerfile', 'rust-toolchain.toml') }}
+
+      - name: Load the build image
+        run: |
+          if [ -f "$RUNNER_TEMP/player-linux-image.tar" ]; then
+              docker load -i "$RUNNER_TEMP/player-linux-image.tar"
+          fi
+
+      - name: Restore the compiler cache
+        id: kache
+        if: matrix.shard == 'native'
+        uses: laputa-systems/buildlib/kache-restore@v0.15.0
+        with:
+          target: x86_64-unknown-linux-musl-test
+
+      - name: Install the player under test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n player-linux-binary -D .work/player
+          scripts/linux-container.sh scripts/install-layout.sh .work/player/mpv build-linux mpv
+          scripts/linux-container.sh scripts/install-layout.sh --strip .work/player/mpv dist player
 
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Test
-        run: make test
+        env:
+          SHARD: ${{ matrix.shard }}
+          # Compiler outputs are keyed by the native inputs too, since the build scripts only link what those produce.
+          KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'docker/linux/Dockerfile') }}
+        run: scripts/linux-container.sh tests/run.sh shard "$SHARD"
 
       - name: FFmpeg checkasm
-        run: scripts/linux-container.sh scripts/checkasm.sh x86_64-unknown-linux-musl
+        if: matrix.shard == 'rest'
+        run: scripts/linux-container.sh sh -c 'scripts/build-ffmpeg-vendored.sh x86_64-unknown-linux-musl && scripts/checkasm.sh x86_64-unknown-linux-musl'
 
-
+      # The tarball checks are independent of the suite and need only the tarball the build job uploaded.
+      - name: Download the tarball
+        if: matrix.shard == 'rest'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n player-x86_64-linux-musl -D dist
       - uses: laputa-systems/buildlib/setup@v0.15.0
+        if: matrix.shard == 'rest'
         with:
           tools: cpython
           lock: .github/tools.lock.json
       - name: Verify tarball
+        if: matrix.shard == 'rest'
         run: |
           python3 -m unittest discover -s tests -p test_release_archives.py
           cd dist
@@ -79,10 +208,23 @@ jobs:
           printf '%s\n' "$listing" | grep -qx 'licenses/FFmpeg-COPYING.LGPLv2.1'
           test -z "$(printf '%s\n' "$listing" | grep -vE '^(README|bin/|bin/player|lib/|lib/.*|licenses/|licenses/.*)$')"
 
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: laputa-systems/buildlib/kache-save@v0.15.0
+        if: ${{ !cancelled() && matrix.shard == 'native' }}
         with:
-          name: player-x86_64-linux-musl
-          path: |
-            dist/${{ env.ARTIFACT }}
-            dist/${{ env.ARTIFACT }}.sha256
-          if-no-files-found: error
+          key: ${{ steps.kache.outputs.key }}
+          cache-hit: ${{ steps.kache.outputs.cache-hit }}
+          container: 'true'
+
+  linux:
+    name: Linux x86-64 musl
+    needs: [build, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every job
+        env:
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+        run: test "$BUILD" = success && test "$TEST" = success

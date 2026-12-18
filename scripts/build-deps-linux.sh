@@ -47,7 +47,7 @@ fetch() {
     local url=$1 sha=$2 out=$3
     if [ ! -f "$out" ] || [ "$(sha256sum "$out" | awk '{print $1}')" != "$sha" ]; then
         printf 'download %s\n' "$url"
-        curl -fsSL "$url" -o "$out"
+        curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 20 -o "$out" "$url"
     fi
     if [ "$(sha256sum "$out" | awk '{print $1}')" != "$sha" ]; then
         printf 'error: checksum mismatch for %s\n' "$out" >&2
