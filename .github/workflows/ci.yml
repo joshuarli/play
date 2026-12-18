@@ -48,7 +48,7 @@ jobs:
             .work/tmp/ffmpeg-vendored
             .work/tools/gluon
             .work/home/cargo
-          key: player-linux-deps-v3-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: player-linux-deps-v3-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/**', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             player-linux-deps-v3-
 
@@ -156,7 +156,7 @@ jobs:
             .work/tmp/ffmpeg-vendored
             .work/tools/gluon
             .work/home/cargo
-          key: player-linux-deps-v3-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/configure', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'vendor/ffmpeg/UPSTREAM.md', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: player-linux-deps-v3-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/**', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
           fail-on-cache-miss: true
 
       - name: Restore the build image
@@ -193,12 +193,12 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           # Compiler outputs are keyed by the native inputs too, since the build scripts only link what those produce.
-          KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/PIN', 'vendor/ffmpeg/patches/**', 'docker/linux/Dockerfile') }}
+          KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'docker/linux/Dockerfile') }}
         run: scripts/linux-container.sh tests/run.sh shard "$SHARD"
 
       - name: FFmpeg checkasm
         if: matrix.shard == 'rest'
-        run: scripts/linux-container.sh scripts/checkasm.sh x86_64-unknown-linux-musl
+        run: scripts/linux-container.sh sh -c 'scripts/build-ffmpeg-vendored.sh x86_64-unknown-linux-musl && scripts/checkasm.sh x86_64-unknown-linux-musl'
 
       - uses: laputa-systems/buildlib/kache-save@v0.15.0
         if: ${{ !cancelled() && matrix.shard == 'rust' }}

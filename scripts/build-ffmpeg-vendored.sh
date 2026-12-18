@@ -79,6 +79,9 @@ if [ -n "$INPUT_HASH" ] && [ -f "$PREFIX/share/ffmpeg-build/manifest.json" ] &&
     [ -f "$BUILD/config.h" ] &&
     [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard vendor/ffmpeg)" ] &&
     [ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("input_sha256", ""))' "$PREFIX/share/ffmpeg-build/manifest.json")" = "$INPUT_HASH" ]; then
+    # A restored build tree is older than a fresh checkout of the same sources, which would make every later make
+    # (checkasm) rebuild it. The input hash above says the sources did not change, so date them with the build.
+    find "$SRC" -type f -newer "$BUILD/config.h" -exec touch -r "$BUILD/config.h" {} +
     printf 'vendored FFmpeg up to date: %s\n' "$PREFIX"
     exit 0
 fi
