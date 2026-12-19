@@ -10,12 +10,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: "linux-${{ github.head_ref || github.run_id }}"
+  group: "${{ github.workflow }}-${{ github.head_ref || github.run_id }}"
   cancel-in-progress: true
 
 defaults:
   run:
-    shell: sh -eu {0}
+    shell: bash -euo pipefail {0}
 
 env:
   ARTIFACT: player-x86_64-linux-musl.tar.xz
