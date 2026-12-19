@@ -16,8 +16,36 @@ defaults:
     shell: bash -euo pipefail {0}
 
 jobs:
+  # Maps the paths this change touches to job groups from scripts/ci/changed-paths.txt. The ctrs build runs
+  # only for the `code` group; it is not a required check, so there is no result job. A push is filtered
+  # against the tip it replaced only when that tip is its parent and its run of this workflow passed; anything
+  # else, and anything the table does not name, runs every group.
+  changes:
+    name: changes
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      code: ${{ steps.paths.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: scripts/ci
+      - name: Map the changed paths to job groups
+        id: paths
+        env:
+          CHANGES_BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/changes.sh ci scripts/ci/changed-paths.txt >>"$GITHUB_OUTPUT"
+
   linux-ctrs:
     name: Linux x86-64 musl on ctrs
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     continue-on-error: true

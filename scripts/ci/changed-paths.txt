@@ -1,0 +1,47 @@
+# The one table that maps a change's paths to the CI job groups it must run
+# (scripts/ci/changes.sh reads it; ci.yml, macos.yml, lint.yml and ctrs.yml gate their jobs on it).
+#
+# @groups names the job groups. Each other line is PATTERN GROUPS:
+#   PATTERN  a shell glob over the repository-relative path; * also crosses /
+#   GROUPS   * for every group, - for none, or a comma-separated list
+# The first rule that matches a path decides it. A path that matches no rule runs every group, so a
+# new kind of file runs everything until a rule below names it.
+#
+# code: the Linux build and test shards, the macOS app build, the ctrs build and the Rust lint. Every
+# one of them builds the whole tree, so the table does not split them further.
+@groups code
+
+# What every job builds, tests or runs: workflows, this table and the scripts CI calls, the lockfile and
+# manifests, the toolchain pin, the builder image and the Makefile. They run everything.
+.github/**                       *
+scripts/**                       *
+Cargo.lock                       *
+Cargo.toml                       *
+*/Cargo.toml                     *
+rust-toolchain.toml              *
+clippy.toml                      *
+.cargo/**                        *
+.gitignore                       *
+.dockerignore                    *
+Makefile                         *
+docker/**                        *
+native/**                        *
+vendor/**                        *
+crates/**                        *
+tests/**                         *
+
+# The meta gate of tests/harness.py fails when one of these documents is missing, so a deletion or a
+# move must run the tests.
+docs/metrics.md                  *
+docs/manual-checklist.md         *
+docs/ffmpeg.md                   *
+docs/architecture.md             *
+docs/scope.md                    *
+docs/buildlib-adoption.md        *
+
+# Prose and tickets that no job builds, tests or runs. Nothing includes them; the tests mention
+# AGENTS.md and TODO.md only in the help text they compare.
+TODO.md                          -
+AGENTS.md                        -
+README.md                        -
+docs/*.md                        -
