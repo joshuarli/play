@@ -13,7 +13,7 @@ concurrency:
 
 defaults:
   run:
-    shell: sh -eu {0}
+    shell: bash -euo pipefail {0}
 
 env:
   # scripts/linux-container.sh runs this image when it exists and builds it otherwise.
