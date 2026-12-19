@@ -23,8 +23,38 @@ env:
   PLAYER_LINUX_IMAGE: player-linux
 
 jobs:
+  # Maps the paths this change touches to job groups from scripts/ci/changed-paths.txt. The jobs below that
+  # build or test something run only for the `code` group, and the result job reports them all, so a change
+  # that cannot affect them still reports every check. A push to a branch is filtered against the tip it
+  # replaced only when that tip is its parent and its run of this workflow passed, so a filtered push
+  # cannot turn a red main green; anything else, a tag push included, and anything the table does not
+  # name runs every group.
+  changes:
+    name: changes
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      code: ${{ steps.paths.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: scripts/ci
+      - name: Map the changed paths to job groups
+        id: paths
+        env:
+          CHANGES_BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/changes.sh ci scripts/ci/changed-paths.txt >>"$GITHUB_OUTPUT"
+
   build:
     name: Build Linux x86-64 musl
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
@@ -112,7 +142,8 @@ jobs:
 
   test:
     name: Test Linux x86-64 musl (${{ matrix.shard }})
-    needs: build
+    needs: [changes, build]
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
@@ -215,16 +246,25 @@ jobs:
           cache-hit: ${{ steps.kache.outputs.cache-hit }}
           container: 'true'
 
+  # The check that reports for the whole workflow. A job the filter skipped counts as passed; a failed or
+  # cancelled job, or a failed filter, fails it.
   linux:
     name: Linux x86-64 musl
-    needs: [build, test]
+    needs: [changes, build, test]
     if: ${{ always() }}
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     steps:
-      - name: Require every job
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Report the jobs' results
         env:
+          SKIPPED_OK: ${{ needs.changes.outputs.code == 'false' }}
+          CHANGES: ${{ needs.changes.result }}
           BUILD: ${{ needs.build.result }}
           TEST: ${{ needs.test.result }}
-        run: test "$BUILD" = success && test "$TEST" = success
+        run: scripts/ci/aggregate.sh changes="$CHANGES" build="$BUILD" test="$TEST"

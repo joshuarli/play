@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
   workflow_call:
   workflow_dispatch:
@@ -23,8 +23,38 @@ env:
   ARTIFACT: Player-aarch64-apple-darwin.tar.xz
 
 jobs:
-  macos:
-    name: macOS arm64
+  # Maps the paths this change touches to job groups from scripts/ci/changed-paths.txt. The jobs below that
+  # build or test something run only for the `code` group, and the result job reports them all, so a change
+  # that cannot affect them still reports every check. A push to a branch is filtered against the tip it
+  # replaced only when that tip is its parent and its run of this workflow passed, so a filtered push
+  # cannot turn a red main green; anything else, a tag push included, and anything the table does not
+  # name runs every group.
+  changes:
+    name: changes
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      code: ${{ steps.paths.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: scripts/ci
+      - name: Map the changed paths to job groups
+        id: paths
+        env:
+          CHANGES_BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/changes.sh ci scripts/ci/changed-paths.txt >>"$GITHUB_OUTPUT"
+
+  build:
+    name: Build macOS arm64
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: xcode-27
     timeout-minutes: 90
     permissions:
@@ -113,3 +143,25 @@ jobs:
           name: Player-aarch64-apple-darwin
           path: ${{ env.ARTIFACT }}
           if-no-files-found: error
+
+  # The check that reports for the whole workflow. A job the filter skipped counts as passed; a failed or
+  # cancelled job, or a failed filter, fails it.
+  macos:
+    name: macOS arm64
+    needs: [changes, build]
+    if: ${{ always() }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Report the jobs' results
+        env:
+          SKIPPED_OK: ${{ needs.changes.outputs.code == 'false' }}
+          CHANGES: ${{ needs.changes.result }}
+          BUILD: ${{ needs.build.result }}
+        run: scripts/ci/aggregate.sh changes="$CHANGES" build="$BUILD"

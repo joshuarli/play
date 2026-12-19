@@ -20,8 +20,42 @@ env:
   PLAYER_LINUX_IMAGE: player-linux
 
 jobs:
-  lint:
-    name: lint
+  # Maps the paths this change touches to job groups from scripts/ci/changed-paths.txt. Clippy runs only for
+  # the `code` group, and the lint job reports it, so a change that cannot affect it still reports. A push to
+  # a branch is filtered against the tip it replaced only when that tip is its parent and its run of this
+  # workflow passed, so a filtered push cannot turn a red main green; anything else, a tag push included,
+  # and anything the table does not name runs every group. The path filter's own tests run on every change.
+  changes:
+    name: changes
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      code: ${{ steps.paths.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: |
+            scripts/ci
+            .github/workflows
+            tests/harness.py
+      - name: Map the changed paths to job groups
+        id: paths
+        env:
+          CHANGES_BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/changes.sh ci scripts/ci/changed-paths.txt >>"$GITHUB_OUTPUT"
+      - name: Test the path filter
+        run: scripts/ci/test-changes.sh
+
+  clippy:
+    name: clippy
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -79,3 +113,25 @@ jobs:
           key: ${{ steps.kache.outputs.key }}
           cache-hit: ${{ steps.kache.outputs.cache-hit }}
           container: 'true'
+
+  # The check that reports for the whole workflow. Clippy skipped by the filter counts as passed; a failed
+  # or cancelled job, or a failed filter or filter test, fails it.
+  lint:
+    name: lint
+    needs: [changes, clippy]
+    if: ${{ always() }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Report the jobs' results
+        env:
+          SKIPPED_OK: ${{ needs.changes.outputs.code == 'false' }}
+          CHANGES: ${{ needs.changes.result }}
+          CLIPPY: ${{ needs.clippy.result }}
+        run: scripts/ci/aggregate.sh changes="$CHANGES" clippy="$CLIPPY"
