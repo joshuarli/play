@@ -190,7 +190,7 @@ jobs:
       - name: Restore the compiler cache
         id: kache
         if: matrix.shard == 'native'
-        uses: laputa-systems/buildlib/kache-restore@v0.15.0
+        uses: laputa-systems/buildlib/kache-restore@v0.16.1
         with:
           target: x86_64-unknown-linux-musl-test
 
@@ -222,7 +222,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n player-x86_64-linux-musl -D dist
-      - uses: laputa-systems/buildlib/setup@v0.15.0
+      - uses: laputa-systems/buildlib/setup@v0.16.1
         if: matrix.shard == 'rest'
         with:
           tools: cpython
@@ -239,7 +239,7 @@ jobs:
           printf '%s\n' "$listing" | grep -qx 'licenses/FFmpeg-COPYING.LGPLv2.1'
           test -z "$(printf '%s\n' "$listing" | grep -vE '^(README|bin/|bin/player|lib/|lib/.*|licenses/|licenses/.*)$')"
 
-      - uses: laputa-systems/buildlib/kache-save@v0.15.0
+      - uses: laputa-systems/buildlib/kache-save@v0.16.1
         if: ${{ !cancelled() && matrix.shard == 'native' }}
         with:
           key: ${{ steps.kache.outputs.key }}
