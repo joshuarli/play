@@ -202,9 +202,32 @@ infrastructure on instabox additionally confirmed the restructured
 production interpolation kernel: zero fearless op calls, 88 ymm uses
 in `narrow_simple_rows_avx2`.
 
+
+To reproduce, copy `vendor/oxideav-h264`, `vendor/oxideav-core`, and
+`vendor/fearless-simd` to sibling directories in an isolated scratch directory,
+retain the H.264 lockfile and append an empty `[workspace]` to its scratch
+manifest. Run `cargo test --manifest-path SCRATCH/oxideav-h264/Cargo.toml
+--target x86_64-unknown-linux-musl --features nightly --lib
+ deblock_simd_witness --locked --offline` with the pinned nightly, then repeat
+with `--release` and `CARGO_PROFILE_RELEASE_LTO=thin`; repeat with the matching
+packaged Forge `FORGE_BACKEND` and `forge test --no-store --no-llvm-fallback`.
+Use separate empty `CARGO_TARGET_DIR` values and disable incremental and the
+LLVM wrapper. Execute each release test binary with `--exact
+ deblock_simd_witness::tests::bench_witness_variants --ignored --nocapture`,
+alternating backends and recording process user plus system CPU. Run `nm -CS`
+and `objdump -d` on those test binaries to inspect the named specializations.
+The scratch workspace boundary is needed when the checkout lives below another
+Cargo workspace; it changes no decoder source.
+
 ## Qualification gaps (follow-ups, not blocking)
 
 - Filing the Forge divergences as compiler tickets in
   laputa-systems/forge — the witness shapes above are the reductions;
   extraction into their minimal-repro ticket format is the remaining
   work.
+- x86-64 witness correctness passed on one native AVX2-selected CPU; other
+  dispatch levels and integrated decoder behavior remain open.
+- Forge witness CPU time regressed against LLVM on this host; reduce and
+  diagnose the compiler difference before qualifying Forge for this workload.
+- Disassemble the shipped player artifact and inspect the Forge control outside
+  the inlined test closure. The AArch64 production artifact remains uninspected.
