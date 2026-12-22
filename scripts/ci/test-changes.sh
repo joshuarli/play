@@ -65,7 +65,7 @@ expect 'the tool lock' true .github/tools.lock.json
 expect 'the filter table' true scripts/ci/changed-paths.txt
 expect 'the filter script' true scripts/ci/changes.sh
 expect 'a document the meta gate requires' true docs/metrics.md
-expect 'every document the meta gate requires' true docs/manual-checklist.md docs/ffmpeg.md docs/architecture.md docs/scope.md docs/buildlib-adoption.md
+expect 'every document the meta gate requires' true docs/manual-checklist.md docs/ffmpeg.md docs/architecture.md docs/scope.md
 expect 'a path no rule names' true brand-new-file.xyz
 expect 'prose with one source file' true TODO.md crates/player-core/src/input.rs
 expect 'a path with a space' true 'tests/fixtures/sp ace/a b.mp4'

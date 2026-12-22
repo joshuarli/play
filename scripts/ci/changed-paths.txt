@@ -37,7 +37,6 @@ docs/manual-checklist.md         *
 docs/ffmpeg.md                   *
 docs/architecture.md             *
 docs/scope.md                    *
-docs/buildlib-adoption.md        *
 
 # Prose and tickets that no job builds, tests or runs. Nothing includes them; the tests mention
 # AGENTS.md and TODO.md only in the help text they compare.
