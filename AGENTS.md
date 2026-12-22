@@ -57,7 +57,6 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
 - [docs/ffmpeg.md](docs/ffmpeg.md): FFmpeg vendored build, installed layout, link, and gates.
 - [docs/metrics.md](docs/metrics.md): measurement history and release budgets.
 - [docs/manual-checklist.md](docs/manual-checklist.md): owner-run visual and audio checks.
-- [docs/buildlib-adoption.md](docs/buildlib-adoption.md): BLD-2 record of the verified FFmpeg runtime acquisition.
 - [docs/rust-text-differential.md](docs/rust-text-differential.md): LAP-51 evidence for the Rust text stack against HarfBuzz and FreeType.
 - [docs/tui-design.md](docs/tui-design.md): terminal UI layout, art transport, and limits.
 - [docs/rfc/PLAY-30-osc-coordinates.md](docs/rfc/PLAY-30-osc-coordinates.md): draft OSC coordinate and injected-input contract.

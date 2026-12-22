@@ -2191,7 +2191,6 @@ def gate_meta(results, args):
         "docs/ffmpeg.md", "docs/architecture.md", "docs/scope.md",
         "scripts/build.sh", "scripts/dev-deps.sh",
         "scripts/build-ffmpeg-vendored.sh", "vendor/ffmpeg/UPSTREAM.md",
-        "docs/buildlib-adoption.md",
         "scripts/measure.sh",
         "scripts/ffmpeg-manifest.sh",
         "scripts/audit.sh",
