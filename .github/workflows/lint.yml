@@ -97,7 +97,7 @@ jobs:
 
       - name: Restore the compiler cache
         id: kache
-        uses: laputa-systems/buildlib/kache-restore@v0.16.1
+        uses: laputa-systems/buildlib/kache-restore@v0.17.0
         with:
           target: x86_64-unknown-linux-musl-lint
 
@@ -107,7 +107,7 @@ jobs:
           KACHE_KEY_SALT: ${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'docker/linux/Dockerfile') }}
         run: make lint
 
-      - uses: laputa-systems/buildlib/kache-save@v0.16.1
+      - uses: laputa-systems/buildlib/kache-save@v0.17.0
         if: ${{ !cancelled() }}
         with:
           key: ${{ steps.kache.outputs.key }}
