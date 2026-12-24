@@ -69,7 +69,7 @@ jobs:
           restore-keys: |
             player-linux-deps-
 
-      - uses: laputa-systems/buildlib/setup@v0.16.1
+      - uses: laputa-systems/buildlib/setup@v0.17.0
         with:
           tools: cpython
           lock: .github/tools.lock.json
