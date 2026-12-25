@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 78
+Next: 81
 
 # Backlog
 
@@ -268,6 +268,16 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** On a Linux host with a VA-API driver and render node, validate hwdec end to end (frame counts and hashes against software decode, seek, fallback with the node hidden). Then present VA-API surfaces without the host transfer where the Vulkan output allows it (dmabuf import through libplacebo), keeping the transfer as fallback. Record native Linux checkasm counts and `scripts/bench.py` / `scripts/measure.sh final` numbers in `docs/metrics.md`.
 - **Fix with:** `os-boundaries`
 - **Effort:** L
+
+### PLAY-80 · P3 · Terminal version output omits the maintainer footer
+
+- **Area:** Owned-tool CLI
+- **Where:** `crates/player-app/src/app.rs`; `crates/player-app/src/options.rs`; https://github.com/joshuarli/usr/blob/728d4a2b/dotfiles/base/.agents/standards/design-cli.md#owned-tools
+- **Problem:** `player --version` prints its version without the maintainer footer that the owned-tool contract asks for on a terminal.
+- **Recommendation:** On a terminal, end the version output with the maintainer footer once. Keep the redirected output as it is, because scripts read it. Test both on a PTY and redirected.
+- **Acceptance:** A PTY test and a redirected test cover the version output, and the next release prints it.
+- **Fix with:** none
+- **Effort:** S
 
 ## P4
 
