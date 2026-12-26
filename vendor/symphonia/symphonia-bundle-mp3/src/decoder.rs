@@ -96,14 +96,10 @@ impl MpaDecoder {
         if self.buf.is_unused() {
             self.buf = AudioBuffer::new(header.spec(), 1152);
         }
-        else {
-            // Ensure the packet contains an audio frame with the same signal specification as the
-            // buffer.
-            //
-            // TODO: Is it worth it to support changing signal specifications?
-            if self.buf.spec() != &header.spec() {
-                return decode_error("mpa: invalid audio buffer signal spec for packet");
-            }
+        else if self.buf.spec() != &header.spec() {
+            // Another part of a joined file starts here.
+            self.buf = AudioBuffer::new(header.spec(), 1152);
+            self.state = State::new(self.params.codec);
         }
 
         // Clear the audio buffer.

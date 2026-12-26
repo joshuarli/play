@@ -76,3 +76,11 @@ ffmpeg "${chirp[@]}" -c:v libx264 -crf 35 -c:a aac chirp.mp4
 ffmpeg "${chirp[@]}" -c:v libx264 -crf 35 -c:a libmp3lame -cluster_time_limit 500 chirp.mkv
 ffmpeg "${chirp[@]}" -c:v mpeg4 -bf 2 -q:v 20 -c:a libmp3lame chirp.avi
 ```
+
+`joined.mp3` is three MP3 files with their own rates and channels, one after the other, as `cat` joins them:
+
+```sh
+tone() { ffmpeg -fflags +bitexact -f lavfi -i "sine=f=$1:r=$2:d=1" -ac "$3" -c:a libmp3lame -b:a "$4" -id3v2_version "$5" -flags:a +bitexact -f mp3 "$6"; }
+tone 440 44100 2 48k 0 1.mp3; tone 880 22050 1 24k 0 2.mp3; tone 1320 48000 2 48k 4 3.mp3
+cat 1.mp3 2.mp3 3.mp3 > joined.mp3
+```

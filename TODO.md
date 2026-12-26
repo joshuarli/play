@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 115
+Next: 116
 
 # Backlog
 
@@ -212,6 +212,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** Let the demuxer return the packets of every sound track while the scheduler reads ahead, and keep them until they are due.
 - **Fix with:** none
 - **Effort:** S
+
+### PLAY-115 · P3 · An Ogg file joined from parts stops at the join
+
+- **Area:** Playback
+- **Where:** `vendor/symphonia/symphonia-format-ogg/src/demuxer.rs` (`ResetRequired`), `crates/player-media/src/session.rs` (`read_packet`).
+- **Problem:** Internet radio recordings and `cat a.ogg b.ogg > c.ogg` give a file in which one stream ends and another begins. The reader asks for a new decoder there, and playback ends with "format: decoder needs to be reset". The shown length is that of the first part. An MP3 joined this way plays to its end.
+- **Recommendation:** Open the next part's decoder at the join, add the length of the parts before to its times, and take the length of the whole file from all parts. Seek within the part that holds the target.
+- **Fix with:** none
+- **Effort:** M
 
 ## P4
 

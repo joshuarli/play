@@ -100,12 +100,6 @@ impl PacketDecoder {
     pub fn feed(&mut self, packet: &MediaPacket) -> Result<Vec<ReadyChunk>, String> {
         let packet_pts = packet.pts_seconds.or(self.expected_source_pts).unwrap_or(0.0);
         let decoded = self.decoder.decode(packet)?;
-        if decoded.channels.count() != self.source_channels.count() {
-            return Err(format!(
-                "audio layout changed mid-stream from {:?} to {:?}",
-                self.source_channels, decoded.channels
-            ));
-        }
         if decoded.frames == 0 {
             return Ok(Vec::new());
         }
@@ -139,6 +133,10 @@ impl PacketDecoder {
         let source_start = self.expected_source_pts.unwrap_or(packet_pts);
         let cursor = *self.output_cursor.get_or_insert(packet_pts);
         self.expected_source_pts = Some(source_start + decoded.frames as f64 / decoded.sample_rate as f64);
+        if self.source_channels.count() != decoded.channels.count() {
+            // Another part of a file that was joined from parts starts here.
+            self.source_channels = decoded.channels.clone();
+        }
         self.mixed.clear();
         mix_into(
             &decoded.pcm,

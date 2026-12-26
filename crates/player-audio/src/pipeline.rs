@@ -220,6 +220,35 @@ mod tests {
         assert!((rms(&converted_pcm) - rms(&native_pcm)).abs() < 0.02);
     }
 
+    #[test]
+    fn a_file_joined_from_parts_plays_each_as_it_is() {
+        // A second each of 440 Hz at 44.1 kHz in stereo, 880 Hz at 22.05 kHz in mono and 1320 Hz at 48 kHz in stereo.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../player-media/tests/fixtures/joined.mp3");
+        let mut pipeline = open(path, 48000);
+        let length = pipeline.duration_seconds().expect("a length");
+        assert!((2.4..3.7).contains(&length), "says it is {length} s long");
+
+        let tone = |frames: &[[f32; 2]]| {
+            assert!(frames.iter().all(|frame| (frame[0] - frame[1]).abs() < 0.01), "the sound is in the middle");
+            let rises = frames.windows(2).filter(|pair| pair[0][0] < 0.0 && pair[1][0] >= 0.0).count();
+            (rises * 48000 / frames.len()) as i64
+        };
+        let all = pipeline.drain_all().expect("drains");
+        let frames = all.as_chunks::<2>().0;
+        assert!((3.0..3.4).contains(&(frames.len() as f64 / 48000.0)), "{} frames", frames.len());
+        for (start, expected) in [(0.3, 440), (1.4, 880), (2.5, 1320)] {
+            let start = (start * 48000.0) as usize;
+            let heard = tone(&frames[start..start + 24000]);
+            assert!((heard - expected).abs() <= 4, "{heard} Hz, not {expected}");
+        }
+
+        pipeline.seek_seconds(length * 0.8).expect("seeks");
+        let rest = pipeline.drain_all().expect("drains");
+        // The first frames after a seek need earlier ones.
+        let heard = tone(&rest.as_chunks::<2>().0[9600..19200]);
+        assert!((heard - 1320).abs() <= 10, "{heard} Hz after a seek");
+    }
+
     fn mutated_copy(name: &str, seed: u64) -> PathBuf {
         let mut bytes = std::fs::read(fixtures().join(name)).expect("fixture reads");
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
