@@ -11,7 +11,7 @@ Player opens local filesystem paths and local playlist files. It does not implem
 
 `player-core::input::classify_input` rejects every other `scheme://` URL and the protocol wrappers `data:`, `lavfi:`, `edl:`, `memory:`, `fd:`, `fdclose:`, `av:`, `avdevice:`, `mf:`, `null:`, `slice:`, `appending:`, `mpv:`, `ffmpeg:`, `lavf:`, `http:`, `https:`, `ftp:`, `sftp:`, `ssh:`, `rtsp:`, `rtmp:`, `hls:`, `dash:`, and `smb:` (`WRAPPERS` in `crates/player-core/src/input.rs`). A mounted network volume is an ordinary filesystem path; the player makes no network connection of its own. The network scheme set is `scripts/network-schemes.txt`; the manifest, measure, audit, and protocol-list gates read it.
 
-One boundary limit remains. Startup parsing and the classifier take UTF-8, so a non-UTF-8 argument is rejected with `command line argument is not UTF-8`; the path API is narrower than upstream mpv's byte-transparent one.
+A path keeps the bytes it came with, so a name that isn't UTF-8 plays. JSON is text: each part of such a name that isn't UTF-8 reads as U+FFFD there, and `loadfile` can't open the file by that text. `playlist-play-index` can.
 
 The local-only gate creates a hostile temporary `HOME` with `mpv.conf`, `input.conf`, and a nonexistent script. Playback succeeds without loading them, and a positive control asserts that the config's `volume=42` did not take effect.
 
@@ -60,5 +60,4 @@ The player has no scripting and no key-binding files. It does not read `mpv.conf
 
 ## Remaining debt
 
-- The UTF-8-only path API.
 - The playback scheduler does not yet request VideoToolbox or VA-API decode (`PLAY-20`).
