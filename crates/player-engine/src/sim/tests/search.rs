@@ -362,6 +362,14 @@ fn check(session: &Session) -> Result<(), String> {
                 return fail("a paused seek did not complete");
             }
         }
+        if state == State::Playing && h.sim.stats().seek_completed_generation == generation && !delivered.is_empty() {
+            let showing = delivered.last().map(|(pts, _)| *pts);
+            // The step can come late by the longest wait.
+            let due = newest_at(position - 0.06 * h.sim.speed());
+            if showing < due {
+                return fail(&format!("{showing:?} is on screen, and {due:?} was due"));
+            }
+        }
         let mut text: Vec<String> = h.sim.subtitle_text(h.now).lines().map(str::to_owned).collect();
         text.sort();
         let want = session.text_at(selected, position);

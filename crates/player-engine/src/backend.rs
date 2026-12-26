@@ -1763,6 +1763,17 @@ mod tests {
         }
     }
 
+    /// The video ends after 24 frames, and the sound plays for 7 s more. The decoder holds back the last frames.
+    #[test]
+    fn the_last_frames_show_in_time_when_the_sound_runs_on() {
+        let engine = SchedulerEngine::load_null_video(&fixture("short-video.mkv"), SinkKind::Null, StartState::default()).expect("engine loads");
+        let status = poll_until(&engine, StdDuration::from_secs(10), |status| status.position >= 1.2);
+        assert!(status.error.is_none() && !status.ended, "{status:?}");
+        assert_eq!((status.evicted, status.missing), (0, 0), "{status:?}");
+        assert_eq!(status.discarded + status.dropped_late, 24, "{status:?}");
+        assert!(status.dropped_late <= 4, "{status:?}");
+    }
+
     /// A null output that counts the frames that carry sound.
     struct ListeningSink {
         null: NullSink,

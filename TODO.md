@@ -249,15 +249,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** S
 
-### PLAY-89 · P3 · The last frames of a video track that ends before the audio are skipped
-
-- **Area:** Playback
-- **Where:** `crates/player-engine/src/sched.rs` (`finish_video`), `crates/player-engine/src/video.rs`.
-- **Problem:** The scheduler learns that the video has ended only when the whole file ends. Until then the video decoder holds back its last frames, up to 16 with reordering. When the audio runs on, the picture stops that many frames early, and only the last one is shown at the end.
-- **Recommendation:** Let the demuxer report the end of each track, or its last timestamp, and finish the video decoder there.
-- **Fix with:** none
-- **Effort:** M
-
 ### PLAY-94 · P3 · Removing the playing entry stops the playlist after it
 
 - **Area:** Playlist
