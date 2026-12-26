@@ -158,24 +158,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** security
 - **Effort:** S
 
-### PLAY-59 · P3 · parse_srt timestamp arithmetic is unchecked: dev builds kill the scheduler, release builds wrap
-
-- **Area:** Resource bounds
-- **Where:** `crates/player-engine/src/sub.rs:144` (`parse_timestamp`), `crates/player-engine/src/sub.rs:116` (`EngineSub::feed`).
-- **Problem:** parse_timestamp parses unbounded digit strings into i64 and computes ((hours * 60 + minutes) * 60 + seconds) * 1000 without checks. Reproduced: printf '1\n99999999999999:00:00,000 --> 99999999999999:00:01,000\nboom\n' > big.srt, then build/mpv --no-config --vo=null --ao=null --sub-file=big.srt a.wav prints 'player: scheduler worker died' (dev profile: overflow checks on, the worker thread panics). dist/Player.app with the same arguments exits normally because release wraps, so the shipped build shows a garbage cue time rather than rejecting the file. EngineSub::feed has the same sum for an embedded packet with a huge duration (not reproduced).
-- **Recommendation:** Use checked arithmetic in both external timestamp parsing and embedded cue end calculation. Skip out-of-range cues as malformed and add tests for both paths.
-- **Fix with:** error-model
-- **Effort:** S
-
-### PLAY-60 · P3 · Playlist and subtitle readers load whole files with no size bound
-
-- **Area:** Resource bounds
-- **Where:** `crates/player-app/src/playlist.rs:175`, `crates/player-engine/src/sub.rs:90`.
-- **Problem:** Playlist and external SubRip readers both use `std::fs::read`, including for paths supplied by the user, without a file-size or file-type bound. A historical playlist run reading a non-terminating device reached about 7 GB RSS. The current source still admits unbounded reads. The subtitle path has no separate measurement.
-- **Recommendation:** Open the file, require a regular file, and read at most a fixed cap (for example 16 MiB for playlists and 4 MiB for subtitles) through Read::take, failing with a clear error past it. Test with a file one byte over the cap.
-- **Fix with:** os-boundaries
-- **Effort:** S
-
 ### PLAY-61 · P3 · player-app uses unsafe zlib FFI but AGENTS.md doesn't list it among the unsafe crates
 
 - **Area:** Security
