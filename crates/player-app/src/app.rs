@@ -1070,7 +1070,8 @@ impl App {
         self.speed = status.speed;
         self.update_osc(&status);
         let failed = status.failed || status.error.is_some();
-        // Until the last seek is over, this may still be the end that was there before it.
+        // Until the last seek is over, this may still be the end that was there before it. Every seek in an open
+        // file gets there, unless the engine has failed.
         if !failed && status.seek_completed_generation < status.seek_generation {
             return Ok(());
         }

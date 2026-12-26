@@ -598,6 +598,7 @@ where
     /// Returns false if the demuxer can't seek and has reached `target`. Playback then goes on as if nothing was asked.
     fn command_seek(&mut self, target: f64, precision: SeekPrecision, generation: u64, now: f64) -> bool {
         if !self.machine.accepts(Event::Seek) {
+            // This seek never completes, and nobody may wait for it. An open file refuses one only after a failure.
             self.stats.commands_ignored += 1;
             return true;
         }
