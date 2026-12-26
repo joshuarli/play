@@ -1712,7 +1712,7 @@ mod tests {
         assert_eq!(measured.audio_underruns, 0, "the null sink has no underruns");
     }
 
-    /// The last frame of these 24 fps files starts at 2.958 s, and only that one is close enough to show.
+    /// The last frame of these 24 fps files starts at 2.958 s, so the seek lands on it.
     #[test]
     fn a_paused_seek_to_the_last_frame_shows_it() {
         for name in ["h264.mp4", "hevc.mkv"] {

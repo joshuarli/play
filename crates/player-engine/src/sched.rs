@@ -144,15 +144,9 @@ pub struct Stats {
     pub last_presented_pts_ns: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct InFlightSeek {
-    generation: u64,
-    target: f64,
-}
-
 const PUMP_PACKETS_PER_STEP: usize = 8;
 const SEEK_PUMP_LIMIT: usize = 16384;
-const SEEK_FRAME_TOLERANCE: f64 = 0.04;
+const SEEK_TIME_ROUNDING: f64 = 0.001;
 const SEEK_AUDIO_PRIMING: f64 = 0.2;
 const SEEK_PREROLL_CHUNKS: u64 = 8;
 const SUBTITLE_PRIME_WINDOW: f64 = 30.0;
@@ -187,7 +181,8 @@ pub struct Scheduler<D, A, V, AO, VO> {
     subs_visible: bool,
     audio_disabled: bool,
     sub_cursor: f64,
-    in_flight_seek: Option<InFlightSeek>,
+    /// The generation of a seek that has not shown its first frame yet.
+    in_flight_seek: Option<u64>,
 }
 
 impl<D, A, V, AO, VO> Scheduler<D, A, V, AO, VO>
@@ -269,18 +264,13 @@ where
             PresentOutcome::Discarded => self.stats.discarded += 1,
         }
         self.stats.last_presented_pts_ns = Some((pts * 1e9).round() as i64);
-        if self
-            .in_flight_seek
-            .is_some_and(|seek| pts >= seek.target - SEEK_FRAME_TOLERANCE)
-        {
-            self.complete_seek();
-        }
+        self.complete_seek();
         Ok(())
     }
 
     fn complete_seek(&mut self) {
-        if let Some(seek) = self.in_flight_seek.take() {
-            self.stats.seek_completed_generation = seek.generation;
+        if let Some(generation) = self.in_flight_seek.take() {
+            self.stats.seek_completed_generation = generation;
         }
     }
 
@@ -622,7 +612,7 @@ where
             }
         }
         self.stats.seeks_completed += 1;
-        self.in_flight_seek = Some(InFlightSeek { generation, target });
+        self.in_flight_seek = Some(generation);
         self.clock
             .seek_rebase(target, now + preroll_start.elapsed().as_secs_f64());
         let _ = self.machine.apply(Event::SeekDone);
@@ -646,7 +636,7 @@ where
         let chosen = self
             .pending_frames
             .iter()
-            .position(|frame| frame.pts > position + 0.001)
+            .position(|frame| frame.pts > position + SEEK_TIME_ROUNDING)
             .map(|index| index.saturating_sub(1))
             .unwrap_or_else(|| self.pending_frames.len().saturating_sub(1));
         let stale: Vec<DecodedFrame> = self.pending_frames.drain(..chosen).collect();
@@ -746,19 +736,21 @@ where
         Ok(())
     }
 
-    /// Queues the frames a seek to `target` can show and drops earlier ones. Returns whether any was queued.
+    /// Queues the frame a seek to `target` lands on and those after it. Returns whether a frame at or after the target
+    /// has arrived, because only then is the newest frame at or before it known.
     fn queue_from(&mut self, target: f64, frames: Vec<DecodedFrame>) -> bool {
-        let mut queued = false;
+        let mut reached = false;
         for frame in frames {
             self.video_cursor = self.video_cursor.max(frame.pts);
-            if frame.pts < target - SEEK_FRAME_TOLERANCE {
-                self.drop_late(frame);
-                continue;
+            reached |= frame.pts >= target - SEEK_TIME_ROUNDING;
+            if frame.pts <= target + SEEK_TIME_ROUNDING {
+                while let Some(earlier) = self.pending_frames.pop_front() {
+                    self.drop_late(earlier);
+                }
             }
-            queued = true;
             self.pending_frames.push_back(frame);
         }
-        queued
+        reached
     }
 
     fn feed_output(&mut self) -> bool {

@@ -1113,6 +1113,20 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_seek_shows_the_newest_frame_at_or_before_its_position() {
+        for (fps, target, shown) in [(25.0, 0.64, 0.64), (25.0, 0.65, 0.64), (50.0, 0.64, 0.64), (10.0, 0.55, 0.5), (25.0, 3.0, 1.96)] {
+            let mut h = Harness::new(FakeDemux::build(2.0, fps, 0.04, 1, false, false).with_keyframes(5.0), false);
+            h.sim.open();
+            h.step_checked(DT);
+            h.sim.send(Command::Pause(true));
+            h.sim.send(Command::Seek(target, SeekPrecision::Exact, 1));
+            h.step_checked(DT);
+            assert_eq!(h.stats().seek_completed_generation, 1);
+            assert_eq!(shown_after(&h, 1), [shown], "{fps} fps, seek to {target}");
+        }
+    }
+
+    #[test]
     fn seek_while_paused_stays_paused() {
         let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);
         h.run(
