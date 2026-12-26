@@ -59,3 +59,28 @@ common=(-c:v libx264 -g 5 -pix_fmt yuv420p -x264-params no-scenecut=1:info=0 -fl
 ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${common[@]}" -c:a aac -b:a 16k -timecode 01:00:00:00 time-code.mov
 ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${sound[@]}" -map 0 -map 1 -map 2 "${common[@]}" -c:a:0 ac3 -b:a:0 32k -c:a:1 aac -b:a:1 16k two-sounds.mkv
 ```
+
+Two have an AC-3 track that is three times as long as the rest, which Play leaves out:
+
+```sh
+long=(-fflags +bitexact -f lavfi -i testsrc2=s=32x32:r=10:d=2 -f lavfi -i sine=r=8000:d=2 -f lavfi -i sine=f=300:r=32000:d=6 -map 2 -map 0 -map 1 -c:a:0 ac3 -b:a:0 32k -b:a:1 8k -g 10 -flags:v +bitexact -flags:a +bitexact)
+ffmpeg "${long[@]}" -c:v libx264 -bf 0 -c:a:1 aac long-ac3.mp4
+ffmpeg "${long[@]}" -c:v mpeg4 -q:v 20 -c:a:1 libmp3lame long-ac3.avi
+```
+
+Three are for damage. Their tone rises all the time, so that a test can hear what time a sound is from:
+
+```sh
+chirp=(-fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=25:d=4 -f lavfi -i 'aevalsrc=0.4*sin(2*PI*(200+150*t)*t):s=16000:d=4' -g 25 -b:a 24k -flags:v +bitexact -flags:a +bitexact)
+ffmpeg "${chirp[@]}" -c:v libx264 -crf 35 -c:a aac chirp.mp4
+ffmpeg "${chirp[@]}" -c:v libx264 -crf 35 -c:a libmp3lame -cluster_time_limit 500 chirp.mkv
+ffmpeg "${chirp[@]}" -c:v mpeg4 -bf 2 -q:v 20 -c:a libmp3lame chirp.avi
+```
+
+`joined.mp3` is three MP3 files with their own rates and channels, one after the other, as `cat` joins them:
+
+```sh
+tone() { ffmpeg -fflags +bitexact -f lavfi -i "sine=f=$1:r=$2:d=1" -ac "$3" -c:a libmp3lame -b:a "$4" -id3v2_version "$5" -flags:a +bitexact -f mp3 "$6"; }
+tone 440 44100 2 48k 0 1.mp3; tone 880 22050 1 24k 0 2.mp3; tone 1320 48000 2 48k 4 3.mp3
+cat 1.mp3 2.mp3 3.mp3 > joined.mp3
+```

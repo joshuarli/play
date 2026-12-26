@@ -6,6 +6,8 @@ pub enum MediaError {
     Open(String),
     Unsupported(String),
     Format(String),
+    /// A part of the file that makes no sense. Reading goes on after it.
+    Damaged(String),
     Io(String),
     Seek(String),
     TooLarge(&'static str),
@@ -20,6 +22,7 @@ impl fmt::Display for MediaError {
             MediaError::Unsupported(message) => {
                 write!(formatter, "unsupported: {message}")
             }
+            MediaError::Damaged(message) => write!(formatter, "{message}"),
             MediaError::Format(message) => write!(formatter, "format: {message}"),
             MediaError::Io(message) => write!(formatter, "io: {message}"),
             MediaError::Seek(message) => write!(formatter, "seek: {message}"),

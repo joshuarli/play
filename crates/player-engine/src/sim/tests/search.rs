@@ -33,8 +33,9 @@ struct Session {
     keyframes: f64,
     reorder: bool,
     delay: usize,
-    video_fails_at: Option<usize>,
-    audio_fails_at: Option<usize>,
+    /// The packets that can't be decoded, by how many came before them.
+    video_damage: std::ops::Range<usize>,
+    audio_damage: std::ops::Range<usize>,
     subs: usize,
     /// Subtitle stream, start and end of each cue. Every cue has its own text.
     cues: Vec<(usize, f64, f64)>,
@@ -102,6 +103,13 @@ impl Session {
             acts.push((at, act));
         }
         acts.sort_by_key(|(at, _)| *at);
+        let damage = |random: &mut Random| {
+            if !random.one_in(12) {
+                return 0..0;
+            }
+            let start = 1 + random.below(60);
+            start..start + random.pick(&[1, 5, 40, 10_000])
+        };
         let cues = (0..random.below(8))
             .map(|_| {
                 let start = random.below((duration * 10.0) as usize) as f64 / 10.0;
@@ -119,8 +127,8 @@ impl Session {
             keyframes: random.pick(&[0.5, 1.0, 2.0]),
             reorder,
             delay: if reorder { 0 } else { random.pick(&[0, 0, 1, 5, 12]) },
-            video_fails_at: random.one_in(12).then(|| 1 + random.below(60)),
-            audio_fails_at: random.one_in(12).then(|| 1 + random.below(60)),
+            video_damage: damage(&mut random),
+            audio_damage: damage(&mut random),
             subs: random.below(3),
             acts,
             cues,
@@ -215,6 +223,8 @@ fn check(session: &Session) -> Result<(), String> {
         demux.script.iter().filter(|packet| packet.kind == StreamKind::Video).filter_map(|packet| packet.pts).collect();
     frames.sort_by(f64::total_cmp);
     let newest_at = |time: f64| frames.iter().copied().rfind(|pts| *pts <= time + ROUNDING);
+    // Which pictures there are is not known once some could not be decoded.
+    let is_whole = session.video_damage.is_empty();
     let landing = |target: f64, precision| match precision {
         SeekPrecision::Keyframe if !frames.is_empty() => demux.keyframe_at(session.keyframes, target),
         _ => target,
@@ -228,9 +238,9 @@ fn check(session: &Session) -> Result<(), String> {
     let storage = Rc::new(RefCell::new(FakeStorage::default()));
     let mut video = FakeVideoDecoder::new(session.reorder, storage.clone());
     video.delay = session.delay;
-    video.fail_at_send = session.video_fails_at;
+    video.failing_sends = session.video_damage.clone();
     let mut audio = FakeAudioDecoder::new(if session.audio > 0.0 { session.audio } else { 0.04 });
-    audio.fail_at_send = session.audio_fails_at;
+    audio.failing_sends = session.audio_damage.clone();
     let mut h = Harness {
         sim: Sim::new(demux, audio, video, FakeAudioOutput::new(), FakeVideoOutput::new(storage.clone())),
         now: 0.0,
@@ -328,7 +338,7 @@ fn check(session: &Session) -> Result<(), String> {
         let reads_on = target.is_some() && h.sim.demux().failed_seeks > failed_before;
         if h.storage.borrow().flushes > flushes || reads_on {
             let from = target.unwrap_or(position_before.min(position));
-            shown = Shown { from_delivery: delivered_before, from_frame: if reads_on { 0 } else { next_frame }, from_pts: newest_at(from).unwrap_or(from) };
+            shown = Shown { from_delivery: delivered_before, from_frame: if reads_on { 0 } else { next_frame }, from_pts: if is_whole { newest_at(from).unwrap_or(from) } else { f64::NEG_INFINITY } };
             joined = restarts > 1;
             if joined {
                 // The restarts before the last one may show a picture of their own.
@@ -344,10 +354,11 @@ fn check(session: &Session) -> Result<(), String> {
             return fail("frames were shown out of order");
         }
         if state == State::Error {
-            let expected = session.video_fails_at.is_some() || session.audio_fails_at.is_some();
-            return if expected { Ok(()) } else { fail(h.sim.failure().unwrap_or("error")) };
+            let nothing_decoded = h.sim.damage().is_some() && stats.decoded + stats.audio_chunks == 0;
+            return if nothing_decoded { Ok(()) } else { fail(h.sim.failure().unwrap_or("error")) };
         }
         if let Some(target) = sought
+            && is_whole
             && matches!(state, State::Paused { .. })
             && !frames.is_empty()
         {
@@ -362,7 +373,7 @@ fn check(session: &Session) -> Result<(), String> {
                 return fail("a paused seek did not complete");
             }
         }
-        if state == State::Playing && h.sim.stats().seek_completed_generation == generation && !delivered.is_empty() {
+        if is_whole && state == State::Playing && h.sim.stats().seek_completed_generation == generation && !delivered.is_empty() {
             let showing = delivered.last().map(|(pts, _)| *pts);
             // The step can come late by the longest wait.
             let due = newest_at(position - 0.06 * h.sim.speed());
@@ -400,6 +411,7 @@ fn check(session: &Session) -> Result<(), String> {
             let last = h.sim.video_output().delivered.last().map(|(pts, _)| *pts);
             if shown.from_pts <= frames.last().copied().unwrap_or(f64::NEG_INFINITY)
                 && !joined
+                && is_whole
                 && last != frames.last().copied()
             {
                 return fail("the last picture was not shown");

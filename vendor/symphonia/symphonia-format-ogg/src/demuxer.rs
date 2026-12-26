@@ -45,6 +45,10 @@ pub struct OggReader<'s> {
     phys_byte_range_start: u64,
     /// The position of the first byte of the next physical stream, if available.
     phys_byte_range_end: Option<u64>,
+    /// Pages were lost since the last packet. The next one follows a gap.
+    is_damaged: bool,
+    /// The end was reached before the last page of each stream.
+    is_cut_short: bool,
 }
 
 impl<'s> OggReader<'s> {
@@ -68,6 +72,8 @@ impl<'s> OggReader<'s> {
             pages,
             phys_byte_range_start: 0,
             phys_byte_range_end: None,
+            is_damaged: false,
+            is_cut_short: false,
         };
 
         ogg.start_new_physical_stream()?;
@@ -83,6 +89,7 @@ impl<'s> OggReader<'s> {
                 Err(Error::IoError(e)) => return Err(Error::from(e)),
                 Err(e) => {
                     warn!("{e}");
+                    self.is_damaged = true;
                 }
             }
         }
@@ -98,6 +105,7 @@ impl<'s> OggReader<'s> {
         if let Some(stream) = self.streams.get_mut(&page.header.serial) {
             // TODO: Process side data.
             let _side_data = stream.read_page(&page)?;
+            self.is_damaged |= stream.take_gap();
         }
         else {
             // If there is no associated logical stream with this page, then this is a
@@ -144,15 +152,18 @@ impl<'s> OggReader<'s> {
             }
 
             match self.read_page() {
+                // The next call goes on after the damage.
+                Ok(_) if std::mem::take(&mut self.is_damaged) => return decode_error("ogg: damaged or missing page"),
                 Ok(_) => (),
                 Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
                     // Check that all logical streams have read their last page.
-                    if self.have_all_streams_read_last_page() {
+                    if self.have_all_streams_read_last_page() || self.is_cut_short {
                         // All streams read their last page. End of stream has been reached.
                         return Ok(None);
                     }
 
-                    // A stream did not reach its last page. Consider this an unexpected EOF.
+                    // A stream did not reach its last page. Consider this an unexpected EOF, once.
+                    self.is_cut_short = true;
                     return Err(Error::IoError(err));
                 }
                 Err(err) => return Err(err),
@@ -249,6 +260,9 @@ impl<'s> OggReader<'s> {
 
             // Reset all logical bitstreams since the physical stream will be reading from a new
             // location now.
+            self.is_damaged = false;
+            self.is_cut_short = false;
+
             for (&s, stream) in self.streams.iter_mut() {
                 stream.reset();
 
@@ -344,7 +358,7 @@ impl<'s> OggReader<'s> {
             }
 
             // Read the next page.
-            self.pages.try_next_page(&mut self.reader)?;
+            self.pages.next_page(&mut self.reader)?;
         }
 
         // Each logical stream may contain additional header packets after the identification packet
@@ -383,7 +397,7 @@ impl<'s> OggReader<'s> {
             // the end of the current page.
             byte_range_start = self.reader.pos();
 
-            self.pages.try_next_page(&mut self.reader)?;
+            self.pages.next_page(&mut self.reader)?;
         }
 
         // Probe the logical streams for their start and end pages.
@@ -406,7 +420,8 @@ impl<'s> OggReader<'s> {
                     &mut streams,
                     byte_range_start,
                     total_len,
-                )?;
+                )?
+                .or(Some(total_len));
             }
         }
 

@@ -267,6 +267,9 @@ pub trait EbmlElement<S: EbmlSchema>: Sized {
     fn read<R: ReadEbml>(it: &mut EbmlIterator<R, S>, hdr: &EbmlElementHeader<S>) -> Result<Self>;
 }
 
+/// The number of bytes that a scan looks at.
+pub(crate) const SCAN_LEN: usize = 16;
+
 /// Saved EBML iterator state.
 pub(crate) struct EbmlIteratorState<S: EbmlSchema> {
     stack: Vec<EbmlElementHeader<S>>,
@@ -451,6 +454,34 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         // element.
         self.current = None;
         Ok(())
+    }
+
+    /// Find the next place, before `end` if it is given, where `accept` takes the bytes that follow.
+    pub(crate) fn scan(
+        &mut self,
+        end: Option<u64>,
+        mut accept: impl FnMut(u64, &[u8; SCAN_LEN]) -> bool,
+    ) -> Result<Option<u64>> {
+        self.current = None;
+        let mut bytes = 0u128;
+
+        for count in 1.. {
+            if end.is_some_and(|end| self.reader.pos() >= end) {
+                break;
+            }
+            match self.reader.read_byte() {
+                Ok(byte) => bytes = (bytes << 8) | u128::from(byte),
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(err) => return Err(err.into()),
+            }
+
+            let pos = self.reader.pos() - SCAN_LEN as u64;
+            if count >= SCAN_LEN && accept(pos, &bytes.to_be_bytes()) {
+                return Ok(Some(pos));
+            }
+        }
+
+        Ok(None)
     }
 
     /// Read the next master element.

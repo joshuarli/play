@@ -1,4 +1,5 @@
 mod error;
+mod keyframe;
 mod session;
 #[allow(dead_code)]
 mod sys;
@@ -7,6 +8,7 @@ pub mod video;
 mod vt;
 
 pub use error::MediaError;
+pub use keyframe::KeyPictures;
 pub use session::{Attachment, ChapterInfo, MediaSession, Packet, StreamInfo, StreamKind};
 pub use video::{
     HwRequest, PumpResult, VideoFrame, VideoGeometry, VideoSession, AVCOL_RANGE_JPEG, AVCOL_RANGE_MPEG,

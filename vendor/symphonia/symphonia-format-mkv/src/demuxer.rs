@@ -10,7 +10,7 @@ use std::convert::TryFrom;
 use std::num::NonZero;
 
 use symphonia_core::codecs::CodecParameters;
-use symphonia_core::errors::{Error, Result, SeekErrorKind, seek_error, unsupported_error};
+use symphonia_core::errors::{Error, Result, SeekErrorKind, decode_error, seek_error, unsupported_error};
 use symphonia_core::formats::prelude::*;
 use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
 use symphonia_core::formats::well_known::FORMAT_ID_MKV;
@@ -22,7 +22,9 @@ use symphonia_core::units::TimeBase;
 use log::{info, warn};
 
 use crate::codecs::make_track_codec_params;
-use crate::ebml::{EbmlElementInfo, EbmlError, EbmlIterator, EbmlSchema, ReadEbml};
+use crate::ebml::{
+    EbmlElementInfo, EbmlError, EbmlIterator, EbmlSchema, ReadEbml, SCAN_LEN, read_unsigned_vint,
+};
 use crate::lacing::{BlockHeader, Frame, calculate_block_pts, extract_frames};
 use crate::schema::{MkvElement, MkvSchema};
 use crate::segment::{
@@ -30,6 +32,8 @@ use crate::segment::{
     EbmlHeaderElement, InfoElement, MatroskaTicks, NonZeroMatroskaTicks, SeekHeadElement,
     SegmentTicks, SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement,
 };
+
+const CLUSTER_ID: [u8; 4] = [0x1f, 0x43, 0xb6, 0x75];
 
 const MKV_FORMAT_INFO: FormatInfo =
     FormatInfo { format: FORMAT_ID_MKV, short_name: "matroska", long_name: "Matroska / WebM" };
@@ -66,6 +70,10 @@ pub struct MkvReader<'s> {
     first_cluster: u64,
     /// The clusters found so far by walking the file, in order. Only used without cues.
     walked: Vec<WalkedCluster>,
+    /// Where the data stopped making sense. Reading goes on at the next cluster after it.
+    damaged_at: Option<u64>,
+    /// Where damage hid what comes first, until the reader has said so.
+    damaged_start: Option<u64>,
 }
 
 /// A cluster found by walking the file.
@@ -134,30 +142,50 @@ impl<'s> MkvReader<'s> {
         let mut attachments = None;
         let mut chapters = None;
 
-        while let Ok(Some(header)) = it.next_header() {
-            match header.element_type() {
+        // Where the first damage is, if there is any before the first cluster.
+        let mut damaged_at = None;
+
+        loop {
+            let start = it.current().and_then(|current| current.end()).unwrap_or(it.pos());
+            let header = match it.next_header() {
+                Ok(Some(header)) => *header,
+                Ok(None) => break,
+                Err(_) => {
+                    damaged_at.get_or_insert(start);
+                    break;
+                }
+            };
+
+            let is_read = match header.element_type() {
                 MkvElement::SeekHead => {
-                    let seek_head = it.read_master_element::<SeekHeadElement>()?;
-                    for element in seek_head.seeks.into_vec() {
+                    let seek_head = it.read_master_element::<SeekHeadElement>();
+                    for element in seek_head.iter().flat_map(|seek_head| seek_head.seeks.iter()) {
                         let element_type = match it.schema().get_element_info(element.id as u32) {
                             Some(info) => info.element_type(),
                             None => continue,
                         };
                         seek_positions.push((element_type, element.position));
                     }
+                    seek_head.is_ok()
                 }
                 MkvElement::Tracks => {
                     segment_tracks = Some(it.read_master_element::<TracksElement>()?);
+                    true
                 }
                 MkvElement::Info => {
                     info = Some(it.read_master_element::<InfoElement>()?);
+                    true
                 }
                 MkvElement::Cues => {
-                    cues = Some(it.read_master_element::<CuesElement>()?);
+                    cues = it.read_master_element::<CuesElement>().ok();
+                    cues.is_some()
                 }
                 MkvElement::Tags => {
                     // Multiple tags element per segment allowed.
-                    tags.push(it.read_master_element::<TagsElement>()?);
+                    let read = it.read_master_element::<TagsElement>();
+                    let is_read = read.is_ok();
+                    tags.extend(read);
+                    is_read
                 }
                 MkvElement::Cluster => {
                     // Set state for current cluster for the first call of `next_element`.
@@ -173,18 +201,33 @@ impl<'s> MkvReader<'s> {
                     if attachments.is_some() {
                         log::warn!("unexpected attachments element");
                     }
-                    attachments = Some(it.read_master_element::<AttachmentsElement>()?);
+                    attachments = it.read_master_element::<AttachmentsElement>().ok();
+                    attachments.is_some()
                 }
                 MkvElement::Chapters => {
                     // Only one chapters element per segment is expected.
                     if chapters.is_some() {
                         log::warn!("unexpected chapters element");
                     }
-                    chapters = Some(it.read_master_element::<ChaptersElement>()?);
+                    chapters = it.read_master_element::<ChaptersElement>().ok();
+                    chapters.is_some()
                 }
                 other => {
                     log::debug!("top-level scan ignored element {other:?}");
+                    // It can be a cluster that was one, with a length that is no longer right.
+                    other != MkvElement::Unknown
                 }
+            };
+
+            if !is_read {
+                damaged_at.get_or_insert(header.pos());
+
+                // The file can be played without this element.
+                let Some(end) = header.end() else {
+                    break;
+                };
+                it.pop_elements_upto(MkvElement::Segment)?;
+                it.seek_to_child(end - segment_pos)?;
             }
         }
 
@@ -200,11 +243,13 @@ impl<'s> MkvReader<'s> {
                 it.pop_elements_upto(MkvElement::Segment)?;
 
                 // Seek the iterator to the child element.
-                it.seek_to_child(pos)?;
+                if it.seek_to_child(pos).is_err() {
+                    continue;
+                }
 
                 // Resume iteration.
-                let element_type = match it.next_header()? {
-                    Some(header) => header.element_type(),
+                let element_type = match it.next_header() {
+                    Ok(Some(header)) => header.element_type(),
                     _ => continue,
                 };
 
@@ -220,24 +265,25 @@ impl<'s> MkvReader<'s> {
                     }
                     MkvElement::Tags => {
                         // Multiple tags element per segment allowed.
-                        tags.push(it.read_master_element::<TagsElement>()?);
+                        tags.extend(it.read_master_element::<TagsElement>());
                     }
                     MkvElement::Cues => {
-                        cues = Some(it.read_master_element::<CuesElement>()?);
+                        cues = it.read_master_element::<CuesElement>().ok().or(cues);
                     }
                     MkvElement::Attachments => {
                         // Only one attachments element per segment is expected.
                         if attachments.is_some() {
                             log::warn!("unexpected attachments element after meta seek");
                         }
-                        attachments = Some(it.read_master_element::<AttachmentsElement>()?);
+                        attachments =
+                            it.read_master_element::<AttachmentsElement>().ok().or(attachments);
                     }
                     MkvElement::Chapters => {
                         // Only one chapters element per segment is expected.
                         if chapters.is_some() {
                             log::warn!("unexpected chapters element after meta seek");
                         }
-                        chapters = Some(it.read_master_element::<ChaptersElement>()?)
+                        chapters = it.read_master_element::<ChaptersElement>().ok().or(chapters)
                     }
                     _ => (),
                 }
@@ -253,12 +299,18 @@ impl<'s> MkvReader<'s> {
         let first_cluster = current_cluster.as_ref().map(|cluster| cluster.start).unwrap_or(0);
 
         if is_seekable {
+            it.pop_elements_upto(MkvElement::Segment)?;
             it.seek_to_child(first_cluster)?;
-            let _ = it.next_header()?;
         }
 
-        // Descend into the cluster.
-        it.push_element()?;
+        if current_cluster.is_some() {
+            if is_seekable {
+                let _ = it.next_header()?;
+            }
+
+            // Descend into the cluster.
+            it.push_element()?;
+        }
 
         let info = info.ok_or(Error::DecodeError("mkv: missing Info element"))?;
 
@@ -377,7 +429,7 @@ impl<'s> MkvReader<'s> {
             media_info.with_duration(Duration::new(duration.get().round() as u64));
         }
 
-        Ok(Self {
+        let mut reader = Self {
             iter: it,
             media_info,
             tracks,
@@ -390,7 +442,35 @@ impl<'s> MkvReader<'s> {
             frames: VecDeque::new(),
             first_cluster,
             walked: Vec::new(),
-        })
+            damaged_at: None,
+            damaged_start: None,
+        };
+
+        if let Some(pos) = damaged_at.filter(|_| is_seekable) {
+            reader.go_past_damaged_start(pos)?;
+        }
+
+        Ok(reader)
+    }
+
+    /// Look for a cluster that comes before the one that was found first, because the damage at
+    /// `pos` hid it.
+    fn go_past_damaged_start(&mut self, pos: u64) -> Result<()> {
+        let known = self.current_cluster.take().map(|cluster| cluster.start);
+
+        if self.find_cluster(pos)? {
+            let segment_pos = self.iter.parent().map_or(0, |segment| segment.data_pos());
+            let found = self.iter.pos() - segment_pos;
+
+            if known == Some(found) {
+                return self.enter_cluster(found, None);
+            }
+
+            self.first_cluster = found;
+        }
+
+        self.damaged_start = Some(pos);
+        Ok(())
     }
 
     fn seek_track_by_ts_forward(&mut self, track_id: u32, ts: Timestamp) -> Result<SeekedTo> {
@@ -432,6 +512,8 @@ impl<'s> MkvReader<'s> {
         let iter_state = self.iter.save_state();
         let cluster_state = self.current_cluster;
         let frames = std::mem::take(&mut self.frames);
+        let damaged_at = self.damaged_at.take();
+        let damaged_start = self.damaged_start.take();
 
         match self.seek_track_by_ts(mode, id, tb, ts) {
             Err(err) => {
@@ -439,6 +521,8 @@ impl<'s> MkvReader<'s> {
                 self.iter.restore_state(iter_state)?;
                 self.current_cluster = cluster_state;
                 self.frames = frames;
+                self.damaged_at = damaged_at;
+                self.damaged_start = damaged_start;
                 Err(err)
             }
             value => value,
@@ -539,8 +623,7 @@ impl<'s> MkvReader<'s> {
 
     /// Find clusters from the last known one on, until one starts after `ts` or there are no more.
     ///
-    /// Every step moves on in the file, so this ends at the end of the file at the latest. Damage
-    /// ends it too, since playback can't go past it either.
+    /// Every step moves on in the file, so this ends at the end of the file at the latest.
     fn walk_clusters(&mut self, id: u32, ts: Timestamp) -> Result<()> {
         let is_past = |reader: &Self, timestamp| reader.block_ts(id, timestamp, 0.into()).is_none_or(|start| start > ts);
 
@@ -552,10 +635,23 @@ impl<'s> MkvReader<'s> {
         let segment_pos = self.iter.parent().map_or(0, |segment| segment.data_pos());
         self.iter.seek_to_child(self.walked.last().map_or(self.first_cluster, |last| last.pos))?;
 
-        while let Ok(Some(header)) = self.iter.next_header() {
-            if header.element_type() != MkvElement::Cluster {
-                continue;
-            }
+        loop {
+            let start = self.next_pos();
+            let header = match self.iter.next_header() {
+                Ok(header) => header.copied(),
+                Err(_) => None,
+            };
+            let header = match header {
+                Some(header) if header.element_type() == MkvElement::Cluster => header,
+                Some(header) if header.element_type() != MkvElement::Unknown => continue,
+                None if self.is_at_parent_end(start) => break,
+                // Go around the damage, as playback does. The length of an unknown element can't be
+                // trusted.
+                _ => match self.find_cluster(start) {
+                    Ok(true) => continue,
+                    _ => break,
+                },
+            };
 
             let pos = header.pos() - segment_pos;
             let has_end = header.end().is_some();
@@ -584,6 +680,7 @@ impl<'s> MkvReader<'s> {
                 }
             };
 
+            let end = self.next_pos();
             self.iter.pop_element()?;
 
             if let Some(timestamp) = timestamp {
@@ -597,12 +694,158 @@ impl<'s> MkvReader<'s> {
                 }
             }
 
-            if !is_whole {
+            if !is_whole && !self.find_cluster(end).unwrap_or(false) {
                 break;
             }
         }
 
         Ok(())
+    }
+
+    /// Pass over an element of an unknown kind. If a block or cluster starts before its end, then it is
+    /// no element but damage.
+    fn pass_unknown(&mut self, pos: u64, end: Option<u64>) -> Result<bool> {
+        let Some(parent) = self.iter.parent().map(|parent| (parent.element_type(), parent.data_pos()))
+        else {
+            return Ok(true);
+        };
+        let cluster = self.current_cluster;
+
+        let is_found = match parent.0 {
+            MkvElement::Cluster => self.find_block(pos)?,
+            MkvElement::Segment => self.find_cluster(pos)?,
+            _ => return Ok(true),
+        };
+        let is_hidden = is_found && end.is_none_or(|end| self.iter.pos() < end);
+        self.current_cluster = cluster;
+
+        match end {
+            Some(end) if !is_hidden => {
+                self.iter.seek_to_child(end - parent.1)?;
+                Ok(true)
+            }
+            None if !is_found && parent.0 == MkvElement::Segment => Ok(false),
+            _ => decode_error("mkv: element of an unknown kind"),
+        }
+    }
+
+    /// The position of the next element at the current level.
+    fn next_pos(&self) -> u64 {
+        self.iter.current().and_then(|current| current.end()).unwrap_or(self.iter.pos())
+    }
+
+    /// Returns `true` if the parent ends at `pos`. If its last element is said to be longer than the
+    /// parent, there may be more to read after `pos`.
+    fn is_at_parent_end(&self, pos: u64) -> bool {
+        self.iter.parent().and_then(|parent| parent.end()).is_none_or(|end| end.saturating_sub(pos) < 2)
+    }
+
+    /// Find the next cluster at or after `pos`, so that the next element is that cluster. Returns
+    /// `false` if there is none.
+    ///
+    /// The four bytes of a cluster's ID can be in a frame too, so the cluster must also start with
+    /// its timestamp.
+    fn find_cluster(&mut self, pos: u64) -> Result<bool> {
+        self.iter.pop_elements_upto(MkvElement::Segment)?;
+        self.current_cluster = None;
+
+        let Some(segment) = self.iter.parent() else {
+            return Ok(false);
+        };
+        let (segment_pos, segment_end) = (segment.data_pos(), segment.end());
+        let mut from = pos.max(segment_pos);
+
+        loop {
+            if segment_end.is_some_and(|end| from >= end) {
+                return Ok(false);
+            }
+
+            self.iter.seek_to_child(from - segment_pos)?;
+            let Some(found) = self.iter.scan(segment_end, |_, bytes| bytes.starts_with(&CLUSTER_ID))? else {
+                return Ok(false);
+            };
+            self.iter.seek_to_child(found - segment_pos)?;
+
+            if self.starts_with_timestamp() {
+                self.iter.pop_elements_upto(MkvElement::Segment)?;
+                self.iter.seek_to_child(found - segment_pos)?;
+                return Ok(true);
+            }
+
+            self.iter.pop_elements_upto(MkvElement::Segment)?;
+            from = found + 1;
+        }
+    }
+
+    /// Find the next block of the current cluster after `pos`, so that the next element is that
+    /// block. Returns `false` if there is none.
+    ///
+    /// Any bytes can look like a block, so another block or the end of the cluster must follow it.
+    fn find_block(&mut self, pos: u64) -> Result<bool> {
+        if self.current_cluster.is_none_or(|cluster| cluster.timestamp.is_none())
+            || self.iter.pop_elements_upto(MkvElement::Cluster).is_err()
+        {
+            return Ok(false);
+        }
+        let Some(cluster) = self.iter.parent() else {
+            return Ok(false);
+        };
+        let (cluster_pos, cluster_end) = (cluster.data_pos(), cluster.end());
+        let mut from = pos.max(cluster_pos) + 1;
+
+        loop {
+            if cluster_end.is_some_and(|end| from >= end) {
+                return Ok(false);
+            }
+
+            self.iter.seek_to_child(from - cluster_pos)?;
+            let tracks = &self.track_states;
+            let is_block = |pos: u64, bytes: &[u8; SCAN_LEN]| {
+                let size = block_size(bytes, tracks)?;
+                let end = pos.checked_add(size)?;
+                cluster_end.is_none_or(|cluster_end| end <= cluster_end).then_some(end)
+            };
+
+            let mut end = None;
+            let found = self.iter.scan(cluster_end, |pos, bytes| {
+                end = is_block(pos, bytes);
+                end.is_some() || bytes.starts_with(&CLUSTER_ID)
+            })?;
+            let (Some(found), Some(end)) = (found, end) else {
+                return Ok(false);
+            };
+
+            let is_last = cluster_end == Some(end);
+            self.iter.seek_to_child(end - cluster_pos)?;
+            let next_end = end.saturating_add(SCAN_LEN as u64);
+            if is_last || self.iter.scan(Some(next_end), |pos, bytes| is_block(pos, bytes).is_some())?.is_some() {
+                self.iter.seek_to_child(found - cluster_pos)?;
+                return Ok(true);
+            }
+            from = found + 1;
+        }
+    }
+
+    /// Returns `true` if the next element is a cluster that has its timestamp before any block.
+    fn starts_with_timestamp(&mut self) -> bool {
+        if !matches!(self.iter.next_header(), Ok(Some(it)) if it.element_type() == MkvElement::Cluster)
+            || self.iter.push_element().is_err()
+        {
+            return false;
+        }
+
+        // A checksum and padding can come first.
+        for _ in 0..3 {
+            match self.iter.next_header() {
+                Ok(Some(child)) if child.element_type() == MkvElement::Timestamp => {
+                    return self.iter.read_u64().is_ok();
+                }
+                Ok(Some(_)) => (),
+                _ => return false,
+            }
+        }
+
+        false
     }
 
     /// Find the last keyframe of a track at or before `ts` in a walked cluster.
@@ -689,6 +932,8 @@ impl<'s> MkvReader<'s> {
     }
 
     fn next_element(&mut self) -> Result<bool> {
+        let start = self.next_pos();
+
         match self.iter.next_header()? {
             None => {
                 // The EBML iterator has consumed all child elements at the current level of the
@@ -697,6 +942,9 @@ impl<'s> MkvReader<'s> {
                     None => {
                         // The parent is the document. The media has ended.
                         return Ok(false);
+                    }
+                    Some(parent) if parent.end().is_some() && !self.is_at_parent_end(start) => {
+                        return decode_error("mkv: element is longer than its parent");
                     }
                     Some(parent) if parent.element_type() == MkvElement::Cluster => {
                         // The parent was a cluster element. Reset the cluster state.
@@ -710,6 +958,10 @@ impl<'s> MkvReader<'s> {
             }
             Some(child) => {
                 match child.element_type() {
+                    MkvElement::Unknown => {
+                        let (pos, end) = (child.pos(), child.end());
+                        return self.pass_unknown(pos, end);
+                    }
                     // Cluster element.
                     MkvElement::Cluster => {
                         self.current_cluster =
@@ -761,8 +1013,7 @@ impl<'s> MkvReader<'s> {
                             &self.track_states,
                             &mut self.frames,
                         )? {
-                            warn!("pts for block is too large");
-                            return Ok(false);
+                            return decode_error("mkv: pts for block is too large");
                         }
                     }
                     // All other elements.
@@ -870,9 +1121,34 @@ impl FormatReader for MkvReader<'_> {
                 )));
             }
 
-            if !self.next_element()? {
-                // Reached the end of stream.
+            if let Some(pos) = self.damaged_start.take() {
+                self.damaged_at = Some(pos);
+                return decode_error("mkv: damaged before the first cluster");
+            }
+
+            if let Some(pos) = self.damaged_at.take()
+                && !self.find_block(pos)?
+                && !self.find_cluster(pos)?
+            {
                 return Ok(None);
+            }
+
+            let start = self.next_pos();
+
+            match self.next_element() {
+                Ok(true) => (),
+                // Reached the end of stream.
+                Ok(false) => return Ok(None),
+                Err(err) => {
+                    // The next call goes on after the damage.
+                    let is_damage = match &err {
+                        Error::DecodeError(_) => true,
+                        Error::IoError(err) => err.kind() == std::io::ErrorKind::UnexpectedEof,
+                        _ => false,
+                    };
+                    self.damaged_at = is_damage.then_some(start);
+                    return Err(err);
+                }
             }
         }
     }
@@ -883,6 +1159,29 @@ impl FormatReader for MkvReader<'_> {
     {
         self.iter.into_inner()
     }
+}
+
+/// Get the size of the element that `bytes` start with, if it looks like a block of one of `tracks`.
+fn block_size(bytes: &[u8; SCAN_LEN], tracks: &HashMap<u32, TrackState>) -> Option<u64> {
+    const SIMPLE_BLOCK: u8 = 0xa3;
+    const BLOCK_GROUP: u8 = 0xa0;
+    const BLOCK: u8 = 0xa1;
+
+    let mut reader = BufReader::new(bytes);
+    let id = reader.read_byte().ok()?;
+    if id != SIMPLE_BLOCK && id != BLOCK_GROUP {
+        return None;
+    }
+
+    let data_size = read_unsigned_vint(&mut reader).ok()?;
+    let size = data_size.checked_add(reader.pos())?;
+    if id == BLOCK_GROUP && reader.read_byte().ok()? != BLOCK {
+        return None;
+    }
+    let block_size = if id == BLOCK_GROUP { read_unsigned_vint(&mut reader).ok()? } else { data_size };
+    let track_num = u32::try_from(read_unsigned_vint(&mut reader).ok()?).ok()?;
+
+    (block_size >= 4 && block_size <= data_size && tracks.contains_key(&track_num)).then_some(size)
 }
 
 /// Find the last cue point of a track at or before `ts`.

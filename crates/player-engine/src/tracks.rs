@@ -7,31 +7,51 @@ use player_media::{HwRequest, MediaSession, StreamInfo, StreamKind};
 pub struct Tracks {
     /// The tracks that can be played, and those that hold neither sound nor picture.
     pub streams: Vec<StreamInfo>,
-    /// The names of the sound and picture tracks, and those of an unknown kind, that can't.
+    /// The names of the sound and picture tracks, and those of an unknown kind, that can't. If a track's codec is
+    /// known, its decoder's error is there too.
     pub left_out: Vec<String>,
 }
 
-/// Fails if tracks were left out and no sound or picture is left to play.
-pub fn readable(session: &MediaSession) -> Result<Tracks, String> {
+/// Also has the session ignore the tracks that are left out. Fails if there are any and no sound or picture is left to
+/// play.
+pub fn readable(session: &mut MediaSession) -> Result<Tracks, String> {
     let mut streams = session.streams();
-    streams.retain(|stream| match stream.kind {
-        StreamKind::Audio => {
-            stream.sample_rate > 0 && PacketDecoder::open(stream, stream.sample_rate as u32).is_ok()
+    let mut errors = Vec::new();
+    streams.retain(|stream| {
+        let opened = match stream.kind {
+            StreamKind::Audio if stream.sample_rate <= 0 => Err("no sample rate".to_owned()),
+            StreamKind::Audio => PacketDecoder::open(stream, stream.sample_rate as u32).map(drop),
+            // This opens with any settings, and starting its threads takes some milliseconds.
+            StreamKind::Video if stream.codec_name == "av1" => Ok(()),
+            // The hardware decoders are for codecs that have a software decoder too.
+            StreamKind::Video if !stream.attached => EngineVideo::open(session, stream.index, HwRequest::None).map(drop),
+            _ => Ok(()),
+        };
+        if let Err(error) = &opened && !stream.codec_name.starts_with("unknown") {
+            errors.push((stream.index, error.clone()));
         }
-        // The hardware decoders are for codecs that have a software decoder too.
-        StreamKind::Video => stream.attached || EngineVideo::open(session, stream.index, HwRequest::None).is_ok(),
-        _ => true,
+        opened.is_ok()
     });
-    let left_out: Vec<String> = (0..session.track_count())
+    let left_out: Vec<usize> = (0..session.track_count())
         .filter(|index| !streams.iter().any(|stream| stream.index == *index))
-        .map(|index| session.track_name(index))
+        .collect();
+    let names: Vec<String> = left_out
+        .iter()
+        .map(|index| {
+            let name = session.track_name(*index);
+            match errors.iter().find(|(of, _)| of == index) {
+                Some((_, error)) => format!("{name}: {error}"),
+                None => name,
+            }
+        })
         .collect();
     let is_playable =
         |stream: &StreamInfo| stream.kind == StreamKind::Audio || stream.kind == StreamKind::Video && !stream.attached;
-    if !left_out.is_empty() && !streams.iter().any(is_playable) {
-        return Err(format!("cannot read {}", left_out.join(", ")));
+    if !names.is_empty() && !streams.iter().any(is_playable) {
+        return Err(format!("cannot read {}", names.join(", ")));
     }
-    Ok(Tracks { streams, left_out })
+    session.leave_out(left_out);
+    Ok(Tracks { streams, left_out: names })
 }
 
 #[cfg(test)]
@@ -56,9 +76,9 @@ mod tests {
         let name = format!("play-tracks-{}-{:?}", std::process::id(), std::thread::current().id());
         let copy = std::env::temp_dir().join(name);
         std::fs::write(&copy, bytes).unwrap();
-        let session = MediaSession::open(&copy).map_err(|error| error.to_string());
+        let mut session = MediaSession::open(&copy).map_err(|error| error.to_string());
         std::fs::remove_file(&copy).unwrap();
-        readable(&session?)
+        readable(session.as_mut().map_err(|error| error.clone())?)
     }
 
     fn indexes(tracks: &Tracks) -> Vec<usize> {
@@ -100,5 +120,34 @@ mod tests {
         // The tag of MP3 in the sound's format, which its number of channels and its rate follow.
         let picture = read_with(film, &[(b"strf\x1e\0\0\0\x55\0", b"strf\x1e\0\0\0\0\x20")]).unwrap();
         assert_eq!((indexes(&picture), picture.left_out.len()), (vec![0], 1));
+    }
+
+    #[test]
+    fn a_track_with_damaged_settings_is_left_out_with_the_reason() {
+        let tracks = read_with(TWO_SOUNDS, &[(b"\x85\x11\x88V\xe5\0", b"\x85\xff\xff\xff\xff\xff")]).unwrap();
+        assert_eq!(indexes(&tracks), [0]);
+        assert!(tracks.left_out[1].starts_with("track 3 (A_AAC): "), "{:?}", tracks.left_out);
+    }
+
+    #[test]
+    fn tracks_that_are_left_out_change_neither_the_length_nor_a_seek() {
+        for name in ["long-ac3.mp4", "long-ac3.avi"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../player-media/tests/fixtures").join(name);
+            let mut session = MediaSession::open(path).unwrap();
+            assert!(session.duration_seconds().unwrap() > 5.9, "{name}");
+            let tracks = readable(&mut session).unwrap();
+            assert_eq!((indexes(&tracks), tracks.left_out.len()), (vec![1, 2], 1), "{name}");
+            let length = session.duration_seconds().unwrap();
+            assert!((2.0..2.3).contains(&length), "{name}: {length}");
+
+            session.seek_seconds(1.9).unwrap();
+            let picture = loop {
+                let packet = session.read_packet().unwrap();
+                if packet.stream_index == 1 {
+                    break packet.pts_seconds.unwrap();
+                }
+            };
+            assert!((1.0..=1.9).contains(&picture), "{name}: {picture}");
+        }
     }
 }

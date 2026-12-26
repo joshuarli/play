@@ -23,6 +23,8 @@ mod tests {
         selected: usize,
         reads: usize,
         fail_at_read: Option<usize>,
+        /// The reads that find damage in place of a packet.
+        damaged_reads: std::ops::Range<usize>,
         keyframe_interval: Option<f64>,
         /// Which seeks fail, over and over. None if it is empty.
         failing_seeks: Vec<bool>,
@@ -128,6 +130,7 @@ mod tests {
                 selected: 0,
                 reads: 0,
                 fail_at_read: None,
+                damaged_reads: 0..0,
                 keyframe_interval: None,
                 failing_seeks: Vec::new(),
                 seeks: 0,
@@ -149,6 +152,10 @@ mod tests {
             self.reads += 1;
             if self.fail_at_read == Some(self.reads) {
                 return DemuxEvent::Error("demux lost".to_string());
+            }
+            if self.damaged_reads.contains(&self.reads) {
+                self.cursor += 1;
+                return DemuxEvent::Damaged("damaged packet".to_string());
             }
             match self.script.get(self.cursor) {
                 Some(packet) => {
@@ -215,7 +222,7 @@ mod tests {
     struct FakeAudioDecoder {
         pending: VecDeque<AudioChunk>,
         sends: usize,
-        fail_at_send: Option<usize>,
+        failing_sends: std::ops::Range<usize>,
         chunk_seconds: f64,
         reject_reconfigure: bool,
     }
@@ -225,7 +232,7 @@ mod tests {
             FakeAudioDecoder {
                 pending: VecDeque::new(),
                 sends: 0,
-                fail_at_send: None,
+                failing_sends: 0..0,
                 chunk_seconds,
                 reject_reconfigure: false,
             }
@@ -235,7 +242,7 @@ mod tests {
     impl AudioDecoder for FakeAudioDecoder {
         fn send(&mut self, packet: Packet) -> Result<(), String> {
             self.sends += 1;
-            if self.fail_at_send == Some(self.sends) {
+            if self.failing_sends.contains(&self.sends) {
                 return Err("audio decode failed".to_string());
             }
             let pts = packet.pts.expect("scheduler stamps timestamps");
@@ -341,7 +348,7 @@ mod tests {
         reorder: bool,
         max_seen: f64,
         sends: usize,
-        fail_at_send: Option<usize>,
+        failing_sends: std::ops::Range<usize>,
         delay: usize,
         finishes: usize,
     }
@@ -356,7 +363,7 @@ mod tests {
                 reorder,
                 max_seen: f64::NEG_INFINITY,
                 sends: 0,
-                fail_at_send: None,
+                failing_sends: 0..0,
                 delay: 0,
                 finishes: 0,
             }
@@ -388,7 +395,7 @@ mod tests {
     impl VideoDecoder for FakeVideoDecoder {
         fn send(&mut self, packet: Packet) -> Result<(), String> {
             self.sends += 1;
-            if self.fail_at_send == Some(self.sends) {
+            if self.failing_sends.contains(&self.sends) {
                 return Err("video decode failed".to_string());
             }
             let pts = packet.pts.expect("scheduler stamps timestamps");
@@ -1800,13 +1807,58 @@ mod tests {
     }
 
     #[test]
-    fn decode_failure_mid_playback_reaches_error() {
+    fn what_cannot_be_decoded_is_left_out_and_the_rest_stays_in_time() {
+        for (audio, video, read) in [(0..0, 10..15, 0..0), (10..15, 0..0, 0..0), (0..0, 0..0, 20..30), (1..6, 1..11, 1..4)] {
+            let mut demux = FakeDemux::av(2.0, 25.0, 0.04);
+            demux.damaged_reads = read.clone();
+            let mut h = Harness::new(demux, false);
+            h.sim.enable_video_preroll();
+            h.sim.test_handles().1.failing_sends = audio.clone();
+            h.sim.test_handles().2.failing_sends = video.clone();
+            h.run(600, DT, &[]);
+            let case = format!("audio {audio:?}, video {video:?}, read {read:?}");
+            assert_eq!(h.sim.state(), State::Ended, "{case}");
+            let stats = h.stats();
+            let left_out = (audio.len() + video.len() + read.len()) as u64;
+            assert_eq!((stats.damaged, stats.failures, stats.dropped_late), (left_out, 0, 0), "{case}");
+            assert_eq!(stats.audio_chunks + stats.delivered + left_out, 100, "{case}");
+            assert!(h.sim.damage().is_some(), "{case}");
+            assert_eq!(h.sim.video_output().delivered.last().map(|(pts, _)| *pts), Some(1.96), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_late_first_picture_does_not_hold_back_the_sound_if_damage_made_it_late() {
         let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);
-        h.sim.test_handles().2.fail_at_send = Some(10);
+        h.sim.enable_video_preroll();
+        h.sim.test_handles().2.failing_sends = 1..26;
+        h.run(600, DT, &[]);
+        assert_eq!(h.sim.state(), State::Ended);
+        assert_eq!(h.sim.audio_output().log.first().map(|(pts, _)| *pts), Some(0.0));
+        assert_eq!(h.sim.video_output().delivered.first().map(|(pts, _)| *pts), Some(1.0));
+        assert_eq!(h.stats().dropped_late, 0);
+    }
+
+    #[test]
+    fn a_file_where_nothing_can_be_decoded_reaches_error() {
+        let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);
+        h.sim.enable_video_preroll();
+        h.sim.test_handles().1.failing_sends = 1..usize::MAX;
+        h.sim.test_handles().2.failing_sends = 1..usize::MAX;
         h.run(600, DT, &[]);
         assert_eq!(h.sim.state(), State::Error);
-        assert!(h.sim.failure().is_some());
+        assert_eq!(h.sim.failure(), Some("audio decode failed"));
         assert_eq!(h.stats().failures, 1);
+    }
+
+    #[test]
+    fn a_long_file_where_nothing_can_be_decoded_fails_before_its_end() {
+        let mut h = Harness::new(FakeDemux::av(1000.0, 25.0, 0.04), false);
+        h.sim.test_handles().1.failing_sends = 1..usize::MAX;
+        h.sim.test_handles().2.failing_sends = 1..usize::MAX;
+        h.run(3000, DT, &[]);
+        assert_eq!(h.sim.state(), State::Error);
+        assert_eq!(h.stats().damaged, crate::sched::FRUITLESS_FAILURES);
     }
 
     #[test]

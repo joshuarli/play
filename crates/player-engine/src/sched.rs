@@ -39,6 +39,8 @@ pub struct DecodedFrame {
 #[derive(Debug)]
 pub enum DemuxEvent {
     Packet(Packet),
+    /// Something can't be read. The next event comes from after it.
+    Damaged(String),
     Eof,
     Error(String),
 }
@@ -57,6 +59,7 @@ pub trait Demuxer {
     }
 }
 
+/// If one of these fails, the decoder has left out what it can't decode, and takes the packets that follow.
 pub trait AudioDecoder {
     fn send(&mut self, packet: Packet) -> Result<(), String>;
     fn drain(&mut self) -> Result<Vec<AudioChunk>, String>;
@@ -67,6 +70,8 @@ pub trait AudioDecoder {
     }
 }
 
+/// If one of these fails, the decoder has left out what it can't decode, and takes the packets that follow. Frames that
+/// it decoded before are still to be drained.
 pub trait VideoDecoder {
     fn send(&mut self, packet: Packet) -> Result<(), String>;
     fn drain(&mut self) -> Result<Vec<DecodedFrame>, String>;
@@ -145,10 +150,14 @@ pub struct Stats {
     pub seek_completed_generation: u64,
     pub commands_ignored: u64,
     pub failures: u64,
+    /// How often something could not be read or decoded.
+    pub damaged: u64,
     pub steps: u64,
     pub last_presented_pts_ns: Option<i64>,
 }
 
+/// How often reading or decoding may fail before anything is decoded. After that the file is given up.
+pub(crate) const FRUITLESS_FAILURES: u64 = 2000;
 const PUMP_PACKETS_PER_STEP: usize = 8;
 const SEEK_PUMP_LIMIT: usize = 16384;
 const SEEK_TIME_ROUNDING: f64 = 0.001;
@@ -158,6 +167,8 @@ const SUBTITLE_PRIME_WINDOW: f64 = 30.0;
 const SUBTITLE_PRIME_PACKETS: usize = 8192;
 /// Frames are stored out of order, so subtitles before the target can follow a frame slightly after it.
 const SUBTITLE_PRIME_MARGIN: f64 = 1.0;
+/// The first picture is at most this much later than the first video packet, in seconds, if none before it was lost.
+const LOST_START: f64 = 0.5;
 const AUDIO_LOW_WATER: f64 = AUDIO_HIGH_WATER * 0.5;
 const PREROLL_AUDIO_LIMIT: f64 = 3.0;
 const AUDIO_BACKLOG_LIMIT: f64 = 1.0;
@@ -187,6 +198,8 @@ pub struct Scheduler<D, A, V, AO, VO> {
     audio_backlog: std::collections::VecDeque<AudioChunk>,
     startup_audio: std::collections::VecDeque<AudioChunk>,
     prerolling_video: bool,
+    /// The time of the first video packet.
+    first_video: Option<f64>,
     audio_cursor: f64,
     output_cursor: f64,
     video_cursor: f64,
@@ -195,6 +208,9 @@ pub struct Scheduler<D, A, V, AO, VO> {
     video_finished: bool,
     stats: Stats,
     failure: Option<String>,
+    /// The first thing that could not be read or decoded.
+    damage: Option<String>,
+    has_decoded: bool,
     subs: Vec<EngineSub>,
     selected_sub: Option<usize>,
     subs_visible: bool,
@@ -239,6 +255,7 @@ where
             audio_backlog: std::collections::VecDeque::new(),
             startup_audio: std::collections::VecDeque::new(),
             prerolling_video: false,
+            first_video: None,
             audio_cursor: 0.0,
             output_cursor: 0.0,
             video_cursor: 0.0,
@@ -246,6 +263,8 @@ where
             video_finished: false,
             stats: Stats::default(),
             failure: None,
+            damage: None,
+            has_decoded: false,
             subs: Vec::new(),
             selected_sub: None,
             subs_visible: true,
@@ -313,6 +332,11 @@ where
         }
     }
 
+    /// Damage can make a decoder give out pictures in the wrong order.
+    fn is_older_than_shown(&self, frame: &DecodedFrame) -> bool {
+        self.damage.is_some() && self.stats.last_presented_pts_ns.is_some_and(|shown| frame.pts * 1e9 < shown as f64)
+    }
+
     fn drop_late(&mut self, frame: DecodedFrame) {
         self.video.release(frame.id);
         self.stats.dropped_late += 1;
@@ -369,12 +393,15 @@ where
                         return;
                     }
                 }
+                DemuxEvent::Damaged(message) => {
+                    if self.leave_out(message) {
+                        return;
+                    }
+                }
                 end => {
                     self.read_ahead.push_back(end);
-                    match self.finish_video() {
-                        Ok(frames) => self.pending_frames.extend(frames),
-                        Err(message) => self.fail(message),
-                    }
+                    let frames = self.finish_video();
+                    self.pending_frames.extend(frames);
                     if self.pending_frames.is_empty() {
                         self.complete_seek();
                     }
@@ -385,11 +412,54 @@ where
 
     /// Frames the video decoder still holds when the video ends. Playback can reach the end again after a seek
     /// already did, so only the first call after a flush finishes the decoder.
-    fn finish_video(&mut self) -> Result<Vec<DecodedFrame>, String> {
-        if std::mem::replace(&mut self.video_finished, true) {
-            return self.video.drain();
+    fn finish_video(&mut self) -> Vec<DecodedFrame> {
+        if !std::mem::replace(&mut self.video_finished, true) {
+            match self.video.finish() {
+                Ok(frames) => {
+                    self.has_decoded |= !frames.is_empty();
+                    return frames;
+                }
+                Err(message) => _ = self.leave_out(message),
+            }
         }
-        self.video.finish()
+        self.drain_video()
+    }
+
+    fn drain_video(&mut self) -> Vec<DecodedFrame> {
+        match self.video.drain() {
+            Ok(frames) => {
+                self.has_decoded |= !frames.is_empty();
+                frames
+            }
+            Err(message) => {
+                self.leave_out(message);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Goes on after something that can't be read or decoded. Returns true if nothing at all could be, so that the
+    /// file is given up.
+    fn leave_out(&mut self, message: String) -> bool {
+        self.stats.damaged += 1;
+        self.damage.get_or_insert(message);
+        !self.has_decoded && self.stats.damaged >= FRUITLESS_FAILURES && self.fail_fruitless()
+    }
+
+    /// Fails at the end if there was something to play, and none of it could be read or decoded.
+    fn fail_fruitless(&mut self) -> bool {
+        let Some(message) = self.damage.clone().filter(|_| !self.has_decoded) else {
+            return false;
+        };
+        if *self.machine.state() != State::Error {
+            self.fail(message);
+        }
+        true
+    }
+
+    /// The first thing that was left out because it can't be read or decoded.
+    pub fn damage(&self) -> Option<&str> {
+        self.damage.as_deref()
     }
 
     pub fn speed(&self) -> f64 {
@@ -746,25 +816,25 @@ where
                             self.video_cursor = target;
                         }
                     }
-                    if let Err(message) =
-                        self.route(packet, target, &mut have_audio, &mut have_video)
-                    {
-                        self.fail(message);
+                    if self.route(packet, target, &mut have_audio, &mut have_video) {
                         return;
                     }
                     if have_audio && have_video {
                         break;
                     }
                 }
+                DemuxEvent::Damaged(message) => {
+                    if self.leave_out(message) {
+                        return;
+                    }
+                }
                 DemuxEvent::Eof => {
                     self.eof_seen = true;
-                    match self.finish_video() {
-                        Ok(frames) => self.queue_from(target, frames),
-                        Err(message) => {
-                            self.fail(message);
-                            return;
-                        }
-                    };
+                    let frames = self.finish_video();
+                    self.queue_from(target, frames);
+                    if self.fail_fruitless() {
+                        return;
+                    }
                     break;
                 }
                 DemuxEvent::Error(message) => {
@@ -823,7 +893,17 @@ where
     fn begin_playback(&mut self, now: f64) -> Result<(), String> {
         self.prerolling_video = false;
         self.audio_backlog.extend(std::mem::take(&mut self.startup_audio));
-        if let Some(frame) = self.pending_frames.pop_front() {
+        // Sound from before the first picture is left out, unless the picture is late because of damage.
+        let picture = self.pending_frames.front().map(|frame| frame.pts);
+        if picture.zip(self.first_video).is_some_and(|(picture, sent)| picture > sent + LOST_START) {
+            self.stats.damaged += 1;
+            self.damage.get_or_insert_with(|| "invalid data: the first pictures can't be decoded".to_owned());
+        }
+        let sound = self.audio_backlog.front().map(|chunk| chunk.pts).filter(|_| self.damage.is_some());
+        if let Some(sound) = sound.filter(|sound| picture.is_some_and(|picture| *sound < picture)) {
+            self.clock.seek_rebase(sound, now);
+            self.output_cursor = sound;
+        } else if let Some(frame) = self.pending_frames.pop_front() {
             let pts = frame.pts;
             self.present_frame(frame)?;
             self.clock.seek_rebase(pts, now);
@@ -857,6 +937,7 @@ where
                         break;
                     }
                 }
+                DemuxEvent::Damaged(_) => {}
                 DemuxEvent::Eof | DemuxEvent::Error(_) => break,
             }
         }
@@ -873,23 +954,34 @@ where
         Ok(())
     }
 
+    /// Returns true if playback failed.
     fn route(
         &mut self,
         packet: Packet,
         target: f64,
         have_audio: &mut bool,
         have_video: &mut bool,
-    ) -> Result<(), String> {
+    ) -> bool {
         match packet.kind {
             StreamKind::Audio if !self.audio_disabled && packet.stream == self.demux.selected_audio() => {
                 let pts = stamp(packet.pts, &mut self.audio_cursor);
                 if pts + packet.duration.unwrap_or(0.0) < target - SEEK_AUDIO_PRIMING {
-                    return Ok(());
+                    return false;
                 }
                 let mut packet = packet;
                 packet.pts = Some(pts);
-                self.audio.send(packet)?;
-                for chunk in self.audio.finish()? {
+                if let Err(message) = self.audio.send(packet) && self.leave_out(message) {
+                    return true;
+                }
+                let chunks = match self.audio.finish() {
+                    Ok(chunks) => chunks,
+                    Err(message) => {
+                        self.fail(message);
+                        return true;
+                    }
+                };
+                self.has_decoded |= !chunks.is_empty();
+                for chunk in chunks {
                     let end = chunk.pts + chunk_duration(&chunk);
                     self.audio_cursor = end;
                     if end <= target {
@@ -904,13 +996,15 @@ where
                 let pts = stamp(packet.pts, &mut self.video_cursor);
                 let mut packet = packet;
                 packet.pts = Some(pts);
-                self.video.send(packet)?;
-                let frames = self.video.drain()?;
+                if let Err(message) = self.video.send(packet) && self.leave_out(message) {
+                    return true;
+                }
+                let frames = self.drain_video();
                 *have_video |= self.queue_from(target, frames);
             }
             _ => {}
         }
-        Ok(())
+        *self.machine.state() == State::Error
     }
 
     /// Queues the frame a seek to `target` lands on and those after it. Returns whether a frame at or after the target
@@ -1097,6 +1191,11 @@ where
                         return;
                     }
                 }
+                DemuxEvent::Damaged(message) => {
+                    if self.leave_out(message) {
+                        return;
+                    }
+                }
                 DemuxEvent::Eof => {
                     self.eof_seen = true;
                     if self.prerolling_video {
@@ -1105,6 +1204,7 @@ where
                     }
                     match self.audio.finish() {
                         Ok(chunks) => {
+                            self.has_decoded |= !chunks.is_empty();
                             for chunk in chunks {
                                 self.audio_backlog.push_back(chunk);
                                 self.stats.audio_chunks += 1;
@@ -1115,16 +1215,10 @@ where
                             return;
                         }
                     }
-                    match self.finish_video() {
-                        Ok(frames) => {
-                            for frame in frames {
-                                self.pending_frames.push_back(frame);
-                            }
-                        }
-                        Err(message) => {
-                            self.fail(message);
-                            return;
-                        }
+                    let frames = self.finish_video();
+                    self.pending_frames.extend(frames);
+                    if self.fail_fruitless() {
+                        return;
                     }
                     let _ = self.machine.apply(Event::Eof);
                     self.pump_draining(now);
@@ -1165,12 +1259,12 @@ where
                 let pts = stamp(packet.pts, &mut self.audio_cursor);
                 let mut packet = packet;
                 packet.pts = Some(pts);
-                if let Err(message) = self.audio.send(packet) {
-                    self.fail(message);
+                if let Err(message) = self.audio.send(packet) && self.leave_out(message) {
                     return true;
                 }
                 match self.audio.drain() {
                     Ok(chunks) => {
+                        self.has_decoded |= !chunks.is_empty();
                         if !chunks.is_empty() && !self.clock.is_audio_driven() {
                             self.return_to_audio(now);
                         }
@@ -1194,22 +1288,15 @@ where
                 let pts = stamp(packet.pts, &mut self.video_cursor);
                 let mut packet = packet;
                 packet.pts = Some(pts);
-                if let Err(message) = self.video.send(packet) {
-                    self.fail(message);
+                self.first_video.get_or_insert(pts);
+                if let Err(message) = self.video.send(packet) && self.leave_out(message) {
                     return true;
                 }
-                match self.video.drain() {
-                    Ok(frames) => {
-                        for frame in frames {
-                            self.video_cursor = self.video_cursor.max(frame.pts);
-                            self.pending_frames.push_back(frame);
-                        }
-                    }
-                    Err(message) => {
-                        self.fail(message);
-                        return true;
-                    }
+                for frame in self.drain_video() {
+                    self.video_cursor = self.video_cursor.max(frame.pts);
+                    self.pending_frames.push_back(frame);
                 }
+                return *self.machine.state() == State::Error;
             }
             StreamKind::Subtitle => self.feed_sub(packet),
             _ => {}
@@ -1226,7 +1313,9 @@ where
                     break;
                 }
                 // The last picture stays on screen after the end, so it shows even when it arrives late.
-                FrameVerdict::DropLate if !(self.video_finished && self.pending_frames.is_empty()) => self.drop_late(frame),
+                FrameVerdict::DropLate if !(self.video_finished && self.pending_frames.is_empty() && !self.is_older_than_shown(&frame)) => {
+                    self.drop_late(frame)
+                }
                 FrameVerdict::Present | FrameVerdict::DropLate => {
                     if let Err(message) = self.present_frame(frame) {
                         self.fail(message);
@@ -1250,17 +1339,8 @@ where
                 return;
             }
         }
-        match self.video.drain() {
-            Ok(frames) => {
-                for frame in frames {
-                    self.pending_frames.push_back(frame);
-                }
-            }
-            Err(message) => {
-                self.fail(message);
-                return;
-            }
-        }
+        let frames = self.drain_video();
+        self.pending_frames.extend(frames);
         if self.feed_output() {
             return;
         }

@@ -113,9 +113,11 @@ pub fn probe_stream_end(
         reader.seek(SeekFrom::Start(byte_range_start))?;
     }
 
-    pages.next_page(reader)?;
-
-    let result = scan_stream_end(reader, pages, streams, byte_range_end);
+    // The last pages can be damaged. The end is then unknown.
+    let result = match pages.next_page(reader) {
+        Ok(_) => scan_stream_end(reader, pages, streams, byte_range_end),
+        _ => None,
+    };
 
     // If there are no pages belonging to the current physical stream at the end of the media
     // source stream, then one or more physical streams are chained. Use a bisection method to find
@@ -152,9 +154,10 @@ pub fn probe_stream_end(
         // Scan the last few pages of the physical stream.
         reader.seek(SeekFrom::Start(start))?;
 
-        pages.next_page(reader)?;
-
-        scan_stream_end(reader, pages, streams, end)
+        match pages.next_page(reader) {
+            Ok(_) => scan_stream_end(reader, pages, streams, end),
+            _ => None,
+        }
     }
     else {
         result

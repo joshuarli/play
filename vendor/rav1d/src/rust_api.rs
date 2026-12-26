@@ -65,6 +65,11 @@ impl Settings {
         Self::default()
     }
 
+    /// Write nothing to standard error about damaged data. The caller gets an error for it.
+    pub fn disable_logger(&mut self) {
+        self.inner.logger = None;
+    }
+
     pub fn set_n_threads(&mut self, n_threads: u32) {
         self.inner.n_threads = InRange::new(n_threads.try_into().unwrap()).unwrap();
     }

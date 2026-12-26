@@ -195,6 +195,7 @@ pub struct MediaSession {
     #[allow(dead_code)]
     reader: *mut ReaderState,
     time_bases: Vec<(i32, i32)>,
+    left_out: Vec<usize>,
     symphonia: Option<std::cell::RefCell<Box<dyn symphonia::core::formats::FormatReader>>>,
     symphonia_path: Option<std::path::PathBuf>,
     symphonia_eof: bool,
@@ -894,6 +895,7 @@ impl MediaSession {
                 io_context: ptr::null_mut(),
                 reader: ptr::null_mut(),
                 time_bases,
+                left_out: Vec::new(),
                 symphonia: Some(std::cell::RefCell::new(pilot)),
                 symphonia_path: Some(local.clone()),
                 symphonia_eof: false,
@@ -911,6 +913,7 @@ impl MediaSession {
                 io_context: ptr::null_mut(),
                 reader: ptr::null_mut(),
                 time_bases,
+                left_out: Vec::new(),
                 symphonia: None,
                 symphonia_path: None,
                 symphonia_eof: false,
@@ -1034,6 +1037,7 @@ impl MediaSession {
             io_context,
             reader,
             time_bases,
+            left_out: Vec::new(),
             symphonia: None,
             symphonia_path: None,
             symphonia_eof: false,
@@ -1322,14 +1326,20 @@ impl MediaSession {
         Vec::new()
     }
 
+    /// The length, and where a seek lands, no longer depend on these tracks.
+    pub fn leave_out(&mut self, tracks: Vec<usize>) {
+        self.left_out = tracks;
+    }
+
     pub fn duration_seconds(&self) -> Option<f64> {
         if let Some(demuxer) = &self.avi {
             use oxideav_core::Demuxer as _;
             let demuxer = demuxer.borrow();
             let mut best: Option<f64> = None;
-            for (stream, time_base) in demuxer.streams().iter().zip(self.time_bases.iter()) {
+            for (index, (stream, time_base)) in demuxer.streams().iter().zip(self.time_bases.iter()).enumerate() {
                 if let Some(duration) = stream.duration
                     && time_base.1 != 0
+                    && !self.left_out.contains(&index)
                 {
                     let seconds = duration as f64 * time_base.0 as f64 / time_base.1 as f64;
                     best = Some(best.map_or(seconds, |current: f64| current.max(seconds)));
@@ -1340,9 +1350,10 @@ impl MediaSession {
         if let Some(reader) = &self.symphonia {
             let reader = reader.borrow();
             let mut best: Option<f64> = None;
-            for (track, time_base) in reader.tracks().iter().zip(self.time_bases.iter()) {
+            for (index, (track, time_base)) in reader.tracks().iter().zip(self.time_bases.iter()).enumerate() {
                 if let Some(duration) = track.duration
                     && time_base.1 != 0
+                    && !self.left_out.contains(&index)
                 {
                     let seconds = duration.get() as f64 * time_base.0 as f64 / time_base.1 as f64;
                     best = Some(best.map_or(seconds, |current: f64| current.max(seconds)));
@@ -1576,10 +1587,14 @@ impl MediaSession {
                 return Err(MediaError::Eof);
             }
             Err(error) => {
-                return Err(MediaError::Format(match &error {
-                    symphonia::core::errors::Error::DecodeError(_) => format!("invalid data: {error}"),
-                    _ => error.to_string(),
-                }));
+                use symphonia::core::errors::Error;
+                return Err(match &error {
+                    Error::DecodeError(_) => MediaError::Damaged(format!("invalid data: {error}")),
+                    Error::IoError(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        MediaError::Damaged("unexpected end of file".to_string())
+                    }
+                    _ => MediaError::Format(error.to_string()),
+                });
             }
         };
         let stream_index = reader
@@ -1621,6 +1636,7 @@ impl MediaSession {
         let packet = match demuxer.next_packet() {
             Ok(packet) => packet,
             Err(error) if error.is_eof() => return Err(MediaError::Eof),
+            Err(error @ oxideav_core::Error::InvalidData(_)) => return Err(MediaError::Damaged(error.to_string())),
             Err(error) => return Err(MediaError::Format(error.to_string())),
         };
         let stream_index = demuxer
@@ -1759,9 +1775,9 @@ impl MediaSession {
             use oxideav_core::{Demuxer as _, MediaType};
             let mut demuxer = demuxer.borrow_mut();
             // As below: seek by the video.
-            let mut streams = demuxer.streams().iter();
-            let video = streams.find(|stream| stream.params.media_type == MediaType::Video);
-            let Some(stream) = video.or(demuxer.streams().first()) else {
+            let used = || demuxer.streams().iter().filter(|stream| !self.left_out.contains(&(stream.index as usize)));
+            let video = used().find(|stream| stream.params.media_type == MediaType::Video);
+            let Some(stream) = video.or_else(|| used().next()) else {
                 return Err(MediaError::Seek("no track to seek in".to_string()));
             };
             let stream_index = stream.index;
@@ -1797,10 +1813,13 @@ impl MediaSession {
             let reader = reopened.as_mut().unwrap_or(&mut *current);
             // Seek by the video, wherever it is in the list: it can only start at a keyframe, and
             // sound can start anywhere. Cover art is no track here, see `pilot_streams`.
-            let mut tracks = reader.tracks().iter();
-            let video = tracks.find(|track| matches!(track.codec_params, Some(CodecParameters::Video(_))));
-            let sound = || reader.tracks().iter().find(|track| matches!(track.codec_params, Some(CodecParameters::Audio(_))));
-            let Some(track) = video.or_else(sound).or(reader.tracks().first()) else {
+            let used = || {
+                let tracks = reader.tracks().iter().enumerate();
+                tracks.filter(|(index, _)| !self.left_out.contains(index)).map(|(_, track)| track)
+            };
+            let video = used().find(|track| matches!(track.codec_params, Some(CodecParameters::Video(_))));
+            let sound = || used().find(|track| matches!(track.codec_params, Some(CodecParameters::Audio(_))));
+            let Some(track) = video.or_else(sound).or_else(|| used().next()) else {
                 return Err(MediaError::Seek("no track to seek in".to_string()));
             };
             let track_id = track.id;
@@ -2194,22 +2213,19 @@ mod tests {
 
     #[test]
     fn handles_malformed_input_without_panicking() {
-        let mut truncated = open("truncated.mp4");
-        loop {
-            match truncated.read_packet() {
-                Ok(_) => {}
-                Err(MediaError::Eof) | Err(MediaError::Format(_)) => break,
-                Err(error) => panic!("truncated ends cleanly, got {error}"),
-            }
-        }
-        match MediaSession::open(&fixture("corrupt.mkv")) {
-            Ok(mut session) => loop {
+        let ends = |name: &str, mut session: MediaSession| {
+            for _ in 0..10_000 {
                 match session.read_packet() {
-                    Ok(_) => {}
-                    Err(MediaError::Eof) | Err(MediaError::Format(_)) => break,
-                    Err(error) => panic!("corrupt ends cleanly, got {error}"),
+                    Ok(_) | Err(MediaError::Damaged(_)) => {}
+                    Err(MediaError::Eof) | Err(MediaError::Format(_)) => return,
+                    Err(error) => panic!("{name} ends cleanly, got {error}"),
                 }
-            },
+            }
+            panic!("{name} never ends");
+        };
+        ends("truncated", open("truncated.mp4"));
+        match MediaSession::open(&fixture("corrupt.mkv")) {
+            Ok(session) => ends("corrupt", session),
             Err(MediaError::Format(_)) | Err(MediaError::Unsupported(_)) => {}
             Err(error) => panic!("corrupt opens or fails cleanly, got {error}"),
         }
@@ -2462,7 +2478,7 @@ mod tests {
             }
         };
         let offset = read_all("damaged-run-offset.mp4");
-        assert!(matches!(offset, Err(MediaError::Format(_))), "{offset:?}");
+        assert!(matches!(offset, Err(MediaError::Damaged(_))), "{offset:?}");
         let entry = read_all("damaged-lpcm-entry.mov").expect_err("one track, and it can't be read").to_string();
         assert!(entry.ends_with("cannot read track 1 (lpcm)"), "{entry}");
         // The flags in this file are unusual, but its frames are sound.

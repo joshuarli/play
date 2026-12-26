@@ -84,6 +84,8 @@ pub struct App {
     quit: bool,
     idle_sent: bool,
     pending_failure: Option<String>,
+    /// It was said that a part of the current file is left out.
+    damage_reported: bool,
     /// How many playlist entries could not be opened.
     unopened: usize,
     /// Why a file did not play, for the terminal player to show, and whether a file has started since.
@@ -146,6 +148,7 @@ impl App {
             quit: false,
             idle_sent: false,
             pending_failure: None,
+            damage_reported: false,
             unopened: 0,
             failure: None,
             on_terminal: false,
@@ -320,6 +323,7 @@ impl App {
         self.backend = None;
         self.last_frame = None;
         self.probe = None;
+        self.damage_reported = false;
         self.end_sent = false;
         self.leaving_end = false;
         self.eof_reached = false;
@@ -1084,6 +1088,10 @@ impl App {
         self.speed = status.speed;
         self.update_osc(&status);
         let failed = status.failed || status.error.is_some();
+        if let Some(damage) = status.damage.as_deref().filter(|_| !failed && !self.damage_reported) {
+            self.damage_reported = true;
+            self.report_damage(damage);
+        }
         // Until the last seek is over, this may still be the end that was there before it. Every seek in an open
         // file gets there, unless the engine has failed.
         if !failed && status.seek_completed_generation < status.seek_generation {
@@ -1138,6 +1146,15 @@ impl App {
         }
         self.show_text(&message, LEFT_OUT_DURATION);
         self.failure.get_or_insert((message, false));
+    }
+
+    fn report_damage(&mut self, damage: &str) {
+        let name = self.playlist.current_entry().and_then(|entry| Some(entry.path.file_name()?.to_string_lossy().into_owned()));
+        let message = printable(&format!("left out a damaged part of {}: {damage}", name.unwrap_or_default()));
+        if !self.on_terminal || !std::io::stderr().is_terminal() {
+            eprintln!("player: {message}");
+        }
+        self.failure = Some((message, false));
     }
 
     fn report_failure(&mut self, message: &str) {
