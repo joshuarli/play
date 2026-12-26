@@ -843,6 +843,10 @@ where
             && self.audio_out.queued_seconds() < AUDIO_HIGH_WATER
     }
 
+    fn packets_wanted(&self, now: f64) -> bool {
+        self.backlog_seconds() < AUDIO_BACKLOG_LIMIT && (self.audio_wanted() || self.video_wanted(now))
+    }
+
     pub fn next_wakeup(&self, now: f64) -> Option<f64> {
         let state = *self.machine.state();
         if !matches!(state, State::Playing | State::Draining) {
@@ -862,10 +866,10 @@ where
         if self.prerolling_video {
             return Some(0.0);
         }
-        if state == State::Playing && (self.audio_wanted() || self.video_wanted(now)) {
+        if state == State::Playing && self.packets_wanted(now) {
             return Some(0.0);
         }
-        if self.has_active_audio() {
+        if self.has_active_audio() && self.clock.is_audio_driven() {
             let queued = self.audio_out.queued_seconds();
             wait = wait.min(if queued > AUDIO_LOW_WATER {
                 queued - AUDIO_LOW_WATER
@@ -880,9 +884,7 @@ where
         if self.feed_output() {
             return;
         }
-        let audio_wanted = self.audio_wanted();
-        let backlog_full = self.backlog_seconds() >= AUDIO_BACKLOG_LIMIT;
-        if !self.prerolling_video && (backlog_full || !(audio_wanted || self.video_wanted(now))) {
+        if !self.prerolling_video && !self.packets_wanted(now) {
             self.present_due(now);
             self.observe(now);
             return;

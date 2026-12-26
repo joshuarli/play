@@ -1143,6 +1143,31 @@ mod tests {
     }
 
     #[test]
+    fn the_player_sleeps_after_one_track_has_ended() {
+        for ended in [StreamKind::Audio, StreamKind::Video] {
+            let mut demux = FakeDemux::av(2.0, 25.0, 0.04);
+            demux.script.retain(|packet| packet.kind != ended || packet.pts < Some(0.5));
+            let mut h = Harness::new(demux, false);
+            h.sim.open();
+            let (mut steps, mut idle) = (0, 0);
+            while h.sim.state() != State::Ended {
+                let before = h.stats();
+                h.sim.step(h.now);
+                h.assert_accounting();
+                steps += 1;
+                assert!(steps < 10_000, "playback never ended: {:?}", h.stats());
+                // A busy loop never lets time pass, so give it a little.
+                let wait = h.sim.next_wakeup(h.now).unwrap_or(0.05).max(0.0005);
+                let after = Stats { steps: before.steps, ..h.stats() };
+                idle += usize::from(wait <= 0.0005 && after == before);
+                h.sim.audio_output_mut().consume(wait);
+                h.now += wait;
+            }
+            assert!(idle < 20, "{idle} of {steps} steps had nothing to do after the {ended:?} track ended");
+        }
+    }
+
+    #[test]
     fn seek_while_paused_stays_paused() {
         let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);
         h.run(
