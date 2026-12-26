@@ -24,9 +24,10 @@ if [ -x "$DEST/meson" ] && [ -x "$DEST/ninja" ]; then
     exit 0
 fi
 
-export TMPDIR="$ROOT/.work/tmp"
-mkdir -p "$TMPDIR" "$(dirname "$DEST")"
-stage=$(mktemp -d "$TMPDIR/gluon.XXXXXX")
+scratch="$ROOT/.work/tmp"
+export TMPDIR="$scratch"
+mkdir -p "$scratch" "$(dirname "$DEST")"
+stage=$(mktemp -d "$scratch/gluon.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
 archive="$stage/gluon-$target.tar.xz"
