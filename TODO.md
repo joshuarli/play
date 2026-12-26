@@ -16,15 +16,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** `os-boundaries`
 - **Effort:** S
 
-### PLAY-75 · P2 · Symphonia mkv track names do not surface as stream titles
-
-- **Area:** Playback
-- **Where:** `vendor/symphonia/symphonia-format-mkv/src/segment.rs` (TrackElement parse), `crates/player-media/src/session.rs` (`stream_metadata`, `pilot_streams`).
-- **Problem:** matroska track `Name` elements (0x536e) are not parsed, so per-stream titles never reach the track list — `multiaudio.tracks` in the traces gate expects `title: English`/`title: Japanese` on the audio tracks. symphonia's metadata model is container-level only (no per-track metadata revisions), so the chain needs either a `title` addition to the vendored `Track` struct or per-track metadata support; both diverge the vendored fork further from upstream and should be designed against what upstream would accept.
-- **Recommendation:** Parse `MkvElement::Name` in TrackElement, plumb it to `StreamInfo.title` through whichever symphonia mechanism upstream would adopt, and verify `multiaudio.tracks` matches the oracle in the traces gate.
-- **Fix with:** none
-- **Effort:** S
-
 ### PLAY-77 · P2 · H.264 interpolation narrowing: per-position range analysis and i16 slice
 
 - **Area:** Playback
@@ -248,15 +239,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** Owner decision. Either end playback at once, or play silently and end at the duration. Compare with mpv first.
 - **Fix with:** none
 - **Effort:** S
-
-### PLAY-89 · P3 · The last frames of a video track that ends before the audio are skipped
-
-- **Area:** Playback
-- **Where:** `crates/player-engine/src/sched.rs` (`finish_video`), `crates/player-engine/src/video.rs`.
-- **Problem:** The scheduler learns that the video has ended only when the whole file ends. Until then the video decoder holds back its last frames, up to 16 with reordering. When the audio runs on, the picture stops that many frames early, and only the last one is shown at the end.
-- **Recommendation:** Let the demuxer report the end of each track, or its last timestamp, and finish the video decoder there.
-- **Fix with:** none
-- **Effort:** M
 
 ### PLAY-94 · P3 · Removing the playing entry stops the playlist after it
 

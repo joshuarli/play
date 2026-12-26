@@ -215,6 +215,12 @@ fast_h264=(-c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p
 ff "${fast3[@]}" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.5" \
     -map 0:v -map 1:a "${fast_h264[@]}" -c:a aac -b:a 64k -ac 2 \
     "$FIXTURES/short-audio.mkv"
+# The video ends after one of the eight seconds.
+ff -f lavfi -i "testsrc2=size=320x240:rate=24:duration=1" \
+    -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=8" -map 0:v -map 1:a \
+    -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p \
+    -x264-params keyint=24:min-keyint=24:scenecut=0:bframes=2:b-adapt=0 -c:a aac -b:a 64k -ac 2 \
+    "$FIXTURES/short-video.mkv"
 # The sound stops after 0.5 s and comes back at 2 s. PCM packets keep their own timestamps, so the gap stays.
 gap_start="$TMP/gap-start.wav"
 gap_end="$TMP/gap-end.wav"
@@ -346,6 +352,8 @@ entries = {
     "external-vtt": {"path": "external.vtt", "role": "subtitle", "duration": 3,
                      "video": [], "audio": [], "subtitle": ["webvtt"], "channels": []},
     "short-audio": {"path": "short-audio.mkv", "role": "engine", "duration": 3,
+                    "video": ["h264"], "audio": ["aac"], "subtitle": [], "channels": [2]},
+    "short-video": {"path": "short-video.mkv", "role": "engine", "duration": 8,
                     "video": ["h264"], "audio": ["aac"], "subtitle": [], "channels": [2]},
     "audio-gap": {"path": "audio-gap.mkv", "role": "engine", "duration": 3,
                   "video": ["h264"], "audio": ["pcm_s16le"], "subtitle": [], "channels": [2]},

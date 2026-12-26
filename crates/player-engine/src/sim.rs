@@ -1170,6 +1170,66 @@ mod tests {
         assert_eq!(shown_after(&h, 0).last(), Some(&0.96), "{:?}", h.stats());
     }
 
+    /// A clip of 60 s whose video ends after 1 s.
+    fn long_sound(delay: usize) -> Harness {
+        let mut demux = FakeDemux::av(59.99, 25.0, 0.04).with_keyframes(0.5);
+        demux.script.retain(|packet| packet.kind == StreamKind::Audio || packet.pts < Some(1.0));
+        Harness::with_video_delay(demux, delay)
+    }
+
+    #[test]
+    fn the_last_pictures_show_in_time_when_the_sound_runs_on() {
+        // A decoder with a delay of 40 holds the whole video.
+        for delay in [0, 5, 16, 40] {
+            let mut h = long_sound(delay);
+            h.sim.enable_video_preroll();
+            h.sim.open();
+            while h.sim.clock_position(h.now) < 1.0 {
+                let wait = h.sim.next_wakeup(h.now).unwrap_or(DT).clamp(0.00005, DT);
+                h.step_checked(wait);
+            }
+            assert_eq!(h.sim.state(), State::Playing);
+            let stats = h.stats();
+            assert_eq!((stats.delivered, stats.dropped_late), (25, 0), "delay {delay}: {stats:?}");
+            // All of it was read, and it still plays in order.
+            while h.sim.state() == State::Playing {
+                h.step_checked(DT);
+            }
+            h.run(200, DT, &[]);
+            assert_eq!(h.sim.state(), State::Ended);
+            assert_eq!(h.stats().audio_chunks, 1500);
+            assert_eq!(h.sim.video_decoder().finishes, 1);
+        }
+    }
+
+    #[test]
+    fn a_slow_video_shows_in_time_when_the_decoder_holds_many_frames() {
+        let mut h = Harness::with_video_delay(FakeDemux::av(6.0, 10.0, 0.04), 16);
+        h.sim.enable_video_preroll();
+        h.run(800, DT, &[]);
+        assert_eq!(h.sim.state(), State::Ended);
+        let stats = h.stats();
+        assert_eq!((stats.delivered, stats.dropped_late), (60, 0), "{stats:?}");
+    }
+
+    #[test]
+    fn a_seek_back_from_the_sound_after_the_video_plays_both_again() {
+        let mut h = long_sound(5);
+        h.sim.open();
+        while h.sim.clock_position(h.now) < 2.0 {
+            h.step_checked(DT);
+        }
+        let before = h.stats().delivered as usize;
+        h.sim.send(Command::Seek(0.5, SeekPrecision::Exact, 1));
+        for _ in 0..80 {
+            h.step_checked(DT);
+        }
+        assert_eq!(h.stats().seek_completed_generation, 1);
+        let shown = shown_after(&h, before);
+        assert_eq!((shown.len(), shown.first(), shown.last()), (13, Some(&0.48), Some(&0.96)));
+        assert!((h.sim.clock_position(h.now) - 1.3).abs() < 0.05);
+    }
+
     #[test]
     fn a_paused_seek_shows_the_newest_frame_at_or_before_its_position() {
         for (fps, target, shown) in [(25.0, 0.64, 0.64), (25.0, 0.65, 0.64), (50.0, 0.64, 0.64), (10.0, 0.55, 0.5), (25.0, 3.0, 1.96)] {

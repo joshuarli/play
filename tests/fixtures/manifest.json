@@ -517,6 +517,21 @@
         "h264"
       ]
     },
+    "short-video": {
+      "audio": [
+        "aac"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 8,
+      "path": "short-video.mkv",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "h264"
+      ]
+    },
     "sound-first": {
       "audio": [
         "aac"

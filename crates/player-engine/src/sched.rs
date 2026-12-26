@@ -164,11 +164,20 @@ const AUDIO_BACKLOG_LIMIT: f64 = 1.0;
 /// Video frames decoded ahead while looking for more audio. The video decoder keeps 64 frames and pushes out the oldest
 /// beyond that, and up to 16 more can come out of it at the end.
 const AUDIO_SEARCH_FRAMES: usize = 48;
+/// Seconds of video decoded ahead of the sound.
+const VIDEO_LEAD: f64 = 0.15;
+const VIDEO_SEARCH_PACKETS_PER_STEP: usize = 64;
+/// Sound kept while looking for more video. This is an hour at 128 kbit/s.
+const VIDEO_SEARCH_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct Scheduler<D, A, V, AO, VO> {
     machine: Machine,
     clock: MasterClock,
     demux: D,
+    /// The sound that was read while looking for video, and then the end if it came. It is handled before anything new
+    /// is read.
+    read_ahead: std::collections::VecDeque<DemuxEvent>,
+    read_ahead_bytes: usize,
     audio: A,
     video: V,
     audio_out: AO,
@@ -219,6 +228,8 @@ where
             machine: Machine::new(),
             clock: MasterClock::new(mode),
             demux,
+            read_ahead: std::collections::VecDeque::new(),
+            read_ahead_bytes: 0,
             audio,
             video,
             audio_out,
@@ -315,7 +326,64 @@ where
         self.pending_frames.clear();
     }
 
-    /// Frames the video decoder still holds when the demuxer ends. Playback can reach the end again after a seek
+    fn read(&mut self) -> DemuxEvent {
+        let Some(event) = self.read_ahead.pop_front() else {
+            return self.demux.read();
+        };
+        if let DemuxEvent::Packet(packet) = &event {
+            self.read_ahead_bytes -= packet.payload.len();
+        }
+        event
+    }
+
+    /// Whether the picture would soon stop while the sound has enough to play.
+    fn video_search_wanted(&self, now: f64) -> bool {
+        let due_by = self.clock.position(now) + VIDEO_LEAD * self.clock.speed().max(1.0);
+        self.demux.has_video()
+            && self.has_active_audio()
+            && !self.prerolling_video
+            && !self.video_finished
+            && self.read_ahead_bytes < VIDEO_SEARCH_BYTES
+            && self.pending_frames.len() < AUDIO_SEARCH_FRAMES
+            && self.pending_frames.back().is_none_or(|frame| frame.pts < due_by)
+    }
+
+    /// Decodes video ahead of sound that is not needed yet. A decoder can hold back more frames than fit in the time
+    /// that the sound is read ahead. At the end of the file it gives them out, because the sound may play on for long.
+    fn search_video(&mut self, now: f64) {
+        let frames_before = self.pending_frames.len();
+        let mut video_packets = 0;
+        for _ in 0..VIDEO_SEARCH_PACKETS_PER_STEP {
+            let has_new = self.pending_frames.len() > frames_before || video_packets == PUMP_PACKETS_PER_STEP;
+            if has_new || !self.video_search_wanted(now) {
+                return;
+            }
+            match self.demux.read() {
+                DemuxEvent::Packet(packet) if packet.kind == StreamKind::Audio => {
+                    self.read_ahead_bytes += packet.payload.len();
+                    self.read_ahead.push_back(DemuxEvent::Packet(packet));
+                }
+                DemuxEvent::Packet(packet) => {
+                    video_packets += usize::from(packet.kind == StreamKind::Video);
+                    if self.feed(packet, now) {
+                        return;
+                    }
+                }
+                end => {
+                    self.read_ahead.push_back(end);
+                    match self.finish_video() {
+                        Ok(frames) => self.pending_frames.extend(frames),
+                        Err(message) => self.fail(message),
+                    }
+                    if self.pending_frames.is_empty() {
+                        self.complete_seek();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Frames the video decoder still holds when the video ends. Playback can reach the end again after a seek
     /// already did, so only the first call after a flush finishes the decoder.
     fn finish_video(&mut self) -> Result<Vec<DecodedFrame>, String> {
         if std::mem::replace(&mut self.video_finished, true) {
@@ -452,7 +520,12 @@ where
         }
         self.observe(now);
         match *self.machine.state() {
-            State::Playing => self.pump_playing(now),
+            State::Playing => {
+                self.pump_playing(now);
+                if *self.machine.state() == State::Playing {
+                    self.search_video(now);
+                }
+            }
             State::Draining => self.pump_draining(now),
             _ => self.observe(now),
         }
@@ -650,7 +723,7 @@ where
         let mut have_audio = !self.demux.has_audio();
         // Of the frames that are left, the newest may be the one to show.
         let left = self.pending_frames.drain(..).collect();
-        let mut have_video = self.queue_from(target, left) || !self.demux.has_video();
+        let mut have_video = self.queue_from(target, left) || !self.demux.has_video() || self.video_finished;
         let preroll_start = Instant::now();
         for _ in 0..SEEK_PUMP_LIMIT {
             if have_audio && have_video {
@@ -662,7 +735,7 @@ where
             {
                 break;
             }
-            match self.demux.read() {
+            match self.read() {
                 DemuxEvent::Packet(packet) => {
                     if keyframe_pending && packet.kind == StreamKind::Video {
                         keyframe_pending = false;
@@ -714,7 +787,7 @@ where
             }
             self.complete_seek();
         }
-        if self.eof_seen && self.pending_frames.is_empty() {
+        if self.video_finished && self.pending_frames.is_empty() {
             self.complete_seek();
         }
         if self.eof_seen && resume == SeekResume::Playing {
@@ -766,13 +839,13 @@ where
     /// fails, reading goes on where it was.
     fn seek_demux(&mut self, target: f64) -> Result<(), String> {
         if self.selected_sub_stream().is_none() {
-            return self.demux.seek(target);
+            return self.seek_and_drop_read(target);
         }
         let start = (target - SUBTITLE_PRIME_WINDOW).max(0.0);
-        self.demux.seek(start)?;
+        self.seek_and_drop_read(start)?;
         self.sub_cursor = start;
         for _ in 0..SUBTITLE_PRIME_PACKETS {
-            match self.demux.read() {
+            match self.read() {
                 DemuxEvent::Packet(packet) if packet.kind == StreamKind::Subtitle => {
                     if packet.pts.is_some_and(|pts| pts > target) {
                         break;
@@ -790,6 +863,13 @@ where
         // From the start again if need be, because the reading above may have gone past the target. If that fails
         // too, what comes next is still close to it.
         let _ = self.demux.seek(target).or_else(|_| self.demux.seek(start));
+        Ok(())
+    }
+
+    fn seek_and_drop_read(&mut self, seconds: f64) -> Result<(), String> {
+        self.demux.seek(seconds)?;
+        self.read_ahead.clear();
+        self.read_ahead_bytes = 0;
         Ok(())
     }
 
@@ -981,7 +1061,7 @@ where
         if self.prerolling_video {
             return Some(0.0);
         }
-        if state == State::Playing && self.packets_wanted(now) {
+        if state == State::Playing && (self.packets_wanted(now) || self.video_search_wanted(now)) {
             return Some(0.0);
         }
         if self.has_active_audio() && self.clock.is_audio_driven() {
@@ -1011,7 +1091,7 @@ where
         for _ in 0..PUMP_PACKETS_PER_STEP {
             let audio_before = self.stats.audio_chunks;
             let video_before = self.pending_frames.len();
-            match self.demux.read() {
+            match self.read() {
                 DemuxEvent::Packet(packet) => {
                     if self.feed(packet, now) {
                         return;
@@ -1138,7 +1218,6 @@ where
     }
 
     fn present_due(&mut self, now: f64) {
-        let draining = *self.machine.state() == State::Draining;
         let position = self.clock.position(now);
         while let Some(frame) = self.pending_frames.pop_front() {
             match judge_frame(frame.pts, position) {
@@ -1147,7 +1226,7 @@ where
                     break;
                 }
                 // The last picture stays on screen after the end, so it shows even when it arrives late.
-                FrameVerdict::DropLate if !(draining && self.pending_frames.is_empty()) => self.drop_late(frame),
+                FrameVerdict::DropLate if !(self.video_finished && self.pending_frames.is_empty()) => self.drop_late(frame),
                 FrameVerdict::Present | FrameVerdict::DropLate => {
                     if let Err(message) = self.present_frame(frame) {
                         self.fail(message);
