@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 
 use player_core::local_file::read_bounded;
@@ -68,7 +67,6 @@ pub struct Cue {
 pub struct EngineSub {
     source: SubTrack,
     cues: Vec<Cue>,
-    fed: HashSet<i64>,
     visible: bool,
 }
 
@@ -80,7 +78,6 @@ impl EngineSub {
         Ok(EngineSub {
             source: SubTrack { stream: Some(info.index), language: info.language.clone(), title: info.title.clone() },
             cues: Vec::new(),
-            fed: HashSet::new(),
             visible: true,
         })
     }
@@ -103,7 +100,6 @@ impl EngineSub {
         Ok(EngineSub {
             source: SubTrack { stream: None, language: None, title: Some(title) },
             cues,
-            fed: HashSet::new(),
             visible: true,
         })
     }
@@ -121,9 +117,6 @@ impl EngineSub {
     pub fn feed(&mut self, payload: &[u8], start: f64, duration: f64) {
         let start_ms = (start * 1000.0).round() as i64;
         let duration_ms = (duration * 1000.0).round().max(0.0) as i64;
-        if !self.fed.insert(start_ms) {
-            return;
-        }
         let text = markup_free(&String::from_utf8_lossy(payload));
         if text.trim().is_empty() {
             return;
@@ -131,8 +124,12 @@ impl EngineSub {
         let Some(end_ms) = start_ms.checked_add(duration_ms) else {
             return;
         };
-        let at = self.cues.partition_point(|cue| cue.start_ms <= start_ms);
-        self.cues.insert(at, Cue { start_ms, end_ms, text });
+        let cue = Cue { start_ms, end_ms, text };
+        let from = self.cues.partition_point(|known| known.start_ms < start_ms);
+        let to = self.cues.partition_point(|known| known.start_ms <= start_ms);
+        if !self.cues[from..to].contains(&cue) {
+            self.cues.insert(to, cue);
+        }
     }
 
     /// Every cue showing at `position_ms`, in start order, one per line.
@@ -379,9 +376,19 @@ mod tests {
         EngineSub {
             source: SubTrack { stream: Some(2), language: None, title: None },
             cues: Vec::new(),
-            fed: HashSet::new(),
             visible: true,
         }
+    }
+
+    #[test]
+    fn embedded_cues_that_start_together_all_show_once() {
+        let mut sub = embedded();
+        for _ in 0..2 {
+            sub.feed(b"Hello", 1.0, 2.0);
+            sub.feed(b"- Hi", 1.0, 1.0);
+        }
+        assert_eq!(sub.text_at(1500), "Hello\n- Hi");
+        assert_eq!(sub.text_at(2500), "Hello");
     }
 
     #[test]
