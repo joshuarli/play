@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 90
+Next: 99
 
 # Backlog
 
@@ -37,6 +37,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Prevalence measured** (sintel-trailer-1080p): integer copy positions cover 95.3% of luma pixels; of the fractional remainder, simple positions (horizontal-only 1.6%, vertical-only 1.6%, diagonal e/g/p/r averages 0.4%) cover 3.6% of all pixels vs 1.0% for the j/i/k/q cascade family — simple positions are ~78% of fractional pixel work. Chroma is bilinear-only (no cascade) with products c*sample <= 16320 fitting i16 but sums requiring widening multiply-add — the first genuine fearless_simd widening-op use case.
 - **First slice shipped (2026-12-16):** simple luma positions run on explicit fearless_simd i16x16 kernels — the key insight being that vertical positions (the cost center at ~550ns per 16x16 scalar-shaped) only vectorize in explicit rowwise form (24.5ns witness), which autovectorization cannot derive at any width. Integrated serial sintel decode improved ~5% (18.325s to 17.42s median, 4 interleaved rounds zero overlap), byte-exact across the conformance sweep. See docs/metrics.md.
 - **Post-slice profile (2026-12-16, serial sintel bench):** interpolation no longer registers in the decode profile at all (0.00% of samples; mc::gather 0.3%). The remaining chroma/cascade narrowing slices are therefore deprioritized — they chase cost that does not measure. If a future profile contradicts this, the slice order is: (1) chroma bilinear narrowing — for 8-bit the full bilinear sum is bounded by 255*64+32 = 16352 so plain i16 lanes suffice, no widening ops needed (widening only matters for 10-bit); (2) the j/i/k/q cascade positions, requiring ffmpeg-style per-position signedness tricks since intermediates reach ±428400; (3) direct gather16 eliminating the per-invocation i32→i16 window narrowing copy; (4) x86-64 qualification of any further kernels on instabox (the composition rule from the PLAY-78 verdict addendum applies: body textual inside kernel!, helpers small). Deblocking is again the top kernel cost (deblock_luma_mb 5.5% of serial samples) with entropy spread broad beneath it — kernel-level attention belongs there next, not here.
+
+### PLAY-98 · P2 · A playlist entry that cannot be opened ends the player
+
+- **Area:** Playlist
+- **Where:** `crates/player-app/src/app.rs` (`run`, `tick`).
+- **Problem:** When a file ends and the next entry cannot be opened, `tick` returns the error of `load_current` and `run` returns it too, so the player closes with entries left. A first entry that cannot be opened does the same at the start. A file that opens and fails while it plays is fine: the player goes on to the next entry. Found by reading the code for PLAY-97, not by a test.
+- **Recommendation:** Print the error, send `end-file` with reason `error`, and go on to the next entry. Stop after the last one. Compare with mpv first.
+- **Fix with:** none
+- **Effort:** S
 
 ## P3
 

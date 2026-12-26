@@ -128,7 +128,10 @@ impl TrackState {
                         entry.media_rate_int == 1 && entry.media_time >= 0
                     }) =>
             {
-                let segments: u64 = elst.entries.iter().map(|entry| entry.segment_duration).sum();
+                let segments = elst
+                    .entries
+                    .iter()
+                    .fold(0u64, |sum, entry| sum.saturating_add(entry.segment_duration));
                 let scaled = u128::from(segments)
                     * u128::from(timespan.timescale.get())
                     / u128::from(movie_timescale.max(1));
@@ -542,8 +545,13 @@ impl<'s> IsoMp4Reader<'s> {
         track.cur_seg = info.seg_idx;
 
         // Advance the track's next sample number and position.
-        track.next_sample += 1;
-        track.next_sample_pos = pos + u64::from(sample_data_desc.size);
+        track.next_sample = track
+            .next_sample
+            .checked_add(1)
+            .ok_or(Error::DecodeError("isomp4: sample number overflow"))?;
+        track.next_sample_pos = pos
+            .checked_add(u64::from(sample_data_desc.size))
+            .ok_or(Error::DecodeError("isomp4: sample outside of the stream"))?;
 
         Ok(Some(SampleDataInfo { pos, len: sample_data_desc.size }))
     }
@@ -555,6 +563,7 @@ impl<'s> IsoMp4Reader<'s> {
         // when the reader was instantiated.
         let last_seg = self.segs.last().expect("always at least one segment from moov atom");
         if last_seg.all_tracks_ended() {
+            self.iter.finish();
             return Ok(false);
         }
 
@@ -589,7 +598,7 @@ impl<'s> IsoMp4Reader<'s> {
                             self.segs.last().expect("always at least one segment from moov atom");
 
                         // Create a new segment for the moof atom.
-                        let seg = MoofSegment::new(moof, self.moov.clone(), last_seg.as_ref());
+                        let seg = MoofSegment::new(moof, self.moov.clone(), last_seg.as_ref())?;
 
                         // Segments should have a monotonic sequence number.
                         if seg.sequence_num() <= last_seg.sequence_num() {
@@ -609,7 +618,9 @@ impl<'s> IsoMp4Reader<'s> {
             }
         }
 
-        // If no atoms were returned above, then the end-of-stream has been reached.
+        // If no atoms were returned above, then the end-of-stream has been reached. The track may
+        // still be seeked back, and its samples read again.
+        self.iter.finish();
         Ok(false)
     }
 
@@ -640,7 +651,7 @@ impl<'s> IsoMp4Reader<'s> {
 
         let mut seg_skip = 0;
 
-        let seek_loc = 'locate: loop {
+        let mut seek_loc = 'locate: loop {
             // Iterate over all segments and attempt to find the segment and sample number that
             // contains the desired timestamp. Skip segments already examined.
             for (seg_idx, seg) in self.segs.iter().enumerate().skip(seg_skip) {
@@ -652,11 +663,33 @@ impl<'s> IsoMp4Reader<'s> {
                 seg_skip = seg_idx + 1;
             }
 
-            // Otherwise, try to read more segments from the stream.
+            // Otherwise, try to read more segments from the stream. A track that ends before the
+            // timestamp is left at its last sample, so that the other tracks can still be seeked.
             if !self.try_read_more_segments()? {
-                return seek_error(SeekErrorKind::OutOfRange);
+                let last = self.segs.iter().enumerate().rev().find_map(|(seg_idx, seg)| {
+                    let range = seg.track_sample_range(track_num);
+                    (!range.is_empty()).then(|| SeekLocation { seg_idx, sample_num: range.end - 1 })
+                });
+
+                match last {
+                    Some(last) => break 'locate last,
+                    None => return seek_error(SeekErrorKind::OutOfRange),
+                }
             }
         };
+
+        // Decoding can only start from a sync sample, which may be in an earlier segment. If there
+        // is none, start from the sample itself.
+        let mut last_sample = seek_loc.sample_num;
+
+        for (seg_idx, seg) in self.segs[..=seek_loc.seg_idx].iter().enumerate().rev() {
+            if let Some(sample_num) = seg.sync_sample(track_num, last_sample, ts.get() as u64)? {
+                seek_loc = SeekLocation { seg_idx, sample_num };
+                break;
+            }
+
+            last_sample = seg.track_sample_range(track_num).start.saturating_sub(1);
+        }
 
         let seg = &self.segs[seek_loc.seg_idx];
 
@@ -675,16 +708,17 @@ impl<'s> IsoMp4Reader<'s> {
         // Get the sample information.
         let data_desc = seg.sample_data(track_num, seek_loc.sample_num, true)?;
 
+        let sample_pos = match data_desc.offset.and_then(|o| data_desc.base_pos.checked_add(o)) {
+            Some(pos) => pos,
+            None => return seek_error(SeekErrorKind::OutOfRange),
+        };
+
         // Update the track's next sample information to point to the seeked sample.
         let track = &mut self.track_states[track_num];
 
         track.cur_seg = seek_loc.seg_idx;
         track.next_sample = seek_loc.sample_num;
-        track.next_sample_pos = data_desc.base_pos
-            + match data_desc.offset {
-                Some(o) => o,
-                None => return seek_error(SeekErrorKind::OutOfRange),
-            };
+        track.next_sample_pos = sample_pos;
 
         debug!(
             "seeked track_num={} (track_id={}) to packet_ts={} (delta={})",
