@@ -406,6 +406,36 @@
         "h264"
       ]
     },
+    "mp4-short-audio": {
+      "audio": [
+        "aac"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "short-audio.mp4",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "h264"
+      ]
+    },
+    "mp4-short-audio-fragments": {
+      "audio": [
+        "aac"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "short-audio-fragments.mp4",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "h264"
+      ]
+    },
     "mpeg4": {
       "audio": [
         "mp3"

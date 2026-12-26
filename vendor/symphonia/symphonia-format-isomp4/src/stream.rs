@@ -53,6 +53,10 @@ pub trait StreamSegment: Send + Sync {
     // `track_num`.
     fn ts_sample(&self, track_num: usize, ts: u64) -> Result<Option<u32>>;
 
+    /// Get the sample number of the last sample in this segment, at or before `sample_num`, from
+    /// which decoding of the track `track_num` can start and that is presented at or before `ts`.
+    fn sync_sample(&self, track_num: usize, sample_num: u32, ts: u64) -> Result<Option<u32>>;
+
     /// Get the byte position of the group of samples containing the sample indicated by
     /// `sample_num` for track `track_num`, and it's size.
     ///
@@ -217,6 +221,48 @@ impl StreamSegment for MoofSegment {
         Ok(None)
     }
 
+    fn sync_sample(&self, track_num: usize, sample_num: u32, ts: u64) -> Result<Option<u32>> {
+        let Some(traf) = self.try_get_traf(track_num)
+        else {
+            return Ok(None);
+        };
+
+        let default_flags = match (traf.tfhd.default_sample_flags, self.moov.mvex.as_ref()) {
+            (Some(flags), _) => flags,
+            (None, Some(mvex)) => mvex.trexs[track_num].default_sample_flags,
+            _ => return decode_error("isomp4: fragmented stream missing mvex atom"),
+        };
+
+        // Track runs, in order, with the number of their first sample.
+        let mut runs = Vec::with_capacity(traf.truns.len());
+        let mut first_sample = self.seq[track_num].first_sample;
+
+        for trun in traf.truns.iter() {
+            runs.push((first_sample, trun));
+            first_sample += trun.sample_count;
+        }
+
+        // Search from the requested sample backwards.
+        for (first_sample, trun) in runs.into_iter().rev() {
+            let Some(last) = sample_num.checked_sub(first_sample)
+            else {
+                continue;
+            };
+
+            let count = trun.sync_candidates(default_flags).min(last.saturating_add(1));
+            let sync_samples = (0..count)
+                .rev()
+                .filter(|num| trun.is_sync_sample(*num, default_flags))
+                .map(|num| first_sample + num);
+
+            if let Some(sample_num) = first_presented_by(self, track_num, sync_samples, ts)? {
+                return Ok(Some(sample_num));
+            }
+        }
+
+        Ok(None)
+    }
+
     fn sample_data(
         &self,
         track_num: usize,
@@ -299,6 +345,22 @@ impl StreamSegment for MoofSegment {
         let track = &self.seq[track_num];
         track.first_ts..track.first_ts + track.total_sample_duration
     }
+}
+
+/// Get the first of `sample_nums` that is presented at or before `ts`.
+fn first_presented_by<S: StreamSegment>(
+    seg: &S,
+    track_num: usize,
+    sample_nums: impl Iterator<Item = u32>,
+    ts: u64,
+) -> Result<Option<u32>> {
+    for sample_num in sample_nums {
+        if seg.sample_timing(track_num, sample_num)?.is_some_and(|timing| timing.ts <= ts) {
+            return Ok(Some(sample_num));
+        }
+    }
+
+    Ok(None)
 }
 
 fn get_chunk_offset(
@@ -402,6 +464,22 @@ impl StreamSegment for MoovSegment {
 
         // Find the sample timestamp. Note, complexity of O(N).
         Ok(trak.mdia.minf.stbl.stts.find_sample_for_timestamp(ts))
+    }
+
+    fn sync_sample(&self, track_num: usize, sample_num: u32, ts: u64) -> Result<Option<u32>> {
+        debug_assert!(track_num < self.moov.traks.len());
+
+        match &self.moov.traks[track_num].mdia.minf.stbl.stss {
+            Some(stss) => {
+                let count = stss.sample_nums.partition_point(|num| *num <= sample_num);
+                first_presented_by(self, track_num, stss.sample_nums[..count].iter().rev().copied(), ts)
+            }
+            // Without the atom, decoding can start from any sample.
+            None => {
+                let range = self.track_sample_range(track_num);
+                Ok(range.contains(&sample_num).then_some(sample_num))
+            }
+        }
     }
 
     fn sample_data(
