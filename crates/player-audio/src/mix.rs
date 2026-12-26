@@ -44,30 +44,27 @@ pub fn layout_of(channels: &Channels) -> Option<Layout> {
     }
 }
 
-pub fn channel_index(channels: &Channels, position: Position) -> Option<usize> {
-    match channels {
-        Channels::Positioned(positions) => {
-            let bits = positions.bits();
-            (bits & position.bits() != 0)
-                .then(|| (bits & (position.bits() - 1)).count_ones() as usize)
-        }
-        Channels::Discrete(count) => {
-            let order = [
-                Position::FRONT_LEFT,
-                Position::FRONT_RIGHT,
-                Position::FRONT_CENTER,
-                Position::LFE1,
-                Position::REAR_LEFT,
-                Position::REAR_RIGHT,
-                Position::SIDE_LEFT,
-                Position::SIDE_RIGHT,
-            ];
-            order
-                .iter()
-                .position(|candidate| candidate.bits() == position.bits())
-                .filter(|position| *position < *count as usize)
-        }
-        _ => None,
+/// The position of each channel, in the order of the samples in a frame.
+fn positions(channels: &Channels) -> Vec<Position> {
+    let bits = match channels {
+        Channels::Positioned(positions) => positions.bits(),
+        Channels::Discrete(count) => Position::usual_for_count(u32::from(*count)).map_or(0, |positions| positions.bits()),
+        _ => 0,
+    };
+    (0..u64::BITS).map(|shift| 1 << shift).filter(|bit| bits & bit != 0).map(Position::from_bits_retain).collect()
+}
+
+/// How much of a channel goes to the left and to the right. The LFE channels are deliberately omitted.
+fn stereo_gains(position: Position) -> (f32, f32) {
+    match position {
+        Position::FRONT_LEFT | Position::FRONT_LEFT_CENTER => (1.0, 0.0),
+        Position::FRONT_RIGHT | Position::FRONT_RIGHT_CENTER => (0.0, 1.0),
+        Position::FRONT_CENTER => (CENTRE_MIX, CENTRE_MIX),
+        Position::REAR_LEFT | Position::SIDE_LEFT | Position::TOP_FRONT_LEFT | Position::TOP_REAR_LEFT => (CENTRE_MIX, 0.0),
+        Position::REAR_RIGHT | Position::SIDE_RIGHT | Position::TOP_FRONT_RIGHT | Position::TOP_REAR_RIGHT => (0.0, CENTRE_MIX),
+        Position::LFE1 | Position::LFE2 => (0.0, 0.0),
+        // The rear centre and the others: as loud as a surround channel, between the two sides.
+        _ => (0.5, 0.5),
     }
 }
 
@@ -97,58 +94,26 @@ pub fn mix_into(input: &[f32], from: &Channels, to: Layout, output: &mut Vec<f32
         }
         return;
     }
-    let at = |frame: &[f32], position: Position| -> f32 {
-        channel_index(from, position).map_or(0.0, |index| frame[index])
+    let positions = positions(from);
+    // Channels that have no place, like those of an Ambisonic recording, start with one that holds the sound from
+    // all around.
+    let gains: Vec<(f32, f32)> = (0..from_count)
+        .map(|index| match positions.get(index) {
+            Some(position) => stereo_gains(*position),
+            None if positions.is_empty() && index == 0 => (CENTRE_MIX, CENTRE_MIX),
+            None => (0.0, 0.0),
+        })
+        .collect();
+    let mix = |frame: &[f32], gain: fn(&(f32, f32)) -> f32| -> f32 {
+        frame.iter().zip(&gains).map(|(sample, gains)| sample * gain(gains)).sum()
     };
-    match to {
-        Layout::Mono => {
-            // Fold the stereo downmix to mono: front channels have half gain,
-            // centre and surrounds retain the stereo mix coefficients. Other
-            // positioned channels contribute at half gain; both LFE channels
-            // are deliberately omitted. The sum may exceed full scale.
-            for frame in input.chunks_exact(from_count) {
-                let mut value = 0.0;
-                for (index, sample) in frame.iter().enumerate() {
-                    let mask = match from {
-                        Channels::Positioned(positions) => (0..64)
-                            .filter(|shift| positions.bits() & (1u64 << shift) != 0)
-                            .nth(index).map_or(0, |shift| 1u64 << shift),
-                        Channels::Discrete(_) => [
-                            Position::FRONT_LEFT, Position::FRONT_RIGHT,
-                            Position::FRONT_CENTER, Position::LFE1,
-                            Position::REAR_LEFT, Position::REAR_RIGHT,
-                            Position::SIDE_LEFT, Position::SIDE_RIGHT,
-                        ].get(index).map_or(0, |position| position.bits()),
-                        _ => 0,
-                    };
-                    if mask & (Position::LFE1.bits() | Position::LFE2.bits()) != 0 {
-                        continue;
-                    }
-                    let gain = if mask == Position::FRONT_CENTER.bits() {
-                        CENTRE_MIX
-                    } else if mask & (Position::REAR_LEFT | Position::REAR_RIGHT
-                        | Position::SIDE_LEFT | Position::SIDE_RIGHT).bits() != 0 {
-                        0.5 * CENTRE_MIX
-                    } else {
-                        0.5
-                    };
-                    value += sample * gain;
-                }
-                output.push(value);
-            }
-        }
-        Layout::Stereo => {
-            for frame in input.chunks_exact(from_count) {
-                let left = at(frame, Position::FRONT_LEFT)
-                    + CENTRE_MIX * at(frame, Position::FRONT_CENTER)
-                    + CENTRE_MIX * at(frame, Position::REAR_LEFT)
-                    + CENTRE_MIX * at(frame, Position::SIDE_LEFT);
-                let right = at(frame, Position::FRONT_RIGHT)
-                    + CENTRE_MIX * at(frame, Position::FRONT_CENTER)
-                    + CENTRE_MIX * at(frame, Position::REAR_RIGHT)
-                    + CENTRE_MIX * at(frame, Position::SIDE_RIGHT);
-                output.push(left);
-                output.push(right);
+    for frame in input.chunks_exact(from_count) {
+        match to {
+            // Half of each side. The sum may exceed full scale.
+            Layout::Mono => output.push(mix(frame, |(left, right)| (left + right) / 2.0)),
+            Layout::Stereo => {
+                output.push(mix(frame, |(left, _)| *left));
+                output.push(mix(frame, |(_, right)| *right));
             }
         }
     }
@@ -186,14 +151,48 @@ mod tests {
     }
 
     #[test]
-    fn channel_index_follows_position_bit_order() {
-        let channels = Channels::Positioned(
-            Position::FRONT_LEFT | Position::FRONT_LEFT_CENTER | Position::SIDE_LEFT,
-        );
-        assert_eq!(channel_index(&channels, Position::FRONT_LEFT), Some(0));
-        assert_eq!(channel_index(&channels, Position::FRONT_LEFT_CENTER), Some(1));
-        assert_eq!(channel_index(&channels, Position::SIDE_LEFT), Some(2));
-        assert_eq!(channel_index(&channels, Position::FRONT_RIGHT), None);
+    fn every_channel_but_the_lfe_is_heard() {
+        let front = Position::FRONT_LEFT | Position::FRONT_RIGHT;
+        let wide = Position::FRONT_LEFT_CENTER | Position::FRONT_RIGHT_CENTER;
+        let (c, h) = (CENTRE_MIX, 0.5);
+        for (name, channels, expected) in [
+            (
+                "4.0",
+                Channels::Positioned(front | Position::FRONT_CENTER | Position::REAR_CENTER),
+                vec![(1.0, 0.0), (0.0, 1.0), (c, c), (h, h)],
+            ),
+            (
+                "7.1 wide",
+                Channels::Positioned(Position::from_count(8).unwrap()),
+                vec![(1.0, 0.0), (0.0, 1.0), (c, c), (0.0, 0.0), (c, 0.0), (0.0, c), (1.0, 0.0), (0.0, 1.0)],
+            ),
+            ("front and wide", Channels::Positioned(front | wide), vec![(1.0, 0.0), (0.0, 1.0), (1.0, 0.0), (0.0, 1.0)]),
+            ("3", Channels::Discrete(3), vec![(1.0, 0.0), (0.0, 1.0), (c, c)]),
+            ("4", Channels::Discrete(4), vec![(1.0, 0.0), (0.0, 1.0), (c, 0.0), (0.0, c)]),
+            ("5", Channels::Discrete(5), vec![(1.0, 0.0), (0.0, 1.0), (c, c), (c, 0.0), (0.0, c)]),
+            ("6", Channels::Discrete(6), vec![(1.0, 0.0), (0.0, 1.0), (c, c), (0.0, 0.0), (c, 0.0), (0.0, c)]),
+            (
+                "7",
+                Channels::Discrete(7),
+                vec![(1.0, 0.0), (0.0, 1.0), (c, c), (0.0, 0.0), (h, h), (c, 0.0), (0.0, c)],
+            ),
+            (
+                "8",
+                Channels::Discrete(8),
+                vec![(1.0, 0.0), (0.0, 1.0), (c, c), (0.0, 0.0), (c, 0.0), (0.0, c), (c, 0.0), (0.0, c)],
+            ),
+        ] {
+            assert_eq!(channels.count(), expected.len());
+            for (index, (left, right)) in expected.into_iter().enumerate() {
+                let mut frame = vec![0.0; channels.count()];
+                frame[index] = 1.0;
+                let mut output = Vec::new();
+                mix_into(&frame, &channels, Layout::Stereo, &mut output);
+                assert_eq!(output, [left, right], "{name}, channel {index}");
+                mix_into(&frame, &channels, Layout::Mono, &mut output);
+                assert_eq!(output, [(left + right) / 2.0], "{name}, channel {index}, in mono");
+            }
+        }
     }
 
     #[test]

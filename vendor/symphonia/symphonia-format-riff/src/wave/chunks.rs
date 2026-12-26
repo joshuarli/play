@@ -338,6 +338,8 @@ impl WaveFormatChunk {
                 // channel components.
                 map_amb_channel_count(num_channels)?
             }
+            // No mask is given.
+            _ if channel_mask == 0 => map_wave_channel_count(num_channels)?,
             _ => {
                 // For PCM audio, use the channel mask and number of channels to map to positioned
                 // channels.
@@ -721,7 +723,7 @@ fn map_wave_channel_count(count: u16) -> Result<Channels> {
     // There must be atleast one channel.
     (1..)
         .contains(&count)
-        .then(|| Position::from_count(u32::from(count)))
+        .then(|| Position::usual_for_count(u32::from(count)))
         .flatten()
         .map(Channels::Positioned)
         .ok_or(Error::DecodeError("riff: invalid channel count"))
@@ -738,6 +740,16 @@ fn test_map_wave_channel_count() {
     for i in 27..u16::MAX {
         assert!(map_wave_channel_count(i).is_err());
     }
+
+    for i in 1..27 {
+        assert_eq!(map_wave_channel_count(i).unwrap().count(), usize::from(i));
+    }
+
+    let quad = Position::FRONT_LEFT
+        | Position::FRONT_RIGHT
+        | Position::REAR_LEFT
+        | Position::REAR_RIGHT;
+    assert_eq!(map_wave_channel_count(4).unwrap(), Channels::Positioned(quad));
 }
 
 /// Map a channel count to a set of Ambisonic B-format components.
