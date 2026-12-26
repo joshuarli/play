@@ -2421,6 +2421,15 @@ mod tests {
         assert_eq!(kinds, [StreamKind::Video, StreamKind::Audio]);
     }
 
+    /// x265 writes its settings into the header.
+    #[test]
+    fn an_mp4_with_the_settings_of_x265_opens() {
+        let mut session = open_small("hevc-x265-settings.mp4");
+        assert_eq!(session.streams()[0].codec_name, "hevc");
+        assert!(session.streams()[0].extradata.len() > 1024);
+        session.read_packet().expect("a packet follows");
+    }
+
     /// Each of these files once ended the player.
     #[test]
     fn damaged_mp4_numbers_are_an_error_not_a_stop() {
