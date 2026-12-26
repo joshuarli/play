@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 81
+Next: 82
 
 # Backlog
 
@@ -149,15 +149,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** test-audit
 - **Effort:** S
 
-### PLAY-57 · P3 · The IPC socket reads unbounded input and rescans it on every poll
-
-- **Area:** Concurrency
-- **Where:** `crates/player-app/src/ipc.rs:28` (`IpcServer::poll`).
-- **Problem:** The IPC server appends all available input to `client.buffer` and rescans it from the start for a newline on every poll. An unterminated line can grow memory and delay later commands. The historical local reproduction increased RSS from 12 MB to 56 MB and took 43.2 s to send 32 MiB. The 8 MiB limit added in PR #54 bounds queued replies to slow readers. Incoming lines still have no size limit.
-- **Recommendation:** Cap one line (for example 1 MiB): past the cap discard to the next newline and reply with an error, or close the client. Scan only the new bytes for the newline. Add an ipc.rs test that feeds an oversized line and asserts the bound and that a later valid line is answered; prove it with the cap removed.
-- **Fix with:** security
-- **Effort:** S
-
 ### PLAY-58 · P3 · File names with control characters reach the terminal unsanitized
 
 - **Area:** Security
@@ -212,12 +203,12 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** root-cause
 - **Effort:** S
 
-### PLAY-64 · P3 · Production expects block a presentation-wide expect_used deny
+### PLAY-64 · P3 · Production presentation code still calls expect
 
 - **Area:** Types · presentation
-- **Where:** `crates/player-overlay/src/text/linux.rs:690`, `crates/player-overlay/src/text/linux.rs:810`, `crates/player-overlay/src/text/linux.rs:1052`, `crates/player-overlay/build.rs:17`, `crates/player-display/tests/present.rs`, `clippy.toml`.
-- **Problem:** The playback crates deny `unwrap` and `expect` in production. The presentation crates still have `expect` calls in Linux text rendering and the overlay build script. Presentation test helpers also use `expect` and the workspace Clippy configuration already allows it in tests.
-- **Recommendation:** Replace the production `expect` calls with explicit handling and extend the unwrap/expect deny to the presentation crates. Verify the diagnostics with `make lint` in the musl container and run the Linux typography and Wayland presentation tests.
+- **Where:** `crates/player-overlay/src/text/linux.rs:690`, `crates/player-overlay/src/text/linux.rs:810`, `crates/player-overlay/src/text/linux.rs:1052`, `crates/player-overlay/build.rs:17`, `crates/player-display/tests/present.rs`.
+- **Problem:** The playback crates avoid `unwrap` and `expect` in production. The presentation crates still have `expect` calls in Linux text rendering and the overlay build script. Presentation test helpers also use `expect`, which is fine in tests.
+- **Recommendation:** Replace the production `expect` calls with explicit handling. Check the crates with `make lint` in the musl container and run the Linux typography and Wayland presentation tests.
 - **Fix with:** typing-audit
 - **Effort:** S
 
