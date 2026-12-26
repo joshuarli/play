@@ -530,7 +530,7 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
             Some(CodecParameters::Audio(params)) => {
                 let channel_mask = match &params.channels {
                     Some(Channels::Positioned(positions)) => positions.bits(),
-                    Some(Channels::Discrete(count)) => symphonia::core::audio::Position::from_count(u32::from(*count)).map_or(0, |positions| positions.bits()),
+                    Some(Channels::Discrete(count)) => symphonia::core::audio::Position::usual_for_count(u32::from(*count)).map_or(0, |positions| positions.bits()),
                     _ => 0,
                 };
                 let extradata = params.extra_data.as_ref().map_or_else(Vec::new, |data| data.to_vec());

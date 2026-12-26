@@ -250,6 +250,34 @@ mod tests {
     }
 
     #[test]
+    fn channels_without_a_speaker_list_go_to_their_usual_side() {
+        // Which side each channel is on: left, right, both or neither.
+        for sides in ["LRLR", "LRBLR", "LRB-LR", "LRB-BLR", "LRB-LRLR"] {
+            for (channel, side) in sides.char_indices() {
+                let count = sides.len();
+                let sound: Vec<u8> = (0..800 * count)
+                    .flat_map(|at| (if at % count == channel { 8000i16 } else { 0 }).to_le_bytes())
+                    .collect();
+                let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0".to_vec();
+                bytes.extend_from_slice(&(count as u16).to_le_bytes());
+                bytes.extend_from_slice(&8000u32.to_le_bytes());
+                bytes.extend_from_slice(&(16000 * count as u32).to_le_bytes());
+                bytes.extend_from_slice(&(2 * count as u16).to_le_bytes());
+                bytes.extend_from_slice(b"\x10\0data");
+                bytes.extend_from_slice(&(sound.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&sound);
+                let path = std::env::temp_dir().join(format!("sides-{}.wav", std::process::id()));
+                std::fs::write(&path, bytes).expect("copy writes");
+                let pcm = open(path.to_str().expect("a UTF-8 path"), 8000).drain_all().expect("drains");
+                std::fs::remove_file(&path).expect("copy removes");
+                let heard = [pcm[800] > 0.1, pcm[801] > 0.1];
+                let expected = [matches!(side, 'L' | 'B'), matches!(side, 'R' | 'B')];
+                assert_eq!(heard, expected, "channel {channel} of {sides}");
+            }
+        }
+    }
+
+    #[test]
     fn wrong_lengths_in_a_file_do_not_hide_its_sound() {
         let play = |name: &str, ext: &str, bytes: &[u8]| {
             let path = std::env::temp_dir().join(format!("wrong-length-{}.{ext}", std::process::id()));
