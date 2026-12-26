@@ -656,6 +656,27 @@ def pty_finish(proc, master, buf, keys=b"q", timeout=6):
     return bytes(buf), stderr
 
 
+def tui_keys_and_failures(results, tone):
+    """The keys the bottom line names, and the reason a file does not play."""
+    broken = TMP / "tui-broken.wav"
+    broken.write_text("not a sound\n")
+    base = ["--no-config", "--tui", "--ao=null"]
+    for keys, expected in ((b"+", b"VOL  45%"), (b"-", b"VOL  35%")):
+        proc, master, buf = pty_session([*base, "--volume=40", "--pause=yes", tone], wait_for=b"space pause")
+        os.write(master, keys)
+        buf, stderr = pty_finish(proc, master, buf, keys=b"q")
+        results.check(f"tui: {keys.decode()} changes the volume", expected in buf and proc.returncode == 0,
+                      f"exit {proc.returncode}: {stderr[-300:]}")
+    reason = b"failed to open tui-broken.wav: "
+    proc, master, buf = pty_session([*base, "--start=2", tone, broken], wait_for=reason)
+    results.check("tui: the reason a file does not play stays on the screen", reason in buf,
+                  ANSI_RE.sub("", bytes(buf).decode("utf-8", "replace"))[-400:])
+    buf, stderr = pty_finish(proc, master, buf)
+    results.check("tui: a file that does not play leaves the exit status", proc.returncode == 0,
+                  f"exit {proc.returncode}: {stderr[-300:]}")
+    broken.unlink()
+
+
 def gate_tui(results, args):
     entry = fixture_entry("audio-cover")
     path = fixture_path(entry)
@@ -945,6 +966,9 @@ def gate_tui(results, args):
                     os.close(master)
                 except OSError:
                     pass
+
+    tui_keys_and_failures(results, fixture_path(fixture_entry("audio-wav")))
+
 
 def gate_play(results, args):
     name = args[0] if args else "h264"

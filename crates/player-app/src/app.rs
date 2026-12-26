@@ -84,6 +84,10 @@ pub struct App {
     pending_failure: Option<String>,
     /// How many playlist entries could not be opened.
     unopened: usize,
+    /// Why a file did not play, for the terminal player to show, and whether a file has started since.
+    failure: Option<(String, bool)>,
+    /// The terminal player draws over what is printed to its terminal.
+    on_terminal: bool,
     pending_pause: Option<bool>,
     seek_restarted: u64,
     deferred_events: Vec<NativeValue>,
@@ -141,6 +145,8 @@ impl App {
             idle_sent: false,
             pending_failure: None,
             unopened: 0,
+            failure: None,
+            on_terminal: false,
             pending_pause: None,
             seek_restarted: 0,
             deferred_events: Vec::new(),
@@ -323,14 +329,18 @@ impl App {
         for index in entries {
             self.playlist.set_current(Some(index));
             let error = match self.load_current() {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    // It stays while the file after it plays, or it would be gone at once.
+                    self.failure = self.failure.take().filter(|(_, is_old)| !is_old).map(|(text, _)| (text, true));
+                    return Ok(());
+                }
                 Err(error) => error,
             };
             self.unload();
             match error {
                 LoadError::Player(message) => return Err(message),
                 LoadError::Entry(message) => {
-                    eprintln!("player: {}", printable(&message));
+                    self.report_failure(&message);
                     self.unopened += 1;
                     self.defer_end_file("error");
                 }
@@ -731,7 +741,9 @@ impl App {
         }
         if self.options.tui {
             self.options.quiet = true;
+            self.on_terminal = true;
             let result = player_tui::run(self);
+            self.on_terminal = false;
             self.shutdown();
             return result;
         }
@@ -1030,7 +1042,7 @@ impl App {
     pub fn tick(&mut self) -> Result<(), String> {
         self.flush_deferred();
         if let Some(message) = self.pending_failure.take() {
-            eprintln!("player: {}", printable(&message));
+            self.report_failure(&message);
             self.defer_end_file("error");
             self.end_sent = true;
         }
@@ -1110,8 +1122,20 @@ impl App {
         self.defer_eof_reconfigs();
         self.defer_end_file(if failed { "error" } else { "eof" });
         if let Some(error) = error {
-            eprintln!("player: {}", printable(error));
+            self.report_failure(error);
         }
+    }
+
+    fn report_failure(&mut self, message: &str) {
+        if !self.on_terminal || !std::io::stderr().is_terminal() {
+            eprintln!("player: {}", printable(message));
+        }
+        // A long path would push the reason off the line.
+        let short = self.playlist.current_entry().and_then(|entry| {
+            let name = Path::new(&entry.path).file_name()?.to_str()?;
+            Some(message.replacen(&entry.path, name, 1))
+        });
+        self.failure = Some((printable(short.as_deref().unwrap_or(message)), false));
     }
 
     fn sync_eof(&mut self, ended: bool, paused: bool) {
@@ -1862,10 +1886,12 @@ impl TuiPlayer for App {
             playing: !self.paused && !path.is_empty(),
             volume: status.volume as f64,
             muted: status.muted,
+            failure: self.failure.as_ref().map(|(text, _)| text.clone()),
         }
     }
 
     fn control(&mut self, control: Control) -> Result<(), String> {
+        self.failure = None;
         match control {
             Control::Pause => self.set_paused(!self.paused),
             Control::Seek(delta) => {
@@ -2212,6 +2238,29 @@ mod tests {
         app.play_first(4..5).unwrap();
         assert_eq!((app.backend.is_some(), app.unopened), (false, 5));
         assert_eq!(app.unopened_result(), Err("5 files could not be opened".to_owned()));
+    }
+
+    #[test]
+    fn the_terminal_player_says_why_a_file_does_not_play_until_a_key_or_the_file_after_next() {
+        let sound = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures/audio-wav.wav");
+        let sound = sound.to_str().unwrap();
+        let mut app = App::new(Options { tui: true, null_audio: true, quiet: true, ..Options::default() });
+        for path in [sound, "/no/such/2.wav", sound, sound, "/no/such/5\x1b.wav"] {
+            app.playlist.push(playlist::Entry { path: path.to_owned(), title: None });
+        }
+        let failure = |app: &mut App| TuiPlayer::snapshot(app).failure.unwrap_or_default();
+        app.play_first(0..5).unwrap();
+        assert_eq!(failure(&mut app), "");
+        app.playlist_next().unwrap();
+        assert_eq!(app.playlist.current(), Some(2));
+        assert!(failure(&mut app).starts_with("failed to open 2.wav: "), "{}", failure(&mut app));
+        app.playlist_next().unwrap();
+        assert_eq!((app.playlist.current(), failure(&mut app)), (Some(3), String::new()));
+        TuiPlayer::control(&mut app, Control::Next).unwrap();
+        assert!(app.backend.is_none());
+        assert!(failure(&mut app).starts_with("failed to open 5\\u{1b}.wav: "), "{}", failure(&mut app));
+        TuiPlayer::control(&mut app, Control::Mute).unwrap();
+        assert_eq!(failure(&mut app), "");
     }
 
     #[test]
