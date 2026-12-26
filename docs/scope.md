@@ -15,6 +15,8 @@ A path keeps the bytes it came with, so a name that isn't UTF-8 plays. JSON is t
 
 A file plays when Play can read at least one of its sound or picture tracks. The tracks it can't read, such as a camera's time code or sound in AC-3, are left out: they are named on standard error and for four seconds on the screen, and are not in `track-list`. A file with no track to play ends with an error that names them all.
 
+A file with a damaged part plays on after it: Play leaves out only what can't be read or decoded, with silence and the last picture in its place, and sound and picture stay in time. It says so once per file, on standard error or in the terminal player. A file in which nothing can be decoded ends with an error. An MP3 without a container has no times, so what follows the damage comes earlier by the length of what is gone.
+
 The local-only gate creates a hostile temporary `HOME` with `mpv.conf`, `input.conf`, and a nonexistent script. Playback succeeds without loading them, and a positive control asserts that the config's `volume=42` did not take effect.
 
 ## Retained modules

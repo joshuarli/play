@@ -885,6 +885,7 @@ fn hevc_decoder(extradata: &[u8]) -> Result<HevcState, String> {
 fn rav1d_decoder() -> Result<rav1d::rust_api::Decoder, String> {
     let mut settings = rav1d::rust_api::Settings::new();
     settings.set_n_threads(u32::try_from(thread_count()).unwrap_or(1));
+    settings.disable_logger();
     rav1d::rust_api::Decoder::with_settings(&settings).map_err(|error| format!("rav1d open failed: {error}"))
 }
 
@@ -1476,10 +1477,13 @@ impl VideoSession {
                     let at = state.pts_queue.partition_point(|&value| value < pts);
                     state.pts_queue.insert(at, pts);
                 }
-                state
-                    .decoder
-                    .decode_with_pts(data, pts_ticks)
-                    .map_err(|error| format!("mpeg4 decode failed: {error}"))?
+                state.decoder.decode_with_pts(data, pts_ticks).map_err(|error| {
+                    // No picture comes for this time, and a later one must not take it.
+                    if let Some(at) = pts_ticks.and_then(|pts| state.pts_queue.iter().position(|&value| value == pts)) {
+                        state.pts_queue.remove(at);
+                    }
+                    format!("mpeg4 decode failed: {error}")
+                })?
             };
             let mut converted = Vec::new();
             for frame in frames {

@@ -55,6 +55,8 @@ pub struct LogicalStream {
     prev_page_info: Option<PageInfo>,
     start_bound: Option<Bound>,
     end_bound: Option<Bound>,
+    /// A page is missing before the last one that was read.
+    has_gap: bool,
 }
 
 impl LogicalStream {
@@ -69,7 +71,13 @@ impl LogicalStream {
             prev_page_info: None,
             start_bound: None,
             end_bound: None,
+            has_gap: false,
         }
+    }
+
+    /// Returns `true` once if a page was missing before the last one that was read.
+    pub fn take_gap(&mut self) -> bool {
+        std::mem::take(&mut self.has_gap)
     }
 
     /// Reset the logical stream after a page discontinuity.
@@ -112,7 +120,14 @@ impl LogicalStream {
 
         // If the last sequence number is available, detect non-monotonicity and discontinuities
         // in the stream. In these cases, clear any partial packet data.
-        if let Some(last_ts) = &self.prev_page_info {
+        if let Some(last_ts) = &mut self.prev_page_info {
+            // The packets of this page don't follow those of the last one then, so their time has to
+            // come from this page alone.
+            if page.header.sequence.wrapping_sub(last_ts.seq) > 1 {
+                last_ts.end_ts = None;
+                self.has_gap = true;
+            }
+
             if page.header.sequence < last_ts.seq {
                 warn!("detected stream page non-monotonicity");
                 self.part_len = 0;

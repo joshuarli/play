@@ -21,6 +21,11 @@ const PRESENTED_CHANNEL_DEPTH: usize = 4;
 const STATUS_PUBLISH_INTERVAL: f64 = 0.010;
 const MAX_WAIT_SECONDS: f64 = 0.05;
 
+/// Reading ends after this many failures in a row. A damaged table can fail for each sample it lists.
+const READ_FAILURES: usize = 10_000;
+/// No gap is longer after the stated end of a file, in seconds.
+const TIME_GAP_LIMIT: f64 = 10.0;
+
 pub struct EngineDemux {
     session: MediaSession,
     audio_streams: Vec<usize>,
@@ -28,6 +33,10 @@ pub struct EngineDemux {
     selected_video: Option<usize>,
     sub_streams: Vec<usize>,
     duration: f64,
+    /// What comes after the damage that was just told of.
+    after_damage: Option<DemuxEvent>,
+    /// The latest time of what was read, or the last seek's target.
+    latest: f64,
 }
 
 impl EngineDemux {
@@ -71,7 +80,15 @@ impl EngineDemux {
             selected_video,
             sub_streams: subs,
             duration,
+            after_damage: None,
+            latest: 0.0,
         })
+    }
+
+    /// Whether waiting for this time would hold up the end, because it's damaged. A file can be longer than it says, so
+    /// what goes on from the packets before is right.
+    fn is_out_of_reach(&self, seconds: f64) -> bool {
+        self.duration > 0.0 && seconds > self.duration.max(self.latest) + TIME_GAP_LIMIT
     }
 
     pub fn audio_streams(&self) -> &[usize] {
@@ -127,10 +144,22 @@ impl Demuxer for EngineDemux {
     }
 
     fn read(&mut self) -> DemuxEvent {
-        loop {
+        if let Some(event) = self.after_damage.take() {
+            return event;
+        }
+        let mut damage = None;
+        let mut failures = 0;
+        let event = loop {
             match self.session.read_packet() {
-                Err(MediaError::Eof) => return DemuxEvent::Eof,
-                Err(other) => return DemuxEvent::Error(other.to_string()),
+                Err(MediaError::Damaged(message)) => {
+                    damage.get_or_insert(message);
+                    failures += 1;
+                    if failures == READ_FAILURES {
+                        break DemuxEvent::Eof;
+                    }
+                }
+                Err(MediaError::Eof) => break DemuxEvent::Eof,
+                Err(other) => break DemuxEvent::Error(other.to_string()),
                 Ok(packet) => {
                     let kind = if Some(packet.stream_index) == self.selected {
                         StreamKind::Audio
@@ -141,21 +170,37 @@ impl Demuxer for EngineDemux {
                     } else {
                         continue;
                     };
-                    return DemuxEvent::Packet(Packet {
+                    let has_damaged_time = packet.pts_seconds.is_some_and(|pts| self.is_out_of_reach(pts));
+                    if has_damaged_time {
+                        damage.get_or_insert_with(|| "invalid data: a time long after the end".to_owned());
+                    } else if kind != StreamKind::Subtitle {
+                        self.latest = self.latest.max(packet.pts_seconds.unwrap_or(0.0));
+                    }
+                    break DemuxEvent::Packet(Packet {
                         stream: packet.stream_index,
                         kind,
-                        pts: packet.pts_seconds,
-                        pts_ticks: packet.pts_ticks,
+                        pts: packet.pts_seconds.filter(|_| !has_damaged_time),
+                        pts_ticks: packet.pts_ticks.filter(|_| !has_damaged_time),
                         duration: packet.duration_seconds,
                         payload: packet.data,
                     });
                 }
             }
+        };
+        match damage {
+            Some(message) => {
+                self.after_damage = Some(event);
+                DemuxEvent::Damaged(message)
+            }
+            None => event,
         }
     }
 
     fn seek(&mut self, seconds: f64) -> Result<(), String> {
-        self.session.seek_seconds(seconds.max(0.0)).map_err(|error| error.to_string())
+        self.session.seek_seconds(seconds.max(0.0)).map_err(|error| error.to_string())?;
+        self.after_damage = None;
+        self.latest = seconds;
+        Ok(())
     }
 
     fn select_audio(&mut self, stream: usize) {
@@ -427,6 +472,8 @@ pub struct EngineStatus {
     pub video_width: u32,
     pub video_height: u32,
     pub error: Option<String>,
+    /// The first thing that was left out because it can't be read or decoded.
+    pub damage: Option<String>,
     pub subtitle_text: String,
     pub tracks: Vec<TrackInfo>,
 }
@@ -463,6 +510,7 @@ impl Default for EngineStatus {
             video_width: 0,
             video_height: 0,
             error: None,
+            damage: None,
             subtitle_text: String::new(),
             tracks: Vec::new(),
         }
@@ -1029,6 +1077,7 @@ impl Worker {
         let paused = matches!(self.scheduler.state(), State::Paused { .. });
         let (ended, failed) = terminal_flags(self.scheduler.state());
         let error = self.scheduler.failure().map(str::to_string);
+        let damage = self.scheduler.damage().map(str::to_string);
         let stats = self.scheduler.stats();
         let fps_sample = stats
             .last_presented_pts_ns
@@ -1049,6 +1098,7 @@ impl Worker {
             status.ended = ended;
             status.failed = failed;
             status.error = error;
+            status.damage = damage;
             status.decoded = stats.decoded;
             status.delivered = stats.delivered;
             status.dropped_late = stats.dropped_late;
@@ -1179,6 +1229,9 @@ impl Drop for PanicGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod damage;
 
 #[cfg(test)]
 mod tests {

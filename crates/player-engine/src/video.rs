@@ -1,7 +1,7 @@
 use crate::sched::{DecodedFrame, Packet, PresentOutcome, VideoDecoder, VideoOutput};
 use player_media::video::{AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUVJ422P, AV_PIX_FMT_YUVJ444P};
 use player_media::{
-    HwRequest, MediaSession, VideoFrame, VideoSession, AVCOL_RANGE_JPEG,
+    HwRequest, KeyPictures, MediaSession, VideoFrame, VideoSession, AVCOL_RANGE_JPEG,
     AVCOL_SPC_BT2020_NCL, AVCOL_SPC_BT470BG, AVCOL_SPC_BT709, AVCOL_SPC_SMPTE170M,
     AVCOL_SPC_UNSPECIFIED, AV_PIX_FMT_NV12, AV_PIX_FMT_NV21, AV_PIX_FMT_RGB24, AV_PIX_FMT_RGBA,
     AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV444P,
@@ -115,6 +115,11 @@ pub(crate) struct SharedVideo {
     drained: u64,
     decoded: u64,
     evicted: u64,
+    keys: KeyPictures,
+    /// A packet could not be decoded, and no packet that decoding can start at has come since.
+    is_lost: bool,
+    /// The time of the packet that decoding started at again. Pictures from before it may need ones that are gone.
+    restarted_at: Option<f64>,
 }
 
 pub(crate) type SharedHandle = Rc<RefCell<Option<SharedVideo>>>;
@@ -125,6 +130,9 @@ pub struct EngineVideo {
 
 impl EngineVideo {
     pub fn open(session: &MediaSession, stream: usize, hw: HwRequest) -> Result<(Self, Option<String>), String> {
+        let streams = session.streams();
+        let info = streams.iter().find(|info| info.index == stream).ok_or_else(|| format!("no video stream {stream}"))?;
+        let keys = KeyPictures::of(info);
         let (decoder, fallback) = match VideoSession::open_shared(session, stream, hw) {
             Ok(decoder) => (decoder, None),
             Err(error) if hw != HwRequest::None => {
@@ -140,6 +148,9 @@ impl EngineVideo {
                 drained: 0,
                 decoded: 0,
                 evicted: 0,
+                keys,
+                is_lost: false,
+                restarted_at: None,
             }))),
         }, fallback))
     }
@@ -203,6 +214,39 @@ impl SharedVideo {
         }
     }
 
+    fn decode(&mut self, packet: &Packet) -> Result<(), String> {
+        // Some decoders take this for a packet without a picture, and no picture starts like this.
+        if packet.payload.len() >= 8 && packet.payload[..8] == [0; 8] {
+            return Err("invalid data: a picture was overwritten with zeros".to_string());
+        }
+        let fallback = packet.pts.unwrap_or(0.0);
+        let mut attempts = 0;
+        let mut sent = send_packet(&mut self.session, packet)?;
+        while !sent {
+            match self.session.receive()? {
+                Some(frame) => {
+                    let time_base = self.session.time_base();
+                    let pts = frame_seconds(&frame, time_base, fallback);
+                    push_frame(self, frame, pts);
+                }
+                None => return Err("video decoder stalled".to_string()),
+            }
+            attempts += 1;
+            if attempts > MAX_QUEUED_FRAMES {
+                return Err("video decoder stalled".to_string());
+            }
+            sent = send_packet(&mut self.session, packet)?;
+        }
+        harvest(self, fallback)
+    }
+
+    /// Takes the pictures from before a failure out of the decoder, and makes it ready to start again.
+    fn give_up_picture(&mut self) {
+        let _ = self.session.drain().and_then(|()| harvest(self, 0.0));
+        let _ = self.session.reset();
+        self.is_lost = true;
+    }
+
     fn take(&mut self, id: u64) -> Option<VideoFrame> {
         let position = self.queue.iter().position(|(queued, _, _)| *queued == id)?;
         self.queue.remove(position).map(|(_, _, frame)| frame)
@@ -240,26 +284,20 @@ impl VideoDecoder for EngineVideo {
         let Some(shared) = guard.as_mut() else {
             return Err("video packet with no video stream".to_string());
         };
-        let fallback = packet.pts.unwrap_or(0.0);
-        let mut attempts = 0;
-        let mut sent = send_packet(&mut shared.session, &packet)?;
-        while !sent {
-            match shared.session.receive()? {
-                Some(frame) => {
-                    let time_base = shared.session.time_base();
-                    let pts = frame_seconds(&frame, time_base, fallback);
-                    push_frame(shared, frame, pts);
-                }
-                None => return Err("video decoder stalled".to_string()),
+        if shared.is_lost {
+            if !shared.keys.has(&packet.payload) {
+                return Ok(());
             }
-            attempts += 1;
-            if attempts > MAX_QUEUED_FRAMES {
-                return Err("video decoder stalled".to_string());
-            }
-            sent = send_packet(&mut shared.session, &packet)?;
+            shared.is_lost = false;
+            shared.restarted_at = packet.pts;
+        } else if shared.restarted_at.is_some_and(|start| packet.pts.is_some_and(|pts| pts < start)) {
+            return Ok(());
         }
-        harvest(shared, fallback)?;
-        Ok(())
+        shared.decode(&packet).inspect_err(|_| {
+            if !shared.keys.is_unused_by_others(&packet.payload) {
+                shared.give_up_picture();
+            }
+        })
     }
 
     fn drain(&mut self) -> Result<Vec<DecodedFrame>, String> {
@@ -267,7 +305,7 @@ impl VideoDecoder for EngineVideo {
         let Some(shared) = guard.as_mut() else {
             return Ok(Vec::new());
         };
-        harvest(shared, 0.0)?;
+        harvest(shared, 0.0).inspect_err(|_| shared.give_up_picture())?;
         let out = collect_new(shared);
         shared.drained = shared.next_id;
         Ok(out)
@@ -290,6 +328,8 @@ impl VideoDecoder for EngineVideo {
             && let Some(shared) = guard.as_mut()
         {
             let _ = shared.session.reset();
+            shared.is_lost = false;
+            shared.restarted_at = None;
             shared.queue.clear();
             shared.drained = shared.next_id;
         }

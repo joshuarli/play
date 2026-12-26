@@ -8339,6 +8339,12 @@ impl Demuxer for AviDemuxer {
                 Some(h) => h,
                 None => return Err(Error::Eof),
             };
+            // Every chunk has a printable name. The next call goes on after
+            // the damage.
+            if !hdr.id.iter().all(|byte| (b' '..=b'~').contains(byte)) {
+                self.go_past_damage(chunk_header_off + 1, current_end)?;
+                return Err(Error::invalid("AVI: damaged chunk"));
+            }
             // `LIST rec ` is an optional grouping inside movi — some writers
             // cluster chunks this way. Recurse by entering the list body.
             if hdr.id == LIST {
@@ -8358,9 +8364,12 @@ impl Demuxer for AviDemuxer {
             if body_end > current_end {
                 let left = current_end.saturating_sub(body_start);
                 let last = self.current_segment + 1 == self.movi_segments.len();
-                if !last || left == 0 {
-                    return Err(Error::Eof);
+                // If chunks follow, it is its size that is wrong.
+                if !last || left == 0 || self.find_chunk(body_start, current_end)?.is_some() {
+                    self.go_past_damage(body_start, current_end)?;
+                    return Err(Error::invalid("AVI: chunk longer than the rest of its list"));
                 }
+                self.input.seek(SeekFrom::Start(body_start))?;
                 hdr.size = left as u32; // `left < hdr.size`
                 cut_short = true;
             }
@@ -8518,6 +8527,81 @@ impl AviDemuxer {
             .copied()
             .flatten()
             .map_or(0, i64::from)
+    }
+
+    /// Moves to the next chunk of a stream at or after `offset`, or to
+    /// `end`, the end of the current `movi`, if there is none. The index
+    /// tells the time there. Without one the lost chunks take no time.
+    fn go_past_damage(&mut self, offset: u64, end: u64) -> Result<()> {
+        let found = self.find_chunk(offset, end)?;
+        self.input.seek(SeekFrom::Start(found.unwrap_or(end)))?;
+        let Some(offset) = found else {
+            return Ok(());
+        };
+        self.ensure_seek_cache();
+        let cache = self.seek_cache.as_ref().expect("seek cache just built");
+        for (entries, monotonic) in [
+            (&cache.idx1_entries, &cache.idx1_off_monotonic),
+            (&cache.std_entries, &cache.std_off_monotonic),
+        ] {
+            // The index can be damaged too.
+            if entries.iter().flatten().any(|&(entry, _)| entry == offset) {
+                let counters = counters_from(entries, monotonic, offset);
+                for (counter, indexed) in self.per_stream_counter.iter_mut().zip(counters) {
+                    *counter = indexed.max(*counter);
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The offset of the next chunk of a stream at or after `from`. Its
+    /// header can appear in a frame by chance, so another chunk or `end`
+    /// must follow it. Leaves the input anywhere.
+    fn find_chunk(&mut self, from: u64, end: u64) -> Result<Option<u64>> {
+        const BLOCK: usize = 64 * 1024;
+        let streams = self.streams.len();
+        let length_of = |bytes: &[u8]| {
+            let is_ours = parse_stream_index(&[bytes[0], bytes[1], 0, 0]).is_some_and(|s| (s as usize) < streams);
+            let is_known = matches!(&bytes[2..4], b"dc" | b"db" | b"wb" | b"pc" | b"tx");
+            let size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            (is_ours && is_known).then(|| 8 + u64::from(size) + u64::from(size & 1))
+        };
+        let mut block = vec![0; BLOCK + 7];
+        let mut start = from;
+        while start < end {
+            self.input.seek(SeekFrom::Start(start))?;
+            let wanted = usize::try_from(end - start).unwrap_or(usize::MAX).min(block.len());
+            let len = read_up_to(&mut *self.input, &mut block[..wanted])?;
+            for (at, bytes) in block[..len].windows(8).enumerate() {
+                let Some(length) = length_of(bytes) else {
+                    continue;
+                };
+                let offset = start + at as u64;
+                let next = offset + length;
+                if next > end {
+                    continue;
+                }
+                let is_followed = next == end || {
+                    self.input.seek(SeekFrom::Start(next))?;
+                    let header = read_chunk_header_lenient(&mut *self.input)?;
+                    header.is_some_and(|header| {
+                        let is_other = header.id == LIST || header.id.eq_ignore_ascii_case(b"JUNK");
+                        is_other || header.id.starts_with(b"ix") || {
+                            let mut bytes = [0; 8];
+                            bytes[..4].copy_from_slice(&header.id);
+                            length_of(&bytes).is_some()
+                        }
+                    })
+                };
+                if is_followed {
+                    return Ok(Some(offset));
+                }
+            }
+            start += BLOCK as u64;
+        }
+        Ok(None)
     }
 
     /// The entries `idx1` would have, from the chunk headers and the start

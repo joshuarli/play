@@ -48,6 +48,8 @@ pub struct TrackState {
     next_sample: u32,
     /// The current sample byte position relative to the start of the track.
     next_sample_pos: u64,
+    /// The base position of the last sample.
+    base_pos: Option<u64>,
 }
 
 fn gcd(mut a: u64, mut b: u64) -> u64 {
@@ -169,6 +171,7 @@ impl TrackState {
             cur_seg: 0,
             next_sample: 0,
             next_sample_pos: 0,
+            base_pos: None,
         };
 
         (state, track)
@@ -531,18 +534,27 @@ impl<'s> IsoMp4Reader<'s> {
         let seg = &self.segs[info.seg_idx];
 
         // Get the sample data descriptor.
-        let sample_data_desc = seg.sample_data(track.track_num, track.next_sample, false)?;
+        let sample_data_desc = match seg.sample_data(track.track_num, track.next_sample, false) {
+            Ok(desc) => desc,
+            Err(err) => {
+                // Go on with the track's next sample.
+                track.next_sample = track.next_sample.saturating_add(1);
+                return Err(err);
+            }
+        };
 
         // The sample base position in the sample data descriptor remains constant if the sample
         // followed immediately after the previous sample. In this case, the track state's
-        // next_sample_pos is the position of the current sample. If the base position has jumped,
-        // then the base position is the position of current the sample.
-        let pos = if sample_data_desc.base_pos > track.next_sample_pos {
+        // next_sample_pos is the position of the current sample. If the base position is another,
+        // then the base position is the position of current the sample. So a damaged sample size
+        // only matters up to the next chunk.
+        let pos = if track.base_pos != Some(sample_data_desc.base_pos) {
             sample_data_desc.base_pos
         }
         else {
             track.next_sample_pos
         };
+        track.base_pos = Some(sample_data_desc.base_pos);
 
         // Advance the track's current segment to the next sample's segment.
         track.cur_seg = info.seg_idx;
@@ -552,9 +564,7 @@ impl<'s> IsoMp4Reader<'s> {
             .next_sample
             .checked_add(1)
             .ok_or(Error::DecodeError("isomp4: sample number overflow"))?;
-        track.next_sample_pos = pos
-            .checked_add(u64::from(sample_data_desc.size))
-            .ok_or(Error::DecodeError("isomp4: sample outside of the stream"))?;
+        track.next_sample_pos = pos.saturating_add(u64::from(sample_data_desc.size));
 
         Ok(Some(SampleDataInfo { pos, len: sample_data_desc.size }))
     }
@@ -800,6 +810,7 @@ impl<'s> IsoMp4Reader<'s> {
         track.cur_seg = seek_loc.seg_idx;
         track.next_sample = seek_loc.sample_num;
         track.next_sample_pos = sample_pos;
+        track.base_pos = Some(data_desc.base_pos);
 
         debug!(
             "seeked track_num={} (track_id={}) to packet_ts={} (delta={})",

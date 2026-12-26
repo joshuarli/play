@@ -1587,10 +1587,14 @@ impl MediaSession {
                 return Err(MediaError::Eof);
             }
             Err(error) => {
-                return Err(MediaError::Format(match &error {
-                    symphonia::core::errors::Error::DecodeError(_) => format!("invalid data: {error}"),
-                    _ => error.to_string(),
-                }));
+                use symphonia::core::errors::Error;
+                return Err(match &error {
+                    Error::DecodeError(_) => MediaError::Damaged(format!("invalid data: {error}")),
+                    Error::IoError(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        MediaError::Damaged("unexpected end of file".to_string())
+                    }
+                    _ => MediaError::Format(error.to_string()),
+                });
             }
         };
         let stream_index = reader
@@ -1632,6 +1636,7 @@ impl MediaSession {
         let packet = match demuxer.next_packet() {
             Ok(packet) => packet,
             Err(error) if error.is_eof() => return Err(MediaError::Eof),
+            Err(error @ oxideav_core::Error::InvalidData(_)) => return Err(MediaError::Damaged(error.to_string())),
             Err(error) => return Err(MediaError::Format(error.to_string())),
         };
         let stream_index = demuxer
@@ -2208,22 +2213,19 @@ mod tests {
 
     #[test]
     fn handles_malformed_input_without_panicking() {
-        let mut truncated = open("truncated.mp4");
-        loop {
-            match truncated.read_packet() {
-                Ok(_) => {}
-                Err(MediaError::Eof) | Err(MediaError::Format(_)) => break,
-                Err(error) => panic!("truncated ends cleanly, got {error}"),
-            }
-        }
-        match MediaSession::open(&fixture("corrupt.mkv")) {
-            Ok(mut session) => loop {
+        let ends = |name: &str, mut session: MediaSession| {
+            for _ in 0..10_000 {
                 match session.read_packet() {
-                    Ok(_) => {}
-                    Err(MediaError::Eof) | Err(MediaError::Format(_)) => break,
-                    Err(error) => panic!("corrupt ends cleanly, got {error}"),
+                    Ok(_) | Err(MediaError::Damaged(_)) => {}
+                    Err(MediaError::Eof) | Err(MediaError::Format(_)) => return,
+                    Err(error) => panic!("{name} ends cleanly, got {error}"),
                 }
-            },
+            }
+            panic!("{name} never ends");
+        };
+        ends("truncated", open("truncated.mp4"));
+        match MediaSession::open(&fixture("corrupt.mkv")) {
+            Ok(session) => ends("corrupt", session),
             Err(MediaError::Format(_)) | Err(MediaError::Unsupported(_)) => {}
             Err(error) => panic!("corrupt opens or fails cleanly, got {error}"),
         }
@@ -2476,7 +2478,7 @@ mod tests {
             }
         };
         let offset = read_all("damaged-run-offset.mp4");
-        assert!(matches!(offset, Err(MediaError::Format(_))), "{offset:?}");
+        assert!(matches!(offset, Err(MediaError::Damaged(_))), "{offset:?}");
         let entry = read_all("damaged-lpcm-entry.mov").expect_err("one track, and it can't be read").to_string();
         assert!(entry.ends_with("cannot read track 1 (lpcm)"), "{entry}");
         // The flags in this file are unusual, but its frames are sound.

@@ -67,3 +67,12 @@ long=(-fflags +bitexact -f lavfi -i testsrc2=s=32x32:r=10:d=2 -f lavfi -i sine=r
 ffmpeg "${long[@]}" -c:v libx264 -bf 0 -c:a:1 aac long-ac3.mp4
 ffmpeg "${long[@]}" -c:v mpeg4 -q:v 20 -c:a:1 libmp3lame long-ac3.avi
 ```
+
+Three are for damage. Their tone rises all the time, so that a test can hear what time a sound is from:
+
+```sh
+chirp=(-fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=25:d=4 -f lavfi -i 'aevalsrc=0.4*sin(2*PI*(200+150*t)*t):s=16000:d=4' -g 25 -b:a 24k -flags:v +bitexact -flags:a +bitexact)
+ffmpeg "${chirp[@]}" -c:v libx264 -crf 35 -c:a aac chirp.mp4
+ffmpeg "${chirp[@]}" -c:v libx264 -crf 35 -c:a libmp3lame -cluster_time_limit 500 chirp.mkv
+ffmpeg "${chirp[@]}" -c:v mpeg4 -bf 2 -q:v 20 -c:a libmp3lame chirp.avi
+```
