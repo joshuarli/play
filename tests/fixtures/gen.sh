@@ -215,6 +215,11 @@ ff "${fast3[@]}" "${audio3[@]}" -map 0:v -map 1:a \
     -af "aselect='not(between(t,0.5,2))'" "${fast_h264[@]}" -c:a pcm_s16le -ac 2 \
     "$FIXTURES/audio-gap.mkv"
 
+# The sound is the first track. The second file has no index, because a pipe can't seek back to write one.
+ff -i "$FIXTURES/h264-embedded-srt.mkv" -map 0:a -map 0:v -map 0:s -c copy "$FIXTURES/sound-first.mkv"
+ff -i "$FIXTURES/sound-first.mkv" -map 0 -c copy -f matroska - >"$FIXTURES/sound-first-no-index.mkv"
+ff -i "$FIXTURES/mpeg4.avi" -map 0:a -map 0:v -c copy "$FIXTURES/sound-first.avi"
+
 cp "$FIXTURES/h264.mp4" "$FIXTURES/naïve 日本語.mp4"
 cp "$FIXTURES/h264.mp4" "$FIXTURES/with space.mp4"
 cp "$FIXTURES/h264.mp4" "$FIXTURES/colon:name.mp4"
@@ -326,6 +331,13 @@ entries = {
                     "video": ["h264"], "audio": ["aac"], "subtitle": [], "channels": [2]},
     "audio-gap": {"path": "audio-gap.mkv", "role": "engine", "duration": 3,
                   "video": ["h264"], "audio": ["pcm_s16le"], "subtitle": [], "channels": [2]},
+    "sound-first": {"path": "sound-first.mkv", "role": "engine", "duration": 3,
+                    "video": ["h264"], "audio": ["aac"], "subtitle": ["subrip"], "channels": [2]},
+    "sound-first-no-index": {"path": "sound-first-no-index.mkv", "role": "engine", "duration": 3,
+                             "video": ["h264"], "audio": ["aac"], "subtitle": ["subrip"],
+                             "channels": [2]},
+    "sound-first-avi": {"path": "sound-first.avi", "role": "engine", "duration": 2,
+                        "video": ["mpeg4"], "audio": ["mp3"], "subtitle": [], "channels": [2]},
     "truncated": {"path": "truncated.mp4", "role": "failure", "kind": "truncated"},
     "corrupt": {"path": "corrupt.mkv", "role": "failure", "kind": "corrupt"},
     "unsupported": {"path": "unsupported-ffv1.mkv", "role": "failure",

@@ -502,6 +502,55 @@
         "h264"
       ]
     },
+    "sound-first": {
+      "audio": [
+        "aac"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "sound-first.mkv",
+      "role": "engine",
+      "subtitle": [
+        "subrip"
+      ],
+      "video": [
+        "h264"
+      ]
+    },
+    "sound-first-avi": {
+      "audio": [
+        "mp3"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 2,
+      "path": "sound-first.avi",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "mpeg4"
+      ]
+    },
+    "sound-first-no-index": {
+      "audio": [
+        "aac"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "sound-first-no-index.mkv",
+      "role": "engine",
+      "subtitle": [
+        "subrip"
+      ],
+      "video": [
+        "h264"
+      ]
+    },
     "space": {
       "audio": [
         "aac"

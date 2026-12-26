@@ -1739,9 +1739,12 @@ impl MediaSession {
                 .collect();
         }
         if let Some(demuxer) = &self.avi {
-            use oxideav_core::Demuxer as _;
+            use oxideav_core::{Demuxer as _, MediaType};
             let mut demuxer = demuxer.borrow_mut();
-            let Some(stream) = demuxer.streams().first() else {
+            // As below: seek by the video.
+            let mut streams = demuxer.streams().iter();
+            let video = streams.find(|stream| stream.params.media_type == MediaType::Video);
+            let Some(stream) = video.or(demuxer.streams().first()) else {
                 return Err(MediaError::Seek("no track to seek in".to_string()));
             };
             let stream_index = stream.index;
@@ -1756,10 +1759,15 @@ impl MediaSession {
             return Ok(());
         }
         if let Some(reader) = &self.symphonia {
+            use symphonia::core::codecs::CodecParameters;
             use symphonia::core::formats::{SeekMode, SeekTo};
             use symphonia::core::units::Timestamp;
             let mut reader = reader.borrow_mut();
-            let Some(track) = reader.tracks().first() else {
+            // Seek by the video, wherever it is in the list: it can only start at a keyframe, and
+            // sound can start anywhere. Cover art is no track here, see `pilot_streams`.
+            let mut tracks = reader.tracks().iter();
+            let video = tracks.find(|track| matches!(track.codec_params, Some(CodecParameters::Video(_))));
+            let Some(track) = video.or(reader.tracks().first()) else {
                 return Err(MediaError::Seek("no track to seek in".to_string()));
             };
             let track_id = track.id;
@@ -2224,6 +2232,25 @@ mod tests {
             let mut packets = std::iter::from_fn(|| session.read_packet().ok());
             let first = packets.find(|packet| packet.stream_index == video).expect("a video packet");
             assert_eq!(first.pts_ticks, Some(keyframe), "after a seek to {target} s");
+        }
+    }
+
+    /// The sound comes first in these files. Their keyframes are a second apart, half a second in the last one.
+    #[test]
+    fn seeks_start_at_a_keyframe_with_the_sound_first() {
+        for name in ["sound-first.mkv", "sound-first-no-index.mkv", "sound-first.avi"] {
+            let mut session = open(name);
+            let video = session.streams().iter().position(|stream| stream.kind == StreamKind::Video);
+            assert_eq!(video, Some(1), "{name}");
+            let gap = if name.ends_with("avi") { 0.5 } else { 1.0 };
+            for target in [0.6, 1.3, 1.7, 0.3] {
+                session.seek_seconds(target).expect("seeks");
+                let mut packets = std::iter::from_fn(|| session.read_packet().ok());
+                let first = packets.find(|packet| Some(packet.stream_index) == video).expect("a video packet");
+                let start = first.pts_seconds.expect("a time");
+                let past = start / gap - (start / gap).round();
+                assert!(start < target && past.abs() < 0.1, "{name}: a seek to {target} s starts at {start} s");
+            }
         }
     }
 
