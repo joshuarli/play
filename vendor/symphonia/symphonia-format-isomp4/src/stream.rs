@@ -94,7 +94,11 @@ pub struct MoofSegment {
 
 impl MoofSegment {
     /// Instantiate a new segment from a `MoofAtom`.
-    pub fn new(moof: MoofAtom, moov: Arc<MoovAtom>, prev: &dyn StreamSegment) -> MoofSegment {
+    pub fn new(
+        moof: MoofAtom,
+        moov: Arc<MoovAtom>,
+        prev: &dyn StreamSegment,
+    ) -> Result<MoofSegment> {
         let mvex = moov.mvex.as_ref().expect("mvex atom present");
 
         let mut seq = Vec::with_capacity(mvex.trexs.len());
@@ -118,17 +122,27 @@ impl MoofSegment {
                     traf.tfhd.default_sample_duration.unwrap_or(trex.default_sample_duration);
 
                 for trun in traf.truns.iter() {
-                    info.total_sample_duration += trun.total_duration(default_dur);
+                    info.total_sample_duration = info
+                        .total_sample_duration
+                        .checked_add(trun.total_duration(default_dur))
+                        .ok_or(Error::DecodeError("isomp4: fragment duration overflow"))?;
                 }
 
                 info.total_sample_count = traf.total_sample_count;
                 info.traf_idx = Some(traf_idx);
             }
 
+            // The sample numbers and timestamps in this segment can then be added up unchecked.
+            if info.first_sample.checked_add(info.total_sample_count).is_none()
+                || info.first_ts.checked_add(info.total_sample_duration).is_none()
+            {
+                return decode_error("isomp4: fragment sample range overflow");
+            }
+
             seq.push(info);
         }
 
-        MoofSegment { moof, moov, seq }
+        Ok(MoofSegment { moof, moov, seq })
     }
 
     /// Try to get the Track Fragment atom associated with the track identified by `track_num`.
@@ -155,7 +169,10 @@ impl StreamSegment for MoofSegment {
             None => return Ok(None),
         };
 
-        let mut sample_num_rel = sample_num - self.seq[track_num].first_sample;
+        let Some(mut sample_num_rel) = sample_num.checked_sub(self.seq[track_num].first_sample)
+        else {
+            return Ok(None);
+        };
         let mut trun_ts_offset = self.seq[track_num].first_ts;
 
         let mvex = match self.moov.mvex.as_ref() {
@@ -193,6 +210,10 @@ impl StreamSegment for MoofSegment {
 
         let mut sample_num = self.seq[track_num].first_sample;
         let mut ts_accum = self.seq[track_num].first_ts;
+
+        if ts < ts_accum {
+            return Ok(None);
+        }
 
         let mvex = match self.moov.mvex.as_ref() {
             Some(v) => v,
@@ -282,7 +303,9 @@ impl StreamSegment for MoofSegment {
             _ => self.moof.moof_base_pos,
         };
 
-        let mut sample_num_rel = sample_num - self.seq[track_num].first_sample;
+        let mut sample_num_rel = sample_num
+            .checked_sub(self.seq[track_num].first_sample)
+            .ok_or(Error::DecodeError("isomp4: invalid sample index"))?;
         let mut trun_offset = traf_base_pos;
 
         let mvex = match self.moov.mvex.as_ref() {
@@ -299,12 +322,9 @@ impl StreamSegment for MoofSegment {
             if let Some(offset) = trun.data_offset {
                 // The offset for the run is relative to the anchor-point defined in the track
                 // fragment header.
-                trun_offset = if offset.is_negative() {
-                    traf_base_pos - u64::from(offset.wrapping_abs() as u32)
-                }
-                else {
-                    traf_base_pos + offset as u64
-                };
+                trun_offset = traf_base_pos
+                    .checked_add_signed(i64::from(offset))
+                    .ok_or(Error::DecodeError("isomp4: track run outside of the stream"))?;
             }
 
             if sample_num_rel < trun.sample_count {
@@ -326,7 +346,9 @@ impl StreamSegment for MoofSegment {
             let trun_size = trun.total_size(default_size);
 
             sample_num_rel -= trun.sample_count;
-            trun_offset += trun_size;
+            trun_offset = trun_offset
+                .checked_add(trun_size)
+                .ok_or(Error::DecodeError("isomp4: track run outside of the stream"))?;
         }
 
         decode_error("isomp4: invalid sample index")
@@ -449,7 +471,11 @@ impl StreamSegment for MoovSegment {
                 .and_then(|elst| elst.entries.first())
                 .filter(|entry| entry.media_rate_int == 1 && entry.media_rate_frac == 0 && entry.media_time >= 0)
                 .map_or(0, |entry| entry.media_time);
-            let ts = (i64::try_from(dts).unwrap_or(i64::MAX) + offset - shift).max(0) as u64;
+            let ts = i64::try_from(dts)
+                .unwrap_or(i64::MAX)
+                .saturating_add(offset)
+                .saturating_sub(shift)
+                .max(0) as u64;
             Ok(Some(SampleTiming { ts, dts, dur }))
         } else {
             Ok(None)
@@ -511,7 +537,10 @@ impl StreamSegment for MoovSegment {
         let chunk_in_group = sample_in_group / group.samples_per_chunk;
 
         // Index of the chunk containing the sample relative to the entire stream.
-        let chunk_in_stream = group.first_chunk + chunk_in_group;
+        let chunk_in_stream = group
+            .first_chunk
+            .checked_add(chunk_in_group)
+            .ok_or(Error::DecodeError("isomp4: invalid chunk index"))?;
 
         // Get the byte position of the first sample of the chunk containing the sample.
         let base_pos = match get_chunk_offset(stco, co64, chunk_in_stream as usize)? {
