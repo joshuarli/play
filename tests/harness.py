@@ -2389,10 +2389,13 @@ def gate_damage(results, args):
     decoder = "videotoolbox" if sys.platform == "darwin" else "no"
     with Mpv(["--vo=null", "--ao=null", f"--hwdec={decoder}"]) as mpv:
         mpv.load(path)
-        current = mpv.wait_property("hwdec-current", lambda value: value != "", timeout=10)
-        results.check("damage: decoder", current == decoder, f"hwdec-current {current!r}")
+        mpv.wait_property("time-pos", lambda value: isinstance(value, (int, float)) and value > 0, timeout=10)
+        current = mpv.get_property("hwdec-current")
+        results.check("damage: decoder", current == decoder, f"hwdec-current {current!r}; log:\n{tail(mpv.lines)}")
         mpv.wait_property("time-pos", lambda value: isinstance(value, (int, float)) and value > 3.5, timeout=15)
         results.check("damage: plays on after it", True)
+        current = mpv.get_property("hwdec-current")
+        results.check("damage: same decoder", current == decoder, f"hwdec-current {current!r}; log:\n{tail(mpv.lines)}")
         event = mpv.wait_event("end-file", timeout=10)
         results.check("damage: plays to the end", event.get("reason") == "eof", str(event.get("reason")))
         said = mpv.log_matches(r"left out a damaged part of damaged-picture\.mp4")
