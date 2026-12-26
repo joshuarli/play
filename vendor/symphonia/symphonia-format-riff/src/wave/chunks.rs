@@ -73,13 +73,17 @@ impl WaveFormatChunk {
                 let _extension_len = reader.read_u16()?;
                 reader.ignore_bytes(22)?;
             }
-            _ => return decode_error("wav: malformed fmt_pcm chunk"),
+            // There is nothing in an extension of another length that is needed.
+            _ => reader.ignore_bytes(u64::from(len) - 16)?,
         }
+
+        // The sample width is rounded up to whole bytes. The sample is in the upper bits.
+        let bits_per_sample = bits_per_sample.checked_next_multiple_of(8).unwrap_or(0);
 
         // Bits per sample for PCM is both the encoded sample width, and the actual sample width.
         // Strictly, this must either be 8 or 16 bits, but there is no reason why 24 and 32 bits
         // can't be supported. Since these files do exist, allow for 8/16/24/32-bit samples, but
-        // error if not a multiple of 8 or greater than 32-bits.
+        // error if greater than 32-bits.
         //
         // Select the appropriate codec using bits per sample. Samples are always interleaved and
         // little-endian encoded for the PCM format.
@@ -97,9 +101,9 @@ impl WaveFormatChunk {
 
         // Block align is redundant for this format, but ideally it should be set correctly. Log if
         // it's incorrect.
-        let expected_block_align = num_channels * (bits_per_sample / 8);
+        let expected_block_align = u32::from(num_channels) * u32::from(bits_per_sample / 8);
 
-        if block_align != expected_block_align {
+        if u32::from(block_align) != expected_block_align {
             info!("fmt_pcm expected block align of {}, got {}", expected_block_align, block_align);
         }
 

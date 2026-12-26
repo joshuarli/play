@@ -70,12 +70,8 @@ impl<'s> WavReader<'s> {
             return unsupported_error("wav: missing wave riff stream marker");
         }
 
-        // The length of the top-level RIFF chunk. Must be atleast 4 bytes.
-        let riff_len = mss.read_u32()?;
-
-        if riff_len < 4 {
-            return decode_error("wav: invalid riff length");
-        }
+        // The length of the top-level RIFF chunk.
+        let _riff_len = mss.read_u32()?;
 
         // The form type. Only the WAVE form is supported.
         let riff_form = mss.read_quad_bytes()?;
@@ -86,26 +82,35 @@ impl<'s> WavReader<'s> {
             return unsupported_error("wav: riff form is not wave");
         }
 
-        // When ffmpeg encodes wave to stdout the riff (parent) and data (child) chunk lengths are
-        // (2^32)-1 since the size is not known ahead of time.
-        let riff_data_len = if riff_len < u32::MAX { Some(riff_len - 4) } else { None };
-
-        let mut riff_chunks =
-            ChunksReader::<RiffWaveChunks>::new(riff_data_len, ByteOrder::LittleEndian);
+        // The length of the riff (parent) chunk is not used. It is only right once the writer has
+        // finished: a recorder that was cut off leaves 0, and ffmpeg writes (2^32)-1 to stdout.
+        let mut riff_chunks = ChunksReader::<RiffWaveChunks>::new(None, ByteOrder::LittleEndian);
 
         let mut codec_params = AudioCodecParameters::new();
         let mut metadata: MetadataLog = Default::default();
         let mut packet_info = None;
         let mut fact = None;
+        let mut after_format = None;
 
         loop {
-            let chunk = riff_chunks.next(&mut mss)?;
-
             // The last chunk should always be a data chunk, if it is not, then the stream is
             // unsupported.
-            let Some(chunk) = chunk
-            else {
-                return unsupported_error("wav: missing data chunk");
+            let chunk = match riff_chunks.next(&mut mss) {
+                Ok(Some(chunk)) => chunk,
+                result => {
+                    // A chunk before the data chunk that states a wrong length hides it.
+                    if let Some(pos) = after_format.take().filter(|_| mss.is_seekable()) {
+                        mss.seek(SeekFrom::Start(pos))?;
+
+                        if find_data_chunk(&mut mss) {
+                            riff_chunks = ChunksReader::new(None, ByteOrder::LittleEndian);
+                            continue;
+                        }
+                    }
+
+                    result?;
+                    return unsupported_error("wav: missing data chunk");
+                }
             };
 
             match chunk {
@@ -123,18 +128,33 @@ impl<'s> WavReader<'s> {
                     append_format_params(&mut codec_params, format.format_data, format.sample_rate);
 
                     packet_info = Some(info);
+                    after_format = Some(mss.pos());
                 }
                 RiffWaveChunks::Fact(fct) => {
                     fact = Some(fct.parse(&mut mss)?);
                 }
                 RiffWaveChunks::List(lst) => {
-                    let list = lst.parse(&mut mss)?;
+                    let Ok(list) = lst.parse(&mut mss)
+                    else {
+                        continue;
+                    };
 
                     // Riff Lists can have many different forms, but WavReader only supports Info
                     // lists.
                     match &list.form {
-                        b"INFO" => metadata.push(read_info_chunk(&mut mss, list.len)?),
-                        _ => list.skip(&mut mss)?,
+                        b"INFO" => {
+                            let end = mss.pos() + u64::from(list.len);
+                            match read_info_chunk(&mut mss, list.len) {
+                                Ok(info) => metadata.push(info),
+                                // The sound can be played without it.
+                                Err(_) => {
+                                    let _ = mss.ignore_bytes(end.saturating_sub(mss.pos()));
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = list.skip(&mut mss);
+                        }
                     }
                 }
                 RiffWaveChunks::Data(dat) => {
@@ -142,7 +162,8 @@ impl<'s> WavReader<'s> {
 
                     // Record the bounds of the data chunk.
                     let data_start_pos = mss.pos();
-                    let data_end_pos = data.len.map(|len| data_start_pos + u64::from(len));
+                    let data_len = usable_data_len(&mut mss, data.len)?;
+                    let data_end_pos = data_len.map(|len| data_start_pos + len);
 
                     // Create the track.
                     let mut track = Track::new(0);
@@ -160,8 +181,8 @@ impl<'s> WavReader<'s> {
                     }
 
                     // Append Data chunk fields to track.
-                    if let Some(data_len) = data.len {
-                        append_data_params(&mut track, u64::from(data_len), &packet_info);
+                    if let Some(data_len) = data_len {
+                        append_data_params(&mut track, data_len, &packet_info);
                     }
 
                     // Instantiate the reader.
@@ -179,6 +200,50 @@ impl<'s> WavReader<'s> {
             }
         }
     }
+}
+
+/// Moves to the next data chunk's tag, which is searched for in the next 1 MB.
+fn find_data_chunk(mss: &mut MediaSourceStream<'_>) -> bool {
+    let mut win = [0; 4];
+
+    for _ in 0..1024 * 1024 {
+        let Ok(byte) = mss.read_byte()
+        else {
+            return false;
+        };
+
+        win = [win[1], win[2], win[3], byte];
+
+        if win == *b"data" {
+            mss.seek_buffered_rev(4);
+            return true;
+        }
+    }
+
+    false
+}
+
+/// The length of the data chunk's body, which starts at the current position. The stated length is
+/// wrong if the writer was cut off: 0, more than there is, or unknown.
+fn usable_data_len(mss: &mut MediaSourceStream<'_>, stated: Option<u32>) -> Result<Option<u64>> {
+    let stated = stated.map(u64::from);
+
+    let Some(rest) = mss.byte_len().map(|len| len.saturating_sub(mss.pos()))
+    else {
+        return Ok(stated);
+    };
+
+    let is_unknown = match stated {
+        Some(0) if rest >= 8 => {
+            // Another chunk can follow one that is empty.
+            let next = mss.read_quad_bytes()?;
+            mss.seek_buffered_rev(4);
+            !next.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+        }
+        _ => false,
+    };
+
+    Ok(Some(if is_unknown { rest } else { stated.map_or(rest, |stated| stated.min(rest)) }))
 }
 
 impl Scoreable for WavReader<'_> {

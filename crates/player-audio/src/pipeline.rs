@@ -249,6 +249,81 @@ mod tests {
         assert!((heard - 1320).abs() <= 10, "{heard} Hz after a seek");
     }
 
+    #[test]
+    fn wrong_lengths_in_a_file_do_not_hide_its_sound() {
+        let play = |name: &str, ext: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("wrong-length-{}.{ext}", std::process::id()));
+            std::fs::write(&path, bytes).expect("copy writes");
+            let sound = Pipeline::open(&path, 0, 44100).and_then(|mut pipeline| pipeline.drain_all());
+            std::fs::remove_file(&path).expect("copy removes");
+            sound.unwrap_or_else(|err| panic!("{name}: {err}"))
+        };
+
+        let sound: Vec<u8> = (0..22050)
+            .flat_map(|at| (((f64::from(at) * 0.06).sin() * 9000.0) as i16).to_le_bytes())
+            .collect();
+        let chunk = |tag: &[u8; 4], len: usize, body: &[u8]| {
+            [tag.as_slice(), &(len as u32).to_le_bytes(), body].concat()
+        };
+        let format = |len: usize, bits: u8, extra: &[u8]| {
+            let mut body = vec![1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x88, 0x58, 1, 0, 2, 0, bits, 0];
+            body.extend_from_slice(extra);
+            chunk(b"fmt ", len, &body)
+        };
+        let wav = |riff_len: usize, chunks: &[&[u8]]| {
+            [chunk(b"RIFF", riff_len, b"WAVE").as_slice(), &chunks.concat()].concat()
+        };
+        let (fmt, data) = (format(16, 16, &[]), chunk(b"data", sound.len(), &sound));
+        let right = play("right", "wav", &wav(36 + sound.len(), &[&fmt, &data]));
+        assert_eq!(right.len(), 22050);
+
+        let all = 36 + sound.len();
+        for (name, bytes) in [
+            ("no file length", wav(0, &[&fmt, &data])),
+            ("no lengths", wav(0, &[&fmt, &chunk(b"data", 0, &sound)])),
+            ("unknown lengths", wav(0xffff_ffff, &[&fmt, &chunk(b"data", 0xffff_ffff, &sound)])),
+            ("more sound than there is", wav(all, &[&fmt, &chunk(b"data", 3 * sound.len(), &sound)])),
+            ("odd chunk with filler", wav(all, &[&fmt, &chunk(b"LIST", 7, b"INFOabc\0"), &data])),
+            ("odd chunk without filler", wav(all, &[&fmt, &chunk(b"LIST", 7, b"INFOabc"), &data])),
+            ("chunk over the sound", wav(all, &[&fmt, &chunk(b"LIST", 20, b"INFOabcd"), &data])),
+            ("chunk past the end", wav(all, &[&fmt, &chunk(b"junk", 900_000, b"abcd"), &data])),
+            ("long format", wav(all, &[&format(20, 16, &[2, 0, 0, 0]), &data])),
+            ("12 bits in 16", wav(all, &[&format(16, 12, &[]), &data])),
+        ] {
+            assert!(play(name, "wav", &bytes) == right, "{name}");
+        }
+
+        let flac = std::fs::read(fixture("audio-flac.flac")).expect("fixture reads");
+        let right = play("right", "flac", &flac);
+        // The marker, and the first block of 34 bytes with its 4 of header.
+        let (first, rest) = flac.split_at(42);
+        let comment = [&[4, 0, 0, 7], [0xf0, 0xff, 0xff, 0xff].as_slice(), b"abc"].concat();
+        assert!(play("long comment", "flac", &[first, &comment, rest].concat()) == right, "long comment");
+        let picture = [&[6, 0, 0, 14], [0, 0, 0, 3, 0, 0, 0, 10].as_slice(), b"image/"].concat();
+        assert!(play("cut picture", "flac", &[first, &picture, rest].concat()) == right, "cut picture");
+        let tag = [b"TAG".as_slice(), &[0; 125]].concat();
+        assert!(play("tag at the end", "flac", &[&flac, tag.as_slice()].concat()) == right, "tag at the end");
+
+        let mp3 = std::fs::read(fixture("audio-mp3.mp3")).expect("fixture reads");
+        let tag_len = if mp3.starts_with(b"ID3") {
+            10 + mp3[6..10].iter().fold(0, |len, byte| len << 7 | usize::from(*byte))
+        } else {
+            0
+        };
+        let bare = &mp3[tag_len..];
+        let right = play("right", "mp3", bare);
+        let title = b"TIT2\0\0\0\x03\0\0\0ab";
+        for size in [[0, 0, 0, 13], [0, 0, 0, 20], [0, 3, 0x54, 0x60], [0x7f; 4]] {
+            let tagged = [b"ID3\x03\0\0".as_slice(), &size, title, bare].concat();
+            let heard = play("tag", "mp3", &tagged);
+            // A tag that eats into the first frame can hide it, no more.
+            let missing = right.len().abs_diff(heard.len());
+            assert!(missing <= 2 * 1152, "a tag of size {size:?} hides {missing} samples");
+        }
+        let behind_zeros = [vec![0; 2_500_000].as_slice(), bare].concat();
+        assert_eq!(play("zeros in front", "mp3", &behind_zeros).len(), right.len());
+    }
+
     fn mutated_copy(name: &str, seed: u64) -> PathBuf {
         let mut bytes = std::fs::read(fixtures().join(name)).expect("fixture reads");
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
