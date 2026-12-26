@@ -421,6 +421,8 @@ pub struct EngineStatus {
     pub steps: u64,
     pub seek_generation: u64,
     pub seek_completed_generation: u64,
+    /// The last seek that left playback where it was.
+    pub seek_failed_generation: u64,
     pub drained: u64,
     pub audio_underruns: u64,
     pub estimated_vf_fps: Option<f64>,
@@ -456,6 +458,7 @@ impl Default for EngineStatus {
             steps: 0,
             seek_generation: 0,
             seek_completed_generation: 0,
+            seek_failed_generation: 0,
             drained: 0,
             audio_underruns: 0,
             estimated_vf_fps: None,
@@ -1061,6 +1064,7 @@ impl Worker {
             status.frames_pending = stats.frames_pending;
             status.steps = stats.steps;
             status.seek_completed_generation = stats.seek_completed_generation;
+            status.seek_failed_generation = stats.seek_failed_generation;
             status.estimated_vf_fps = estimated_vf_fps;
             status.audio_underruns = audio_underruns;
             status.volume = volume;

@@ -139,6 +139,8 @@ pub struct Stats {
     pub seeks_completed: u64,
     /// Seeks that left playback where it was.
     pub seeks_failed: u64,
+    /// The last of them.
+    pub seek_failed_generation: u64,
     pub seek_generation: u64,
     pub seek_completed_generation: u64,
     pub commands_ignored: u64,
@@ -486,6 +488,7 @@ where
                 Command::Seek(target, precision, generation) => {
                     if !self.command_seek(target, precision, generation, now) {
                         self.stats.seeks_failed += 1;
+                        self.stats.seek_failed_generation = generation;
                         // An earlier seek may still wait for its first frame, which then ends both.
                         let is_waiting = self.in_flight_seek.replace(generation).is_some();
                         if !is_waiting {

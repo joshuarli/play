@@ -76,6 +76,8 @@ pub struct App {
     screenshot_renderer: Option<ScreenshotRenderer>,
     observers: HashMap<u64, Observer>,
     end_sent: bool,
+    /// A seek was asked for at the end, and nothing has played since.
+    leaving_end: bool,
     quit: bool,
     idle_sent: bool,
     pending_failure: Option<String>,
@@ -133,6 +135,7 @@ impl App {
             screenshot_renderer: None,
             observers: HashMap::new(),
             end_sent: false,
+            leaving_end: false,
             quit: false,
             idle_sent: false,
             pending_failure: None,
@@ -309,6 +312,7 @@ impl App {
         self.last_frame = None;
         self.probe = None;
         self.end_sent = false;
+        self.leaving_end = false;
         self.eof_reached = false;
         self.pending_pause = None;
     }
@@ -420,6 +424,7 @@ impl App {
         self.paused = self.options.pause;
         self.eof_reached = false;
         self.end_sent = false;
+        self.leaving_end = false;
         self.idle_sent = false;
         self.pending_failure = None;
         self.seek_restarted = 0;
@@ -575,6 +580,7 @@ impl App {
             backend.seek_to(seconds.max(0.0), precision);
         }
         self.eof_reached = false;
+        self.leaving_end |= self.end_sent;
         self.end_sent = false;
         self.send_event(ipc::event("seek", Vec::new()));
     }
@@ -1063,19 +1069,21 @@ impl App {
         self.muted = status.muted;
         self.speed = status.speed;
         self.update_osc(&status);
+        let failed = status.failed || status.error.is_some();
+        // Until the last seek is over, this may still be the end that was there before it.
+        if !failed && status.seek_completed_generation < status.seek_generation {
+            return Ok(());
+        }
         self.sync_eof(status.ended, status.paused);
         if status.ended && !self.end_sent {
             self.end_sent = true;
-            let failed = status.failed || status.error.is_some();
-            let reason = if failed { "error" } else { "eof" };
             self.eof_reached = !failed;
-            if status.error.is_some() {
-                self.defer_event(ipc::event("playback-restart", Vec::new()));
-            }
-            self.defer_eof_reconfigs();
-            self.defer_end_file(reason);
-            if let Some(error) = status.error.as_deref() {
-                eprintln!("player: {}", printable(error));
+            // The seek failed, so this is still the end that was reported.
+            let stayed = std::mem::take(&mut self.leaving_end)
+                && !failed
+                && status.seek_failed_generation == status.seek_generation;
+            if !stayed {
+                self.report_end(status.error.as_deref(), failed);
             }
             let action = end_action(
                 self.options.tui,
@@ -1087,16 +1095,28 @@ impl App {
             match action {
                 EndAction::Pause => self.set_paused(true)?,
                 EndAction::Next => self.playlist_next()?,
-                EndAction::Replay => self.seek_absolute(0.0),
-                EndAction::Unload => self.unload(),
+                EndAction::Replay if !stayed => self.seek_absolute(0.0),
+                EndAction::Replay | EndAction::Unload => self.unload(),
             }
         }
         Ok(())
     }
 
+    fn report_end(&mut self, error: Option<&str>, failed: bool) {
+        if error.is_some() {
+            self.defer_event(ipc::event("playback-restart", Vec::new()));
+        }
+        self.defer_eof_reconfigs();
+        self.defer_end_file(if failed { "error" } else { "eof" });
+        if let Some(error) = error {
+            eprintln!("player: {}", printable(error));
+        }
+    }
+
     fn sync_eof(&mut self, ended: bool, paused: bool) {
         if !ended {
             self.end_sent = false;
+            self.leaving_end = false;
             if !paused {
                 self.eof_reached = false;
             }
@@ -2187,6 +2207,44 @@ mod tests {
             end_action(true, false, false, false, 180.0),
             EndAction::Replay
         );
+    }
+
+    /// In the terminal player the last file starts again, unless it is gone by then.
+    #[test]
+    fn the_end_is_reported_once_when_a_replay_fails() {
+        let is_end = |event: &NativeValue| {
+            matches!(event, NativeValue::Map(fields) if fields[0].1 == NativeValue::String("end-file".to_owned()))
+        };
+        let sound = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures/audio-wav.wav");
+        let directory = std::env::temp_dir().join(format!("play-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("sound.wav");
+        for is_gone in [false, true] {
+            std::fs::copy(&sound, &path).unwrap();
+            let mut app = App::new(Options { tui: true, null_audio: true, quiet: true, ..Options::default() });
+            app.playlist.push(playlist::Entry { path: path.to_str().unwrap().to_owned(), title: None });
+            app.playlist.set_current(Some(0));
+            app.load_current().unwrap();
+            app.seek_absolute(2.8);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut ends = 0;
+            loop {
+                app.tick().unwrap();
+                ends += app.deferred_events.iter().filter(|event| is_end(event)).count();
+                let status = app.status();
+                if is_gone && status.seek_completed_generation == 1 {
+                    let _ = std::fs::remove_file(&path);
+                }
+                let is_over = if is_gone { app.backend.is_none() } else { ends > 0 && !status.ended && status.position < 1.0 };
+                if is_over {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{ends} {status:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(ends, 1, "is_gone {is_gone}");
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

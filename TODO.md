@@ -276,15 +276,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** S
 
-### PLAY-110 · P3 · The TUI replays without end when the file can't be read again
-
-- **Area:** Playback
-- **Where:** `crates/player-app/src/app.rs` (`tick`, `EndAction::Replay`).
-- **Problem:** At the end of the last file the TUI seeks to 0 to play it again. If that seek fails, because the file is gone for example, the engine stays at the end, and the next tick does the same again. Each round reports another `end-file` event. Found by reading the code, not yet shown in the player.
-- **Recommendation:** Report failed seeks in `EngineStatus` (the scheduler counts them in `seeks_failed`), and unload the file when the replay fails.
-- **Fix with:** none
-- **Effort:** S
-
 ## P4
 
 ### PLAY-67 · P4 · Small dead-code and safety leftovers from the application and harness pass
