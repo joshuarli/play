@@ -606,13 +606,15 @@ pub struct AtomIterator<R: ReadAtom> {
     pending: Option<AtomHeader>,
     /// The length of the container, if known.
     len: Option<u64>,
+    /// Set once iteration is over. The reader may then be anywhere in the stream.
+    finished: bool,
 }
 
 impl<R: ReadAtom> AtomIterator<R> {
     /// Instantiate a new atom iterator.
     pub(crate) fn new(reader: R, len: Option<u64>) -> Self {
         let stack = Vec::with_capacity(MAX_ITERATION_DEPTH);
-        AtomIterator { reader, stack, pending: None, len }
+        AtomIterator { reader, stack, pending: None, len, finished: false }
     }
 
     /// Consume the iterator and return the inner reader.
@@ -633,6 +635,10 @@ impl<R: ReadAtom> AtomIterator<R> {
     ///
     /// Discards any unread data from the previous atom.
     pub(crate) fn next_header(&mut self) -> Result<Option<&AtomHeader>> {
+        if self.finished {
+            return Ok(None);
+        }
+
         // If there is a pending atom, or it wasn't fully consumed, skip over it now.
         let _ = self.skip_atom();
 
@@ -791,6 +797,13 @@ impl<R: ReadAtom> AtomIterator<R> {
         }
     }
 
+    /// End iteration. No more atoms will be returned, but raw data can still be read from any
+    /// position.
+    pub(crate) fn finish(&mut self) {
+        self.pending = None;
+        self.finished = true;
+    }
+
     /// Seek the inner reader to the desired position.
     ///
     /// This seek function first attempts to seek within the cache, before attempting to seek
@@ -852,8 +865,11 @@ impl<R: ReadAtom> AtomIterator<R> {
     where
         R: MediaSource,
     {
-        // Must currently have a pending atom to allow resynchronizing to it.
-        let _ = self.pending.as_ref().ok_or(AtomError::NoPendingAtom)?;
+        // Must currently have a pending atom to allow resynchronizing to it, unless iteration is over
+        // and there is nothing to resynchronize to.
+        if self.pending.is_none() && !self.finished {
+            return Err(AtomError::NoPendingAtom);
+        }
 
         // Seek to the desired position. Doesn't seek if already in position.
         self.seek_reader(pos)?;

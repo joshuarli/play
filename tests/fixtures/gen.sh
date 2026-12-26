@@ -40,6 +40,14 @@ ff "${video3[@]}" "${audio3[@]}" -map 0:v -map 1:a \
     -c:a aac -b:a 64k -ac 2 -shortest -movflags +faststart \
     "$FIXTURES/h264.mp4"
 
+# The sound ends after one of the three seconds: once with a sample table, once in fragments.
+ff "${video3[@]}" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" \
+    -map 0:v -map 1:a -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p \
+    -x264-params keyint=24:min-keyint=24:scenecut=0 -c:a aac -b:a 64k -ac 2 \
+    "$FIXTURES/short-audio.mp4"
+ff -i "$FIXTURES/short-audio.mp4" -c copy -movflags +empty_moov+default_base_moof \
+    -frag_duration 300000 "$FIXTURES/short-audio-fragments.mp4"
+
 ff "${video3[@]}" "${audio3[@]}" -map 0:v -map 1:a \
     -c:v libx265 -preset ultrafast -crf 30 -pix_fmt yuv420p \
     -x265-params keyint=24:min-keyint=24:scenecut=0:log-level=none \
@@ -255,6 +263,10 @@ entries = {
     "h264-embedded-srt": {"path": "h264-embedded-srt.mkv", "role": "corpus",
                           "duration": 3, "video": ["h264"], "audio": ["aac"],
                           "subtitle": ["subrip"], "channels": [2]},
+    "mp4-short-audio": {"path": "short-audio.mp4", "role": "engine", "duration": 3,
+                        "video": ["h264"], "audio": ["aac"], "subtitle": [], "channels": [2]},
+    "mp4-short-audio-fragments": {"path": "short-audio-fragments.mp4", "role": "engine", "duration": 3,
+                                  "video": ["h264"], "audio": ["aac"], "subtitle": [], "channels": [2]},
     "h264-movtext": {"path": "h264-movtext.mp4", "role": "corpus", "duration": 3,
                      "video": ["h264"], "audio": ["aac"], "subtitle": ["mov_text"],
                      "channels": [2]},

@@ -1,9 +1,20 @@
 Prefix: PLAY
-Next: 82
+Next: 90
 
 # Backlog
 
 Priorities are assigned by impact and likelihood. Source-confirmed paths are distinguished from hardware checks and historical measurements that remain unproven on the current build.
+
+## P1
+
+### PLAY-86 · P1 · Video frames are lost once the audio track has ended or has a gap
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`audio_wanted`, `command_seek`).
+- **Problem:** When the audio runs out, the scheduler reads and decodes the rest of the file at once to look for more. The video decoder keeps only 64 frames, so earlier ones are pushed out before they are shown. The clock also stops with the audio until the end of the file is read. The picture freezes and then jumps to the last frames. Files whose audio starts late and seeks past the end of the audio are hit too. Found by a random search over the scheduler simulation.
+- **Recommendation:** Limit how far ahead video is decoded while looking for audio, run the clock on system time meanwhile, and return to the audio clock when audio comes back.
+- **Fix with:** none
+- **Effort:** M
 
 ## P2
 
@@ -111,15 +122,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Problem:** Once CoreAudioSink owns the queue, an AudioQueueAllocateBuffer failure manually calls AudioQueueDispose and returns. Dropping the already-constructed sink calls stop_streaming and AudioQueueDispose on the same handle again. The duplicate cleanup is source-confirmed, but the allocation-failure path and its native outcome were not exercised on macOS.
 - **Recommendation:** Transfer cleanup responsibility exactly once when constructing the sink and let its owner handle subsequent failures. Add an injected allocation failure after ownership transfer and assert one disposal, covering failure after an earlier buffer allocation as well.
 - **Fix with:** `os-boundaries`
-- **Effort:** S
-
-### PLAY-52 · P3 · Seek preroll reaches EOF without finishing the video decoder
-
-- **Area:** Concurrency
-- **Where:** `crates/player-engine/src/sched.rs:593`, `crates/player-engine/src/sched.rs:889`, `crates/player-engine/src/sched.rs:969`, `crates/player-engine/src/video.rs:267`.
-- **Problem:** Normal demux EOF calls video.finish, which signals end-of-input to the decoder. EOF inside command_seek only sets eof_seen, and the subsequent draining path calls video.drain, which only receives available frames. A decoder holding delayed frames can therefore miss its tail or leave a paused seek on an old frame. Unproven with a real delayed-frame file in this environment; the inconsistent EOF control flow is confirmed.
-- **Recommendation:** Share an explicit, once-only decoder finish transition between normal playback EOF and seek preroll EOF, then drain its frames before declaring the seek complete. First reproduce with the existing delayed-decoder simulation and a short B-frame fixture near EOF, both paused and playing; avoid broad scheduler changes if the real trigger is refuted.
-- **Fix with:** `lifecycle-concurrency`
 - **Effort:** S
 
 ### PLAY-53 · P3 · Large Finder open batches silently lose files
@@ -248,6 +250,24 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Acceptance:** A PTY test and a redirected test cover the version output, and the next release prints it.
 - **Fix with:** none
 - **Effort:** S
+
+### PLAY-88 · P3 · Turning audio off in an audio-only file leaves playback running forever
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`Command::DisableAudio`).
+- **Problem:** With no track left to read, the scheduler never reaches the end of the file. It stays in `Playing`, and its position runs past the duration. Found by a random search over the scheduler simulation.
+- **Recommendation:** Owner decision. Either end playback at once, or play silently and end at the duration. Compare with mpv first.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-89 · P3 · The last frames of a video track that ends before the audio are skipped
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`finish_video`), `crates/player-engine/src/video.rs`.
+- **Problem:** The scheduler learns that the video has ended only when the whole file ends. Until then the video decoder holds back its last frames, up to 16 with reordering. When the audio runs on, the picture stops that many frames early, and only the last one is shown at the end.
+- **Recommendation:** Let the demuxer report the end of each track, or its last timestamp, and finish the video decoder there.
+- **Fix with:** none
+- **Effort:** M
 
 ## P4
 

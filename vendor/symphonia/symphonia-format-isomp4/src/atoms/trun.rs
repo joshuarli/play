@@ -42,6 +42,9 @@ impl TrunAtom {
     const SAMPLE_FLAGS_PRESENT: u32 = 0x400;
     const SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT: u32 = 0x800;
 
+    /// In the flags of a sample: decoding cannot start from it.
+    const SAMPLE_IS_NON_SYNC: u32 = 0x1_0000;
+
     /// Indicates if sample durations are provided.
     pub fn is_sample_duration_present(&self) -> bool {
         self.flags & TrunAtom::SAMPLE_DURATION_PRESENT != 0
@@ -164,6 +167,28 @@ impl TrunAtom {
         else {
             default_size
         }
+    }
+
+    /// Get the number of samples, from the first, that may be sync samples. The other samples share
+    /// default flags that rule it out.
+    pub fn sync_candidates(&self, default_flags: u32) -> u32 {
+        if self.sample_flags.is_empty() && default_flags & Self::SAMPLE_IS_NON_SYNC != 0 {
+            self.sample_count.min(1)
+        }
+        else {
+            self.sample_count
+        }
+    }
+
+    /// Returns `true` if decoding can start from a sample. The desired sample is specified by the
+    /// trun-relative sample number, `sample_num_rel`.
+    pub fn is_sync_sample(&self, sample_num_rel: u32, default_flags: u32) -> bool {
+        let flags = match self.first_sample_flags {
+            Some(flags) if sample_num_rel == 0 => flags,
+            _ => self.sample_flags.get(sample_num_rel as usize).copied().unwrap_or(default_flags),
+        };
+
+        flags & Self::SAMPLE_IS_NON_SYNC == 0
     }
 
     /// Get the byte offset and size of a sample. The desired sample is specified by the
