@@ -5,6 +5,7 @@
 use super::*;
 
 const SEEDS: std::ops::Range<u64> = 0..3000;
+const SUB_STREAMS: [usize; 2] = [200, 201];
 /// Commands are due on this grid.
 const TICK: f64 = 0.01;
 const ROUNDING: f64 = 0.001;
@@ -35,6 +36,8 @@ struct Session {
     video_fails_at: Option<usize>,
     audio_fails_at: Option<usize>,
     subs: usize,
+    /// Subtitle stream, start and end of each cue. Every cue has its own text.
+    cues: Vec<(usize, f64, f64)>,
     /// Commands by tick. Those of one tick run in one step, as in the worker.
     acts: Vec<(usize, Act)>,
 }
@@ -97,6 +100,12 @@ impl Session {
             acts.push((at, act));
         }
         acts.sort_by_key(|(at, _)| *at);
+        let cues = (0..random.below(8))
+            .map(|_| {
+                let start = random.below((duration * 10.0) as usize) as f64 / 10.0;
+                (SUB_STREAMS[random.below(2)], start, start + random.pick(&[0.2, 0.5, 1.5]))
+            })
+            .collect();
         Session {
             duration,
             fps,
@@ -112,6 +121,7 @@ impl Session {
             audio_fails_at: random.one_in(12).then(|| 1 + random.below(60)),
             subs: random.below(3),
             acts,
+            cues,
         }
     }
 
@@ -139,7 +149,44 @@ impl Session {
                 _ => pts < self.video_end,
             }
         });
+        for (index, (stream, start, end)) in self.cues.iter().enumerate() {
+            demux.script.push(Packet {
+                stream: *stream,
+                kind: StreamKind::Subtitle,
+                pts: Some(*start),
+                pts_ticks: None,
+                duration: Some(end - start),
+                payload: format!("cue {index}").into_bytes(),
+            });
+        }
+        // Subtitles come before the frames and sound of the same time. The rest keeps its order.
+        let mut time = f64::NEG_INFINITY;
+        let mut keyed: Vec<(f64, bool, Packet)> = Vec::new();
+        for packet in std::mem::take(&mut demux.script) {
+            let pts = packet.pts.unwrap();
+            let media = packet.kind != StreamKind::Subtitle;
+            if media {
+                time = time.max(pts);
+            }
+            keyed.push((if media { time } else { pts }, media, packet));
+        }
+        keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        demux.script = keyed.into_iter().map(|(.., packet)| packet).collect();
         demux
+    }
+
+    /// The subtitle text at `time`: every cue of the selected track that shows then, in start order.
+    fn text_at(&self, selected: Option<usize>, time: f64) -> Vec<String> {
+        let ms = |seconds: f64| (seconds * 1000.0).round() as i64;
+        let stream = selected.filter(|track| *track < self.subs).map(|track| SUB_STREAMS[track]);
+        let mut showing: Vec<String> = Vec::new();
+        for (index, (of, start, end)) in self.cues.iter().enumerate() {
+            if Some(*of) == stream && (ms(*start)..ms(*end)).contains(&ms(time)) {
+                showing.push(format!("cue {index}"));
+            }
+        }
+        showing.sort();
+        showing
     }
 }
 
@@ -178,9 +225,8 @@ fn check(session: &Session) -> Result<(), String> {
         storage,
     };
     h.sim.audio_output_mut().partial = 0.011;
-    for _ in 0..session.subs {
-        h.sim.add_sub(embedded_sub(200));
-    }
+    h.sim.set_subs(SUB_STREAMS[..session.subs].iter().map(|stream| embedded_sub(*stream)).collect());
+    let (mut selected, mut at_rest) = (None, false);
     h.sim.enable_video_preroll();
     h.sim.open();
 
@@ -220,7 +266,10 @@ fn check(session: &Session) -> Result<(), String> {
                     h.sim.send(Command::SwitchAudio(stream));
                 }
                 Act::NoAudio => h.sim.send(Command::DisableAudio),
-                Act::Sub(sub) => h.sim.select_sub(sub),
+                Act::Sub(sub) => {
+                    selected = sub;
+                    h.sim.select_sub(sub);
+                }
             }
         }
         let before = h.stats();
@@ -281,6 +330,20 @@ fn check(session: &Session) -> Result<(), String> {
             if completed != generation {
                 return fail("a paused seek did not complete");
             }
+        }
+        let mut text: Vec<String> = h.sim.subtitle_text(h.now).lines().map(str::to_owned).collect();
+        text.sort();
+        let want = session.text_at(selected, position);
+        // The end was reached, or nothing has been read yet. A track chosen then shows its cues once playback goes on.
+        at_rest = (at_rest && h.storage.borrow().flushes == flushes) || state == State::Ended;
+        let unread = stats.decoded == 0 && stats.audio_chunks == 0;
+        // Audio is read a packet at a time, so without video a cue can come up to a packet late.
+        let earlier = session.text_at(selected, position - session.audio);
+        let late = frames.is_empty()
+            && text.iter().all(|cue| want.contains(cue))
+            && want.iter().all(|cue| text.contains(cue) || !earlier.contains(cue));
+        if text != want && !at_rest && !unread && !late {
+            return fail(&format!("subtitles show {text:?}, not {want:?}"));
         }
         let out = h.sim.audio_output();
         if out.log.len() > pushed_before && matches!(state, State::Playing | State::Draining) {
