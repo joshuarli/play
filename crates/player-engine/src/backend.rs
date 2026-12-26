@@ -7,6 +7,7 @@ use crate::sub::{EngineSub, TrackInfo, TrackKind};
 use crate::video::{EngineVideo, EngineVideoOutput, PresentedFrame};
 use player_audio::decode::PacketDecoder;
 use player_audio::sink::{AudioSink, NullSink, SinkKind};
+use player_core::eprintln;
 use player_output::GpuApi;
 use player_media::{MediaError, MediaSession, Packet as MediaPacket, StreamInfo, StreamKind as MediaKind};
 use std::collections::VecDeque;

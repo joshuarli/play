@@ -2,6 +2,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
+use player_core::eprintln;
+
 use crate::value::{format_json, parse_json, NativeValue};
 
 /// The longest command line a client can send, without its newline.

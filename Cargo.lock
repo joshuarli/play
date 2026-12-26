@@ -496,6 +496,7 @@ name = "player-audio"
 version = "0.1.0"
 dependencies = [
  "player-build",
+ "player-core",
  "player-media",
  "rusty_aac",
  "symphonia",
@@ -528,6 +529,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "player-build",
+ "player-core",
  "player-output",
  "wayland-client",
  "wayland-protocols",
@@ -550,6 +552,7 @@ version = "0.1.0"
 dependencies = [
  "player-app",
  "player-build",
+ "player-core",
 ]
 
 [[package]]
@@ -576,6 +579,7 @@ name = "player-output"
 version = "0.1.0"
 dependencies = [
  "player-build",
+ "player-core",
 ]
 
 [[package]]

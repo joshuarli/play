@@ -6,6 +6,9 @@ edition = "2024"
 [lib]
 crate-type = ["rlib"]
 
+[dependencies]
+player-core = { path = "../player-core" }
+
 [build-dependencies]
 player-build = { path = "../player-build" }
 

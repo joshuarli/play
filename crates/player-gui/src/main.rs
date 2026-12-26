@@ -1,3 +1,4 @@
+use player_core::eprintln;
 use std::process::exit;
 
 fn main() {

@@ -5,6 +5,7 @@
 //! device, renderer, and swapchain. Frames come in as decoded planes
 //! and go out through `present_planes`.
 
+use player_core::eprintln;
 use player_output::{
     render_to_target, ColorSpec, FrameSpec, Gpu, Instance, Overlay, PixelLayout, Plane, RenderTarget, Renderer, Surface,
     Swapchain, VideoGeometry,

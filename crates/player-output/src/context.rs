@@ -1,6 +1,7 @@
 use crate::sys;
 use crate::{Instance, Surface};
 use core::ffi::{c_int, c_void};
+use player_core::eprintln;
 use std::ffi::CStr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

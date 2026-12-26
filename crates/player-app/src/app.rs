@@ -10,6 +10,7 @@ use player_core::command::{
     TrackKind as CoreTrackKind,
 };
 use player_core::input::{classify_input, InputPath};
+use player_core::{eprintln, println};
 use player_engine::video::PresentedFrame;
 use player_engine::{
     EngineStatus, SchedulerEngine, SeekPrecision as EngineSeek, StartState, TrackKind,
@@ -2056,7 +2057,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let options = match options::parse(args) {
         Ok(options) => options,
         Err(message) if message == "__version__" => {
-            println!("player mpv-compatible {}", env!("CARGO_PKG_VERSION"));
+            std::println!("player mpv-compatible {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Err(message) if message == "__help__" => {
@@ -2066,7 +2067,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Err(message) => return Err(message),
     };
     if options.list_protocols {
-        println!("file://");
+        std::println!("file://");
         return Ok(());
     }
     let mut app = App::new(options);
