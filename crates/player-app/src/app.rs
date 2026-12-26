@@ -79,6 +79,8 @@ pub struct App {
     quit: bool,
     idle_sent: bool,
     pending_failure: Option<String>,
+    /// How many playlist entries could not be opened.
+    unopened: usize,
     pending_pause: Option<bool>,
     seek_restarted: u64,
     deferred_events: Vec<NativeValue>,
@@ -134,6 +136,7 @@ impl App {
             quit: false,
             idle_sent: false,
             pending_failure: None,
+            unopened: 0,
             pending_pause: None,
             seek_restarted: 0,
             deferred_events: Vec::new(),
@@ -310,7 +313,28 @@ impl App {
         self.pending_pause = None;
     }
 
-    pub fn load_current(&mut self) -> Result<(), String> {
+    /// Play the first of `entries` that can be opened, and report the ones before it. Nothing plays if none can.
+    fn play_first(&mut self, entries: impl Iterator<Item = usize>) -> Result<(), String> {
+        for index in entries {
+            self.playlist.set_current(Some(index));
+            let error = match self.load_current() {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            self.unload();
+            match error {
+                LoadError::Player(message) => return Err(message),
+                LoadError::Entry(message) => {
+                    eprintln!("player: {}", printable(&message));
+                    self.unopened += 1;
+                    self.defer_end_file("error");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_current(&mut self) -> Result<(), LoadError> {
         self.unload();
         self.defer_event(ipc::event(
             "start-file",
@@ -320,7 +344,7 @@ impl App {
             return Ok(());
         };
         let probe = properties::probe(&entry.path)
-            .map_err(|error| format!("failed to open {}: {error}", entry.path))?;
+            .map_err(|error| LoadError::Entry(format!("failed to open {}: {error}", entry.path)))?;
         let has_audio = probe
             .streams
             .iter()
@@ -337,7 +361,7 @@ impl App {
             && !self.options.no_video
             && self.window.is_none()
         {
-            self.open_window()?;
+            self.open_window().map_err(LoadError::Player)?;
             self.gui = true;
         }
         let sink = if self.options.null_audio || self.options.no_audio {
@@ -353,7 +377,7 @@ impl App {
             muted: self.muted,
             paused: self.options.pause,
             gpu_api: self.options.gpu_api,
-            hwdec: options::hardware_request(&self.options.hwdec)?,
+            hwdec: options::hardware_request(&self.options.hwdec).map_err(LoadError::Player)?,
         };
         let engine = if self.options.tui
             || self.options.no_video
@@ -372,7 +396,7 @@ impl App {
                     self.defer_event(ipc::event("video-reconfig", Vec::new()));
                     self.defer_event(ipc::event("video-reconfig", Vec::new()));
                 }
-                return Err(format!("failed to open {}: {error}", entry.path));
+                return Err(LoadError::Entry(format!("failed to open {}: {error}", entry.path)));
             }
         };
         if has_audio {
@@ -603,8 +627,7 @@ impl App {
                 let first = self.playlist.count();
                 self.playlist.append(entries);
                 if mode == "append-play" && self.backend.is_none() {
-                    self.playlist.set_current(Some(first));
-                    self.load_current()?;
+                    self.play_first(first..self.playlist.count())?;
                 }
             }
             _ if mode.starts_with("insert-at:") => {
@@ -624,8 +647,7 @@ impl App {
             _ => {
                 self.playlist.clear();
                 self.playlist.append(entries);
-                self.playlist.set_current(Some(0));
-                self.load_current()?;
+                self.play_first(0..self.playlist.count())?;
             }
         }
         Ok(())
@@ -638,8 +660,7 @@ impl App {
             _ => {
                 self.playlist.clear();
                 self.playlist.append(entries);
-                self.playlist.set_current(Some(0));
-                self.load_current()?;
+                self.play_first(0..self.playlist.count())?;
             }
         }
         Ok(())
@@ -694,8 +715,10 @@ impl App {
             self.gui = true;
         }
         if self.playlist.count() > 0 {
-            self.playlist.set_current(Some(0));
-            self.load_current()?;
+            self.play_first(0..self.playlist.count())?;
+            if self.backend.is_none() && !self.options.idle {
+                return self.unopened_result();
+            }
         }
         if let Some(path) = &self.options.ipc {
             self.ipc = Some(IpcServer::bind(path)?);
@@ -723,8 +746,9 @@ impl App {
             } else {
                 self.tick()?;
             }
-            if self.backend.is_none() && !self.options.idle && !self.options.tui {
-                break;
+            if self.backend.is_none() && !self.quit && !self.options.idle && !self.options.tui {
+                self.shutdown();
+                return self.unopened_result();
             }
             if last_status.elapsed() >= Duration::from_millis(50) {
                 last_status = Instant::now();
@@ -734,6 +758,15 @@ impl App {
         }
         self.shutdown();
         Ok(())
+    }
+
+    /// Playback has ended by itself. It is only a success if every entry could be opened.
+    fn unopened_result(&self) -> Result<(), String> {
+        match self.unopened {
+            0 => Ok(()),
+            1 => Err("a file could not be opened".to_owned()),
+            count => Err(format!("{count} files could not be opened")),
+        }
     }
 
     fn open_files(&mut self, paths: Vec<String>, append: bool) -> Result<(), String> {
@@ -749,9 +782,8 @@ impl App {
                 self.playlist.push(entry);
             }
             if self.backend.is_none() {
-                let index = self.playlist.count() - 1;
-                self.playlist.set_current(Some(index));
-                self.load_current()?;
+                let count = self.playlist.count();
+                self.play_first(count - 1..count)?;
             }
             return Ok(());
         }
@@ -759,12 +791,7 @@ impl App {
         for entry in entries {
             self.playlist.push(entry);
         }
-        self.playlist.set_current(Some(0));
-        if let Err(error) = self.load_current() {
-            eprintln!("player: {}", printable(&error));
-            self.unload();
-        }
-        Ok(())
+        self.play_first(0..self.playlist.count())
     }
 
     fn open_window(&mut self) -> Result<(), String> {
@@ -998,13 +1025,7 @@ impl App {
         self.flush_deferred();
         if let Some(message) = self.pending_failure.take() {
             eprintln!("player: {}", printable(&message));
-            self.defer_event(ipc::event(
-                "end-file",
-                vec![
-                    ("reason".to_owned(), NativeValue::String("error".to_owned())),
-                    ("playlist_entry_id".to_owned(), NativeValue::Int(1)),
-                ],
-            ));
+            self.defer_end_file("error");
             self.end_sent = true;
         }
         let Some(backend) = self.backend.as_ref() else {
@@ -1052,13 +1073,7 @@ impl App {
                 self.defer_event(ipc::event("playback-restart", Vec::new()));
             }
             self.defer_eof_reconfigs();
-            self.defer_event(ipc::event(
-                "end-file",
-                vec![
-                    ("reason".to_owned(), NativeValue::String(reason.to_owned())),
-                    ("playlist_entry_id".to_owned(), NativeValue::Int(1)),
-                ],
-            ));
+            self.defer_end_file(reason);
             if let Some(error) = status.error.as_deref() {
                 eprintln!("player: {}", printable(error));
             }
@@ -1071,12 +1086,7 @@ impl App {
             );
             match action {
                 EndAction::Pause => self.set_paused(true)?,
-                EndAction::Next => {
-                    if let Some(next) = self.playlist.next_index() {
-                        self.playlist.set_current(Some(next));
-                        self.load_current()?;
-                    }
-                }
+                EndAction::Next => self.playlist_next()?,
                 EndAction::Replay => self.seek_absolute(0.0),
                 EndAction::Unload => self.unload(),
             }
@@ -1174,6 +1184,16 @@ impl App {
         if let Some(ipc) = self.ipc.as_mut() {
             ipc.send(&event);
         }
+    }
+
+    fn defer_end_file(&mut self, reason: &str) {
+        self.defer_event(ipc::event(
+            "end-file",
+            vec![
+                ("reason".to_owned(), NativeValue::String(reason.to_owned())),
+                ("playlist_entry_id".to_owned(), NativeValue::Int(1)),
+            ],
+        ));
     }
 
     fn defer_event(&mut self, event: NativeValue) {
@@ -1359,17 +1379,11 @@ impl App {
                 Ok(NativeValue::None)
             }
             "playlist-next" => {
-                if let Some(next) = self.playlist.next_index() {
-                    self.playlist.set_current(Some(next));
-                    self.load_current()?;
-                }
+                self.playlist_next()?;
                 Ok(NativeValue::None)
             }
             "playlist-prev" => {
-                if let Some(previous) = self.playlist.previous_index() {
-                    self.playlist.set_current(Some(previous));
-                    self.load_current()?;
-                }
+                self.playlist_previous()?;
                 Ok(NativeValue::None)
             }
             "playlist-remove" => {
@@ -1405,10 +1419,7 @@ impl App {
                     .ok_or_else(|| "playlist-play-index needs an index".to_owned())?
                     .parse()
                     .map_err(|_| "invalid index".to_owned())?;
-                if index < self.playlist.count() {
-                    self.playlist.set_current(Some(index));
-                    self.load_current()?;
-                }
+                self.play_first(index..self.playlist.count())?;
                 Ok(NativeValue::None)
             }
             "keypress" => {
@@ -1656,18 +1667,8 @@ impl App {
                     self.pending_failure = Some(message);
                 }
             }
-            CoreCommand::PlaylistNext => {
-                if let Some(next) = self.playlist.next_index() {
-                    self.playlist.set_current(Some(next));
-                    self.load_current()?;
-                }
-            }
-            CoreCommand::PlaylistPrevious => {
-                if let Some(previous) = self.playlist.previous_index() {
-                    self.playlist.set_current(Some(previous));
-                    self.load_current()?;
-                }
-            }
+            CoreCommand::PlaylistNext => self.playlist_next()?,
+            CoreCommand::PlaylistPrevious => self.playlist_previous()?,
             CoreCommand::Screenshot => {
                 self.write_screenshot(None)?;
             }
@@ -1766,19 +1767,18 @@ impl App {
     }
 
     fn playlist_next(&mut self) -> Result<(), String> {
-        if let Some(next) = self.playlist.next_index() {
-            self.playlist.set_current(Some(next));
-            self.load_current()?;
+        match self.playlist.next_index() {
+            Some(next) => self.play_first(next..self.playlist.count()),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn playlist_previous(&mut self) -> Result<(), String> {
-        if let Some(previous) = self.playlist.previous_index() {
-            self.playlist.set_current(Some(previous));
-            self.load_current()?;
+        match self.playlist.previous_index() {
+            // With nothing to open further back, play on from here.
+            Some(previous) => self.play_first((0..=previous).rev().chain(previous + 1..self.playlist.count())),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -1954,6 +1954,14 @@ enum EndAction {
     Unload,
 }
 
+#[derive(Debug)]
+enum LoadError {
+    /// This playlist entry cannot be opened. Another one may be fine.
+    Entry(String),
+    /// The player cannot go on, whatever the entry.
+    Player(String),
+}
+
 fn end_action(tui: bool, keep_open: bool, has_next: bool, failed: bool, duration: f64) -> EndAction {
     if keep_open {
         EndAction::Pause
@@ -2101,6 +2109,42 @@ mod tests {
         assert_eq!((app.volume, app.muted), (30.0, true));
         let status = app.status();
         assert!((status.volume - 0.3).abs() < 1e-6 && status.muted, "{status:?}");
+    }
+
+    #[test]
+    fn entries_that_cannot_be_opened_are_passed_over() {
+        let sound = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures/audio-wav.wav");
+        let mut app = App::new(Options { null_audio: true, quiet: true, ..Options::default() });
+        for path in ["/no/such/1.wav", sound.to_str().unwrap(), "/no/such/2.wav", sound.to_str().unwrap(), "/no/such/3.wav"] {
+            app.playlist.push(playlist::Entry { path: path.to_owned(), title: None });
+        }
+        app.play_first(0..5).unwrap();
+        assert_eq!((app.playlist.current(), app.backend.is_some(), app.unopened), (Some(1), true, 1));
+        app.playlist_next().unwrap();
+        assert_eq!((app.playlist.current(), app.backend.is_some(), app.unopened), (Some(3), true, 2));
+        app.playlist_previous().unwrap();
+        assert_eq!((app.playlist.current(), app.backend.is_some(), app.unopened), (Some(1), true, 3));
+        // The first entry is bad, so there is nothing further back.
+        app.playlist_previous().unwrap();
+        assert_eq!((app.playlist.current(), app.backend.is_some(), app.unopened), (Some(1), true, 4));
+        app.play_first(4..5).unwrap();
+        assert_eq!((app.backend.is_some(), app.unopened), (false, 5));
+        assert_eq!(app.unopened_result(), Err("5 files could not be opened".to_owned()));
+    }
+
+    #[test]
+    fn a_run_that_can_open_nothing_is_an_error() {
+        let missing = |name: &str| options::Item::File(name.to_owned());
+        let options = Options {
+            null_audio: true,
+            null_video: true,
+            quiet: true,
+            files: vec!["/no/such/1.wav".to_owned()],
+            items: vec![missing("/no/such/1.wav"), missing("/no/such/2.wav")],
+            ..Options::default()
+        };
+        assert_eq!(App::new(options).run(), Err("2 files could not be opened".to_owned()));
+        assert_eq!(App::new(Options::default()).unopened_result(), Ok(()));
     }
 
     #[test]
