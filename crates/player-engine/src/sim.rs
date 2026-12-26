@@ -408,6 +408,9 @@ mod tests {
     struct FakeAudioOutput {
         log: Vec<(f64, usize)>,
         queued: f64,
+        /// Seconds that stay queued until `finish`.
+        partial: f64,
+        finishing: bool,
         position: f64,
         paused: bool,
         pushes: usize,
@@ -421,6 +424,8 @@ mod tests {
             FakeAudioOutput {
                 log: Vec::new(),
                 queued: 0.0,
+                partial: 0.0,
+                finishing: false,
                 position: 0.0,
                 paused: false,
                 pushes: 0,
@@ -434,7 +439,8 @@ mod tests {
             if self.paused {
                 return;
             }
-            let played = self.queued.min(dt);
+            let held = if self.finishing { 0.0 } else { self.partial.min(self.queued) };
+            let played = (self.queued - held).min(dt);
             self.queued -= played;
             self.position += played;
         }
@@ -442,6 +448,7 @@ mod tests {
 
     impl AudioOutput for FakeAudioOutput {
         fn push(&mut self, chunk: AudioChunk) -> Result<(), String> {
+            assert!(!self.finishing, "audio was pushed after the output had finished");
             self.pushes += 1;
             if self.fail_at_push == Some(self.pushes) {
                 return Err("output device lost".to_string());
@@ -472,6 +479,12 @@ mod tests {
 
         fn flush(&mut self) {
             self.queued = 0.0;
+            self.finishing = false;
+        }
+
+        fn finish(&mut self) -> Result<(), String> {
+            self.finishing = true;
+            Ok(())
         }
 
         fn drained(&self) -> bool {
@@ -1188,6 +1201,57 @@ mod tests {
         let heard = out.log.last().unwrap().0 + 0.04 - out.queued;
         let position = h.sim.clock_position(h.now);
         assert!((heard - position).abs() < 0.001, "heard {heard}, clock at {position}");
+    }
+
+    /// Plays a clip whose audio misses the packets in `silent`. Returns the harness at the end of playback.
+    fn play_without_audio(silent: std::ops::Range<f64>) -> Harness {
+        let mut demux = FakeDemux::av(4.0, 50.0, 0.04);
+        demux.script.retain(|packet| packet.kind != StreamKind::Audio || !silent.contains(&packet.pts.unwrap()));
+        let mut h = Harness::with_video_delay(demux, 16);
+        // Devices keep a part-filled buffer queued until they are told that no more follows.
+        h.sim.audio_output_mut().partial = 0.01;
+        h.sim.open();
+        for _ in 0..1000 {
+            h.step_checked(DT);
+            let out = h.sim.audio_output();
+            if let Some((pts, _)) = out.log.last()
+                && h.sim.state() == State::Playing
+                && out.queued > 0.02
+            {
+                let playing = h.sim.clock_position(h.now) + out.queued;
+                assert!((pts - 0.01..pts + 0.05).contains(&playing), "audio for {pts} is heard at {playing}");
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn video_plays_to_the_end_when_the_audio_ends_first() {
+        let h = play_without_audio(1.0..4.0);
+        assert_eq!(h.sim.state(), State::Ended);
+        assert_eq!(h.stats().delivered, 200, "{:?}", h.stats());
+    }
+
+    #[test]
+    fn audio_and_video_stay_together_across_a_long_gap_in_the_audio() {
+        for silent in [0.0..2.0, 1.0..3.0] {
+            let h = play_without_audio(silent.clone());
+            assert_eq!(h.sim.state(), State::Ended);
+            assert_eq!(h.stats().delivered, 200, "{:?}", h.stats());
+            assert!(h.sim.audio_output().log.iter().any(|(pts, _)| *pts >= silent.end));
+        }
+    }
+
+    #[test]
+    fn a_seek_past_the_end_of_the_audio_keeps_every_frame() {
+        let mut demux = FakeDemux::av(4.0, 50.0, 0.04);
+        demux.script.retain(|packet| packet.kind != StreamKind::Audio || packet.pts < Some(1.0));
+        let mut h = Harness::new(demux, false);
+        h.run(1000, DT, &[(5, Command::Seek(2.0, SeekPrecision::Exact, 1))]);
+        assert_eq!(h.sim.state(), State::Ended);
+        assert_eq!((h.stats().evicted, h.stats().missing), (0, 0), "{:?}", h.stats());
+        let from_target = shown_after(&h, 0).iter().filter(|pts| **pts >= 2.0).count();
+        assert_eq!(from_target, 100);
     }
 
     #[test]

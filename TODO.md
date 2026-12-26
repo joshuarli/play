@@ -5,17 +5,6 @@ Next: 90
 
 Priorities are assigned by impact and likelihood. Source-confirmed paths are distinguished from hardware checks and historical measurements that remain unproven on the current build.
 
-## P1
-
-### PLAY-86 · P1 · Video frames are lost once the audio track has ended or has a gap
-
-- **Area:** Playback
-- **Where:** `crates/player-engine/src/sched.rs` (`audio_wanted`, `command_seek`).
-- **Problem:** When the audio runs out, the scheduler reads and decodes the rest of the file at once to look for more. The video decoder keeps only 64 frames, so earlier ones are pushed out before they are shown. The clock also stops with the audio until the end of the file is read. The picture freezes and then jumps to the last frames. Files whose audio starts late and seeks past the end of the audio are hit too. Found by a random search over the scheduler simulation.
-- **Recommendation:** Limit how far ahead video is decoded while looking for audio, run the clock on system time meanwhile, and return to the audio clock when audio comes back.
-- **Fix with:** none
-- **Effort:** M
-
 ## P2
 
 ### PLAY-21 · P2 · Terminal-launched macOS keyboard focus still needs owner verification

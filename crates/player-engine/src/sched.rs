@@ -154,6 +154,9 @@ const SUBTITLE_PRIME_PACKETS: usize = 8192;
 const AUDIO_LOW_WATER: f64 = AUDIO_HIGH_WATER * 0.5;
 const PREROLL_AUDIO_LIMIT: f64 = 3.0;
 const AUDIO_BACKLOG_LIMIT: f64 = 1.0;
+/// Video frames decoded ahead while looking for more audio. The video decoder keeps 64 frames and pushes out the oldest
+/// beyond that, and up to 16 more can come out of it at the end.
+const AUDIO_SEARCH_FRAMES: usize = 48;
 
 pub struct Scheduler<D, A, V, AO, VO> {
     machine: Machine,
@@ -180,6 +183,8 @@ pub struct Scheduler<D, A, V, AO, VO> {
     selected_sub: Option<usize>,
     subs_visible: bool,
     audio_disabled: bool,
+    /// No more audio was found, and the output is playing the rest of what it has.
+    leaving_audio: bool,
     sub_cursor: f64,
     /// The generation of a seek that has not shown its first frame yet.
     in_flight_seek: Option<u64>,
@@ -223,6 +228,7 @@ where
             selected_sub: None,
             subs_visible: true,
             audio_disabled: false,
+            leaving_audio: false,
             sub_cursor: 0.0,
             in_flight_seek: None,
         }
@@ -509,6 +515,7 @@ where
                         State::Playing | State::Paused { .. }
                     ) {
                         self.audio_disabled = true;
+                        self.leaving_audio = false;
                         self.demux.deselect_audio();
                         self.audio.flush();
                         self.audio_out.flush();
@@ -560,7 +567,11 @@ where
         }
         self.demux.seek(target);
         self.audio_out.flush();
+        self.leaving_audio = false;
         self.observe(now);
+        if self.has_active_audio() && !self.clock.is_audio_driven() {
+            self.clock.use_audio_time(now);
+        }
         self.audio_backlog.clear();
         self.startup_audio.clear();
         self.prerolling_video = false;
@@ -579,7 +590,10 @@ where
             if have_audio && have_video {
                 break;
             }
-            if have_video && self.audio_backlog.len() >= SEEK_PREROLL_CHUNKS as usize {
+            if have_video
+                && (self.audio_backlog.len() >= SEEK_PREROLL_CHUNKS as usize
+                    || self.pending_frames.len() >= AUDIO_SEARCH_FRAMES)
+            {
                 break;
             }
             match self.demux.read() {
@@ -843,10 +857,35 @@ where
         self.has_active_audio()
             && self.audio_backlog.is_empty()
             && self.audio_out.queued_seconds() < AUDIO_HIGH_WATER
+            && self.pending_frames.len() < AUDIO_SEARCH_FRAMES
+    }
+
+    /// Plays on without sound where the audio track ends before the video or has a long gap.
+    fn leave_audio(&mut self, now: f64) -> Result<(), String> {
+        self.leaving_audio |= self.has_active_audio()
+            && self.clock.is_audio_driven()
+            && self.pending_frames.len() >= AUDIO_SEARCH_FRAMES
+            && self.audio_backlog.is_empty()
+            && self.audio_out.queued_seconds() < AUDIO_HIGH_WATER;
+        if self.leaving_audio {
+            self.audio_out.finish()?;
+            if self.audio_out.drained() {
+                self.leaving_audio = false;
+                self.clock.use_system_time(now);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets audio drive the clock again. Its output starts at the current position.
+    fn return_to_audio(&mut self, now: f64) {
+        self.audio_out.flush();
+        self.output_cursor = self.clock.position(now);
+        self.clock.use_audio_time(now);
     }
 
     fn packets_wanted(&self, now: f64) -> bool {
-        self.backlog_seconds() < AUDIO_BACKLOG_LIMIT && (self.audio_wanted() || self.video_wanted(now))
+        !self.leaving_audio && self.backlog_seconds() < AUDIO_BACKLOG_LIMIT && (self.audio_wanted() || self.video_wanted(now))
     }
 
     pub fn next_wakeup(&self, now: f64) -> Option<f64> {
@@ -886,6 +925,10 @@ where
         if self.feed_output() {
             return;
         }
+        if !self.prerolling_video && let Err(message) = self.leave_audio(now) {
+            self.fail(message);
+            return;
+        }
         if !self.prerolling_video && !self.packets_wanted(now) {
             self.present_due(now);
             self.observe(now);
@@ -896,7 +939,7 @@ where
             let video_before = self.pending_frames.len();
             match self.demux.read() {
                 DemuxEvent::Packet(packet) => {
-                    if self.feed(packet) {
+                    if self.feed(packet, now) {
                         return;
                     }
                 }
@@ -962,7 +1005,7 @@ where
         self.observe(now);
     }
 
-    fn feed(&mut self, packet: Packet) -> bool {
+    fn feed(&mut self, packet: Packet, now: f64) -> bool {
         match packet.kind {
             StreamKind::Audio if !self.audio_disabled && packet.stream == self.demux.selected_audio() => {
                 let pts = stamp(packet.pts, &mut self.audio_cursor);
@@ -974,6 +1017,9 @@ where
                 }
                 match self.audio.drain() {
                     Ok(chunks) => {
+                        if !chunks.is_empty() && !self.clock.is_audio_driven() {
+                            self.return_to_audio(now);
+                        }
                         for chunk in chunks {
                             self.audio_cursor = chunk.pts + chunk_duration(&chunk);
                             if self.prerolling_video {

@@ -64,6 +64,21 @@
       "subtitle": [],
       "video": []
     },
+    "audio-gap": {
+      "audio": [
+        "pcm_s16le"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "audio-gap.mkv",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "h264"
+      ]
+    },
     "audio-mono": {
       "audio": [
         "pcm_s16le"
@@ -437,6 +452,21 @@
       "path": "multiaudio.mkv",
       "role": "corpus",
       "sha256": "bf3d9b3f956540e39ca0a377706a6f2b5906c565a3f29f2d8674fa304a4559ea",
+      "subtitle": [],
+      "video": [
+        "h264"
+      ]
+    },
+    "short-audio": {
+      "audio": [
+        "aac"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "short-audio.mkv",
+      "role": "engine",
       "subtitle": [],
       "video": [
         "h264"

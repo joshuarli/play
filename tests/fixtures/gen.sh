@@ -195,6 +195,18 @@ ff -f lavfi -i "testsrc2=size=320x240:rate=12:duration=1" \
 printf "file '%s'\nfile '%s'\n" "$seg24" "$seg12" >"$concat"
 ff -f concat -safe 0 -i "$concat" -c copy -fps_mode vfr "$FIXTURES/vfr.mkv"
 
+# More frames follow the last sound, or fill the gap, than the video decoder keeps (64).
+fast3=(-f lavfi -i "testsrc2=size=320x240:rate=60:duration=3")
+fast_h264=(-c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p
+    -x264-params keyint=60:min-keyint=60:scenecut=0)
+ff "${fast3[@]}" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.5" \
+    -map 0:v -map 1:a "${fast_h264[@]}" -c:a aac -b:a 64k -ac 2 \
+    "$FIXTURES/short-audio.mkv"
+# PCM packets keep their own timestamps, so the gap stays where the filter cut it.
+ff "${fast3[@]}" "${audio3[@]}" -map 0:v -map 1:a \
+    -af "aselect='not(between(t,0.5,2))'" "${fast_h264[@]}" -c:a pcm_s16le -ac 2 \
+    "$FIXTURES/audio-gap.mkv"
+
 cp "$FIXTURES/h264.mp4" "$FIXTURES/naïve 日本語.mp4"
 cp "$FIXTURES/h264.mp4" "$FIXTURES/with space.mp4"
 cp "$FIXTURES/h264.mp4" "$FIXTURES/colon:name.mp4"
@@ -298,6 +310,10 @@ entries = {
                      "video": [], "audio": [], "subtitle": ["ass"], "channels": []},
     "external-vtt": {"path": "external.vtt", "role": "subtitle", "duration": 3,
                      "video": [], "audio": [], "subtitle": ["webvtt"], "channels": []},
+    "short-audio": {"path": "short-audio.mkv", "role": "engine", "duration": 3,
+                    "video": ["h264"], "audio": ["aac"], "subtitle": [], "channels": [2]},
+    "audio-gap": {"path": "audio-gap.mkv", "role": "engine", "duration": 3,
+                  "video": ["h264"], "audio": ["pcm_s16le"], "subtitle": [], "channels": [2]},
     "truncated": {"path": "truncated.mp4", "role": "failure", "kind": "truncated"},
     "corrupt": {"path": "corrupt.mkv", "role": "failure", "kind": "corrupt"},
     "unsupported": {"path": "unsupported-ffv1.mkv", "role": "failure",
