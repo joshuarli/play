@@ -465,7 +465,7 @@ impl App {
             println!("Playing: {}", printable(&entry.path));
         }
         if self.paused {
-            self.set_paused(true)?;
+            self.set_paused(true).map_err(LoadError::Player)?;
         }
         self.set_volume(self.volume as f32);
         self.set_muted(self.muted);
