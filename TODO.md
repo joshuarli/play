@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 102
+Next: 105
 
 # Backlog
 
@@ -273,6 +273,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Where:** `crates/player-app/src/app.rs` (`load_current`).
 - **Problem:** `load_current` sets `paused` back to `--pause`, so a paused player starts to play when the next file is loaded. The [mpv manual](https://mpv.io/manual/stable/) says under `--reset-on-next-file` that mpv keeps settings changed during playback for the next file, resets nothing by default, and resets pause only with `--reset-on-next-file=pause`.
 - **Recommendation:** Keep the current pause state, as volume, mute and speed are kept. First settle the pause that `--keep-open` sets at the end of a file, so that a file loaded after it does not wait paused by surprise.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-104 · P3 · Adding several files to an idle player starts at the last one
+
+- **Area:** Playback
+- **Where:** `crates/player-app/src/app.rs:780` (`open_files`).
+- **Problem:** When files are added to a playlist and nothing is playing, all of them go on the playlist, but only the last is tried. The files before it are not played, and if the last one can't be opened, none is. Found by reading the code, not yet shown in the player.
+- **Recommendation:** Try the added files in order, from the first one: pass `play_first` the range of all entries that were added.
 - **Fix with:** none
 - **Effort:** S
 
