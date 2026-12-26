@@ -1,5 +1,6 @@
 use crate::sink::AudioSink;
 use crate::underrun::Underruns;
+use player_core::eprintln;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Condvar, Mutex};

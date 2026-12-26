@@ -63,7 +63,7 @@ class Results:
 
 
 class Mpv:
-    def __init__(self, args=(), cwd=None, env=None):
+    def __init__(self, args=(), cwd=None, env=None, output=subprocess.PIPE):
         if not MPV.exists():
             raise Failure(f"missing player: {MPV}; run scripts/build.sh")
         TMP.mkdir(parents=True, exist_ok=True)
@@ -81,7 +81,7 @@ class Mpv:
             process_env.update(env)
         self.proc = subprocess.Popen(
             command, cwd=str(cwd or ROOT), env=process_env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, stdout=output,
             stderr=subprocess.STDOUT, text=True, bufsize=1,
         )
         self.lines = []
@@ -105,7 +105,7 @@ class Mpv:
 
     def _read_stdout(self):
         try:
-            for line in self.proc.stdout:
+            for line in self.proc.stdout or ():
                 with self.cond:
                     self.lines.append(line.rstrip("\n"))
                     self.cond.notify_all()
@@ -1954,6 +1954,28 @@ def gate_input(results, args):
     results.check("input: exit", mpv.returncode == 0, f"exit {mpv.returncode}")
 
 
+def unprintable_playlist(results, tone):
+    """Plays while no line can be printed, as on a full disk. macOS has no device for that."""
+    if not Path("/dev/full").exists():
+        return
+    broken = TMP / "playlist-broken.wav"
+    broken.write_text("not a sound\n")
+    with open("/dev/full", "w") as full:
+        with Mpv(["--vo=null", "--ao=null", "--start=2", tone, broken, tone], output=full) as mpv:
+            mpv.wait_property("playlist-pos", lambda value: value == 2, timeout=15)
+            results.check("playlist: goes on when no line can be printed", True)
+        results.check("playlist: unprintable quit", mpv.returncode == 0, f"exit {mpv.returncode}")
+        command = [str(MPV), "--no-config", "--vo=null", "--ao=null", "--start=2"]
+        for label, files, expected in (("played", [tone, tone], 0), ("broken", [broken], 1)):
+            codes = [
+                subprocess.run([*command, *map(str, files)], stdin=subprocess.DEVNULL,
+                               stdout=output, stderr=output, timeout=30).returncode
+                for output in (subprocess.DEVNULL, full)
+            ]
+            results.check(f"playlist: unprintable {label} exit status", codes == [expected] * 2, str(codes))
+    broken.unlink()
+
+
 def gate_playlist(results, args):
     first = fixture_entry("h264")
     second = fixture_entry("unicode")
@@ -2035,6 +2057,7 @@ def gate_playlist(results, args):
             results.check(f"playlist: {label} m3u entries", names == expected, str(names))
         results.check(f"playlist: {label} m3u exit", mpv.returncode == 0, f"exit {mpv.returncode}")
     shutil.rmtree(folder, ignore_errors=True)
+    unprintable_playlist(results, tone)
 
 
 def gate_state(results, args):

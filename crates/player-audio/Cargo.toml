@@ -8,6 +8,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 rusty_aac = { path = "../../vendor/rusty-aac", version = "=2.0.1", default-features = false }
+player-core = { path = "../player-core" }
 player-media = { path = "../player-media" }
 symphonia = { path = "../../vendor/symphonia/symphonia", default-features = false, features = [
     "aac",

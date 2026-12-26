@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use player_core::input::{classify_input, InputPath};
+use player_core::eprintln;
 use player_core::local_file::read_bounded;
 
 const MAX_PLAYLIST_BYTES: u64 = 16 * 1024 * 1024;
