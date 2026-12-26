@@ -1,20 +1,9 @@
 Prefix: PLAY
-Next: 99
+Next: 109
 
 # Backlog
 
 Priorities are assigned by impact and likelihood. Source-confirmed paths are distinguished from hardware checks and historical measurements that remain unproven on the current build.
-
-## P1
-
-### PLAY-86 · P1 · Video frames are lost once the audio track has ended or has a gap
-
-- **Area:** Playback
-- **Where:** `crates/player-engine/src/sched.rs` (`audio_wanted`, `command_seek`).
-- **Problem:** When the audio runs out, the scheduler reads and decodes the rest of the file at once to look for more. The video decoder keeps only 64 frames, so earlier ones are pushed out before they are shown. The clock also stops with the audio until the end of the file is read. The picture freezes and then jumps to the last frames. Files whose audio starts late and seeks past the end of the audio are hit too. Found by a random search over the scheduler simulation.
-- **Recommendation:** Limit how far ahead video is decoded while looking for audio, run the clock on system time meanwhile, and return to the audio clock when audio comes back.
-- **Fix with:** none
-- **Effort:** M
 
 ## P2
 
@@ -48,15 +37,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Prevalence measured** (sintel-trailer-1080p): integer copy positions cover 95.3% of luma pixels; of the fractional remainder, simple positions (horizontal-only 1.6%, vertical-only 1.6%, diagonal e/g/p/r averages 0.4%) cover 3.6% of all pixels vs 1.0% for the j/i/k/q cascade family — simple positions are ~78% of fractional pixel work. Chroma is bilinear-only (no cascade) with products c*sample <= 16320 fitting i16 but sums requiring widening multiply-add — the first genuine fearless_simd widening-op use case.
 - **First slice shipped (2026-12-16):** simple luma positions run on explicit fearless_simd i16x16 kernels — the key insight being that vertical positions (the cost center at ~550ns per 16x16 scalar-shaped) only vectorize in explicit rowwise form (24.5ns witness), which autovectorization cannot derive at any width. Integrated serial sintel decode improved ~5% (18.325s to 17.42s median, 4 interleaved rounds zero overlap), byte-exact across the conformance sweep. See docs/metrics.md.
 - **Post-slice profile (2026-12-16, serial sintel bench):** interpolation no longer registers in the decode profile at all (0.00% of samples; mc::gather 0.3%). The remaining chroma/cascade narrowing slices are therefore deprioritized — they chase cost that does not measure. If a future profile contradicts this, the slice order is: (1) chroma bilinear narrowing — for 8-bit the full bilinear sum is bounded by 255*64+32 = 16352 so plain i16 lanes suffice, no widening ops needed (widening only matters for 10-bit); (2) the j/i/k/q cascade positions, requiring ffmpeg-style per-position signedness tricks since intermediates reach ±428400; (3) direct gather16 eliminating the per-invocation i32→i16 window narrowing copy; (4) x86-64 qualification of any further kernels on instabox (the composition rule from the PLAY-78 verdict addendum applies: body textual inside kernel!, helpers small). Deblocking is again the top kernel cost (deblock_luma_mb 5.5% of serial samples) with entropy spread broad beneath it — kernel-level attention belongs there next, not here.
-
-### PLAY-98 · P2 · A playlist entry that cannot be opened ends the player
-
-- **Area:** Playlist
-- **Where:** `crates/player-app/src/app.rs` (`run`, `tick`).
-- **Problem:** When a file ends and the next entry cannot be opened, `tick` returns the error of `load_current` and `run` returns it too, so the player closes with entries left. A first entry that cannot be opened does the same at the start. A file that opens and fails while it plays is fine: the player goes on to the next entry. Found by reading the code for PLAY-97, not by a test.
-- **Recommendation:** Print the error, send `end-file` with reason `error`, and go on to the next entry. Stop after the last one. Compare with mpv first.
-- **Fix with:** none
-- **Effort:** S
 
 ## P3
 
@@ -275,6 +255,33 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Where:** `crates/player-engine/src/sched.rs` (`finish_video`), `crates/player-engine/src/video.rs`.
 - **Problem:** The scheduler learns that the video has ended only when the whole file ends. Until then the video decoder holds back its last frames, up to 16 with reordering. When the audio runs on, the picture stops that many frames early, and only the last one is shown at the end.
 - **Recommendation:** Let the demuxer report the end of each track, or its last timestamp, and finish the video decoder there.
+- **Fix with:** none
+- **Effort:** M
+
+### PLAY-94 · P3 · Removing the playing entry stops the playlist after it
+
+- **Area:** Playlist
+- **Where:** `crates/player-app/src/playlist.rs` (`remove`, `clear`), `crates/player-app/src/app.rs` (`playlist-remove`, `playlist-clear`).
+- **Problem:** When the playing entry is removed, or the list is cleared, the player forgets its place in the list. The file plays on, but next and previous do nothing, and at its end playback stops although entries are left or were added since.
+- **Recommendation:** Decide the behavior against mpv 0.41 first. As far as known, mpv plays the next entry when the playing one is removed, and keeps the playing entry when the list is cleared.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-95 · P3 · Each new file starts with the pause setting of the command line
+
+- **Area:** Playlist
+- **Where:** `crates/player-app/src/app.rs` (`load_current`).
+- **Problem:** `load_current` sets `paused` back to `--pause`, so a paused player starts to play when the next file is loaded. The [mpv manual](https://mpv.io/manual/stable/) says under `--reset-on-next-file` that mpv keeps settings changed during playback for the next file, resets nothing by default, and resets pause only with `--reset-on-next-file=pause`.
+- **Recommendation:** Keep the current pause state, as volume, mute and speed are kept. First settle the pause that `--keep-open` sets at the end of a file, so that a file loaded after it does not wait paused by surprise.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-108 · P3 · A seek that fails still moves the reported position
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/backend.rs` (`EngineDemux::seek`), `crates/player-engine/src/sched.rs` (`command_seek`).
+- **Problem:** The engine drops the error of a failed seek, and the scheduler sets its clock to the target anyway while the packets go on from the old position. After a failed seek from 8 s back to 2 s the player reports 2 s and counts up. The picture stays still and there is only silence until the clock is back at 8 s. When paused it reports 2 s with the picture from 8 s. Shown in the scheduler simulation with a demuxer whose seeks do nothing. A failed seek forward ends at the target, but decodes everything on the way. The common causes are fixed (PLAY-101, PLAY-107); damaged files and a file that is gone when it must be reopened remain.
+- **Recommendation:** Let `Demuxer::seek` return the error. If a seek fails, take the clock and the cursors from the next packet instead of the target, complete the seek, and show a message.
 - **Fix with:** none
 - **Effort:** M
 

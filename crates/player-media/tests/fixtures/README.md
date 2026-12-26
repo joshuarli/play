@@ -29,3 +29,5 @@ ffmpeg -bitexact -f lavfi -i 'anullsrc=r=8000:cl=mono' -t 0.004 -c:a pcm_s16be s
 - `damaged-run-offset.mp4`: the data offset in `trun`, at byte 828, is `80000000`, which points before the start of the file.
 - `odd-sample-flags.mp4`: the flags of the first sample in `trun`, at byte 832, are `02000004`. The file is valid.
 - `damaged-lpcm-entry.mov`: the sample entry `twos` of `sound.mov`, at byte 569, is renamed `lpcm`. This version of the entry then no longer says how a sample is stored.
+
+`late-packed-audio.mkv` is silent MP3 that starts at 0.040 s and has four packets in each block, as mkvmerge packs sound. `late-packed-audio.py` in this directory writes it. `late-packed-audio-no-index.mkv` is the same without the index, written with `--no-index`.

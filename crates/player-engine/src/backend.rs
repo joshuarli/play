@@ -1712,6 +1712,101 @@ mod tests {
         assert_eq!(measured.audio_underruns, 0, "the null sink has no underruns");
     }
 
+    /// Both files hold 180 frames at 60 fps. The audio of one ends after 0.5 s. The audio of the other is missing from
+    /// 0.5 to 2 s. Either way more frames follow than the video decoder keeps.
+    #[test]
+    fn video_plays_in_full_when_its_audio_ends_early_or_has_a_gap() {
+        for name in ["short-audio.mkv", "audio-gap.mkv"] {
+            let engine = SchedulerEngine::load_null_video(&fixture(name), SinkKind::Null, StartState::default()).expect("engine loads");
+            let started = Instant::now();
+            let status = poll_until(&engine, StdDuration::from_secs(10), |status| status.ended);
+            let took = started.elapsed().as_secs_f64();
+            assert!(status.error.is_none(), "{name}: {status:?}");
+            assert_eq!((status.evicted, status.missing), (0, 0), "{name}: {status:?}");
+            assert_eq!(status.discarded + status.dropped_late, 180, "{name}: {status:?}");
+            assert!((2.8..4.0).contains(&took), "{name} lasts 3 s and played for {took} s: {status:?}");
+        }
+    }
+
+    /// A null output that counts the frames that carry sound.
+    struct ListeningSink {
+        null: NullSink,
+        sound: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl AudioSink for ListeningSink {
+        fn write(&mut self, frames: &[f32]) -> Result<(), String> {
+            if frames.iter().any(|sample| sample.abs() > 0.01) {
+                self.sound.set(self.sound.get() + (frames.len() / self.null.channels()) as u64);
+            }
+            self.null.write(frames)
+        }
+        fn channels(&self) -> usize {
+            self.null.channels()
+        }
+        fn rate(&self) -> u32 {
+            self.null.rate()
+        }
+        fn queued_frames(&self) -> u64 {
+            self.null.queued_frames()
+        }
+        fn pause(&mut self) -> Result<(), String> {
+            self.null.pause()
+        }
+        fn resume(&mut self) -> Result<(), String> {
+            self.null.resume()
+        }
+        fn flush(&mut self) -> Result<(), String> {
+            self.null.flush()
+        }
+    }
+
+    #[test]
+    fn sound_comes_back_in_time_after_a_gap() {
+        let demux = EngineDemux::open(&fixture("audio-gap.mkv")).expect("file opens");
+        let info = demux.stream_info(demux.selected_audio_stream().expect("audio stream")).expect("audio format");
+        let rate = info.sample_rate as u32;
+        let audio = EngineAudio::open(&info, rate, player_audio::mix::Layout::Stereo).expect("audio decoder");
+        let sound = std::rc::Rc::new(std::cell::Cell::new(0));
+        let output = EngineOutput {
+            sink: Box::new(ListeningSink { null: NullSink::new(2, rate), sound: sound.clone() }),
+            stretch: player_audio::stretch::TimeStretch::new(rate, 2),
+            finishing: false,
+            written: 0,
+            volume: 1.0,
+            muted: false,
+        };
+        let stream = demux.selected_video().expect("video stream");
+        let (video, _) = EngineVideo::open(demux.session(), stream, player_media::HwRequest::None).expect("video decoder");
+        let (frames_tx, _frames_rx) = mpsc::sync_channel(PRESENTED_CHANNEL_DEPTH);
+        let video_out = EngineVideoOutput::null(video.shared(), frames_tx);
+        let mut scheduler = EngineScheduler::new(demux, audio, video, output, video_out);
+        scheduler.enable_video_preroll();
+        scheduler.open();
+        // The time in the file up to which audio was queued when a step wrote sound, and how much sound that was.
+        let mut written: Vec<(f64, f64)> = Vec::new();
+        let start = Instant::now();
+        while !parked(scheduler.state()) {
+            let now = start.elapsed().as_secs_f64();
+            assert!(now < 10.0, "playback never ended: {:?}", scheduler.stats());
+            let before = sound.get();
+            scheduler.step(now);
+            if sound.get() > before {
+                let queued_to = scheduler.clock_position(now) + scheduler.audio_output().queued_seconds();
+                written.push((queued_to, seconds(sound.get() - before, rate)));
+            }
+            let wait = scheduler.next_wakeup(start.elapsed().as_secs_f64()).unwrap_or(MAX_WAIT_SECONDS);
+            thread::sleep(Duration::from_secs_f64(wait.clamp(0.0, STATUS_PUBLISH_INTERVAL)));
+        }
+        assert_eq!(scheduler.state(), State::Ended, "{:?}", scheduler.failure());
+        let heard = |from: f64, to: f64| -> f64 {
+            written.iter().filter(|(at, _)| (from..to).contains(at)).map(|(_, seconds)| seconds).sum()
+        };
+        assert!((heard(0.0, 0.7) - 0.5).abs() < 0.1, "{written:?}");
+        assert_eq!(heard(0.7, 1.9), 0.0, "{written:?}");
+        assert!((heard(1.9, 3.2) - 1.0).abs() < 0.1, "{written:?}");
+    }
+
     /// The last frame of these 24 fps files starts at 2.958 s, so the seek lands on it.
     #[test]
     fn a_paused_seek_to_the_last_frame_shows_it() {

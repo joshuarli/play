@@ -1739,9 +1739,12 @@ impl MediaSession {
                 .collect();
         }
         if let Some(demuxer) = &self.avi {
-            use oxideav_core::Demuxer as _;
+            use oxideav_core::{Demuxer as _, MediaType};
             let mut demuxer = demuxer.borrow_mut();
-            let Some(stream) = demuxer.streams().first() else {
+            // As below: seek by the video.
+            let mut streams = demuxer.streams().iter();
+            let video = streams.find(|stream| stream.params.media_type == MediaType::Video);
+            let Some(stream) = video.or(demuxer.streams().first()) else {
                 return Err(MediaError::Seek("no track to seek in".to_string()));
             };
             let stream_index = stream.index;
@@ -1756,10 +1759,15 @@ impl MediaSession {
             return Ok(());
         }
         if let Some(reader) = &self.symphonia {
+            use symphonia::core::codecs::CodecParameters;
             use symphonia::core::formats::{SeekMode, SeekTo};
             use symphonia::core::units::Timestamp;
             let mut reader = reader.borrow_mut();
-            let Some(track) = reader.tracks().first() else {
+            // Seek by the video, wherever it is in the list: it can only start at a keyframe, and
+            // sound can start anywhere. Cover art is no track here, see `pilot_streams`.
+            let mut tracks = reader.tracks().iter();
+            let video = tracks.find(|track| matches!(track.codec_params, Some(CodecParameters::Video(_))));
+            let Some(track) = video.or(reader.tracks().first()) else {
                 return Err(MediaError::Seek("no track to seek in".to_string()));
             };
             let track_id = track.id;
@@ -2167,6 +2175,135 @@ mod tests {
             },
             Err(MediaError::Format(_)) | Err(MediaError::Unsupported(_)) => {}
             Err(error) => panic!("corrupt opens or fails cleanly, got {error}"),
+        }
+    }
+
+    /// This file starts at 0.040 s, and its index has an entry every 0.192 s.
+    fn late_packed_audio() -> MediaSession {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/late-packed-audio.mkv");
+        MediaSession::open(path).expect("fixture opens")
+    }
+
+    /// The same file without its index. A block of four packets starts every 0.096 s.
+    fn late_packed_audio_no_index() -> MediaSession {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/late-packed-audio-no-index.mkv");
+        MediaSession::open(path).expect("fixture opens")
+    }
+
+    /// The times of the next packets, in milliseconds.
+    fn packet_times(session: &mut MediaSession, count: usize) -> Vec<i64> {
+        (0..count).map(|_| session.read_packet().expect("a packet").pts_ticks.expect("a time")).collect()
+    }
+
+    #[test]
+    fn mkv_seeks_back_to_the_start_of_a_file_that_starts_late() {
+        let mut session = late_packed_audio();
+        assert_eq!(packet_times(&mut session, 8).last(), Some(&208));
+        session.seek_seconds(0.0).expect("seeks");
+        assert_eq!(packet_times(&mut session, 2), [40, 64]);
+    }
+
+    #[test]
+    fn mkv_seeks_drop_what_is_left_of_the_old_block() {
+        let mut session = late_packed_audio();
+        assert_eq!(packet_times(&mut session, 2), [40, 64]);
+        session.seek_seconds(0.3).expect("seeks");
+        assert_eq!(packet_times(&mut session, 2), [232, 256]);
+    }
+
+    #[test]
+    fn mkv_without_an_index_seeks_to_the_block_before_the_target() {
+        let mut session = late_packed_audio_no_index();
+        assert_eq!(packet_times(&mut session, 2), [40, 64]);
+        // Forward, back, before the start and past the end.
+        for (target, times) in [(0.45, [424, 448]), (0.2, [136, 160]), (0.0, [40, 64]), (9.0, [520, 544])] {
+            session.seek_seconds(target).expect("seeks");
+            assert_eq!(packet_times(&mut session, 2), times, "after a seek to {target} s");
+        }
+    }
+
+    /// The index of this file also has the start of each subtitle, at 0.2 and 1.6 s.
+    #[test]
+    fn mkv_seeks_start_at_a_keyframe_with_subtitles_in_the_index() {
+        for (target, keyframe) in [(0.5, 0), (1.3, 1000), (1.9, 1000), (2.5, 2000)] {
+            let mut session = open("h264-embedded-srt.mkv");
+            let video = session.streams().iter().find(|stream| stream.kind == StreamKind::Video).unwrap().index;
+            session.seek_seconds(target).expect("seeks");
+            let mut packets = std::iter::from_fn(|| session.read_packet().ok());
+            let first = packets.find(|packet| packet.stream_index == video).expect("a video packet");
+            assert_eq!(first.pts_ticks, Some(keyframe), "after a seek to {target} s");
+        }
+    }
+
+    /// The sound comes first in these files. Their keyframes are a second apart, half a second in the last one.
+    #[test]
+    fn seeks_start_at_a_keyframe_with_the_sound_first() {
+        for name in ["sound-first.mkv", "sound-first-no-index.mkv", "sound-first.avi"] {
+            let mut session = open(name);
+            let video = session.streams().iter().position(|stream| stream.kind == StreamKind::Video);
+            assert_eq!(video, Some(1), "{name}");
+            let gap = if name.ends_with("avi") { 0.5 } else { 1.0 };
+            for target in [0.6, 1.3, 1.7, 0.3] {
+                session.seek_seconds(target).expect("seeks");
+                let mut packets = std::iter::from_fn(|| session.read_packet().ok());
+                let first = packets.find(|packet| Some(packet.stream_index) == video).expect("a video packet");
+                let start = first.pts_seconds.expect("a time");
+                let past = start / gap - (start / gap).round();
+                assert!(start < target && past.abs() < 0.1, "{name}: a seek to {target} s starts at {start} s");
+            }
+        }
+    }
+
+    fn read_all(session: &mut MediaSession) -> Vec<(usize, Option<i64>, Vec<u8>)> {
+        let packets = std::iter::from_fn(|| session.read_packet().ok());
+        packets.map(|packet| (packet.stream_index, packet.pts_ticks, packet.data)).collect()
+    }
+
+    /// The second file is the first one cut off before its index, as an interrupted recording is.
+    #[test]
+    fn avi_without_an_index_seeks_like_one_with_it() {
+        let mut counts = Vec::new();
+        for target in [0.3, 0.8, 1.3, 1.8, 9.0] {
+            let [with, without] = ["mpeg4.avi", "mpeg4-no-index.avi"].map(|name| {
+                let mut session = open(name);
+                session.read_packet().expect("a packet");
+                session.seek_seconds(target).expect("seeks");
+                read_all(&mut session)
+            });
+            assert!(with == without, "after a seek to {target} s");
+            counts.push(with.len());
+        }
+        // Four keyframes, and past the end it is the last one again.
+        assert!(counts.is_sorted_by(|a, b| a >= b) && counts[3] > 0, "{counts:?}");
+        counts.dedup();
+        assert_eq!(counts.len(), 4, "{counts:?}");
+    }
+
+    #[test]
+    fn avi_packets_keep_their_times_after_a_seek() {
+        for name in ["mpeg4.avi", "sound-first.avi"] {
+            let straight = read_all(&mut open(name));
+            for target in [0.3, 0.8, 1.3, 1.8] {
+                let mut session = open(name);
+                session.seek_seconds(target).expect("seeks");
+                let after = read_all(&mut session);
+                assert!(!after.is_empty() && straight.ends_with(&after), "{name}: after a seek to {target} s");
+            }
+        }
+    }
+
+    /// The index of these files points at keyframes inside clusters, after some of the sound.
+    #[test]
+    fn mkv_packets_keep_their_times_after_a_seek() {
+        for name in ["hevc.mkv", "vp9.webm"] {
+            let straight = read_all(&mut open(name));
+            for target in [0.5, 1.5, 1.9] {
+                let mut session = open(name);
+                session.seek_seconds(target).expect("seeks");
+                let after = read_all(&mut session);
+                let wrong = after.iter().filter(|packet| !straight.contains(packet)).count();
+                assert_eq!((wrong, after.is_empty()), (0, false), "{name}: of {} packets after {target} s", after.len());
+            }
         }
     }
 

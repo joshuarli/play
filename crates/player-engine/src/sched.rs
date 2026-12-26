@@ -151,9 +151,14 @@ const SEEK_AUDIO_PRIMING: f64 = 0.2;
 const SEEK_PREROLL_CHUNKS: u64 = 8;
 const SUBTITLE_PRIME_WINDOW: f64 = 30.0;
 const SUBTITLE_PRIME_PACKETS: usize = 8192;
+/// Frames are stored out of order, so subtitles before the target can follow a frame slightly after it.
+const SUBTITLE_PRIME_MARGIN: f64 = 1.0;
 const AUDIO_LOW_WATER: f64 = AUDIO_HIGH_WATER * 0.5;
 const PREROLL_AUDIO_LIMIT: f64 = 3.0;
 const AUDIO_BACKLOG_LIMIT: f64 = 1.0;
+/// Video frames decoded ahead while looking for more audio. The video decoder keeps 64 frames and pushes out the oldest
+/// beyond that, and up to 16 more can come out of it at the end.
+const AUDIO_SEARCH_FRAMES: usize = 48;
 
 pub struct Scheduler<D, A, V, AO, VO> {
     machine: Machine,
@@ -180,7 +185,13 @@ pub struct Scheduler<D, A, V, AO, VO> {
     selected_sub: Option<usize>,
     subs_visible: bool,
     audio_disabled: bool,
+    /// No more audio was found, and the output is playing the rest of what it has.
+    leaving_audio: bool,
     sub_cursor: f64,
+    /// The last seek did not collect the cues before its target, because no embedded track was selected.
+    cues_skipped: bool,
+    /// A selected track needs those cues.
+    cues_due: bool,
     /// The generation of a seek that has not shown its first frame yet.
     in_flight_seek: Option<u64>,
 }
@@ -223,7 +234,10 @@ where
             selected_sub: None,
             subs_visible: true,
             audio_disabled: false,
+            leaving_audio: false,
             sub_cursor: 0.0,
+            cues_skipped: false,
+            cues_due: false,
             in_flight_seek: None,
         }
     }
@@ -338,6 +352,7 @@ where
         if selected != self.selected_sub {
             self.selected_sub = selected.filter(|index| *index < self.subs.len());
             self.sub_cursor = 0.0;
+            self.cues_due = self.cues_skipped && self.selected_sub_stream().is_some();
         }
     }
 
@@ -363,10 +378,15 @@ where
             .and_then(|sub| sub.source().stream)
     }
 
+    fn has_embedded_subs(&self) -> bool {
+        self.subs.iter().any(|sub| sub.source().stream.is_some())
+    }
+
+    /// Collects the cue for its track, selected or not, so that a track shows its cues as soon as it is selected.
     fn feed_sub(&mut self, packet: Packet) {
         let pts = stamp(packet.pts, &mut self.sub_cursor);
         let duration = packet.duration.unwrap_or(0.0).max(0.0);
-        if let Some(sub) = self.selected_sub.and_then(|index| self.subs.get_mut(index)) {
+        if let Some(sub) = self.subs.iter_mut().find(|sub| sub.source().stream == Some(packet.stream)) {
             sub.feed(&packet.payload, pts, duration);
         }
     }
@@ -419,6 +439,11 @@ where
         self.stats.steps += 1;
         self.observe(now);
         self.run_commands(now);
+        if std::mem::take(&mut self.cues_due)
+            && matches!(self.machine.state(), State::Playing | State::Paused { .. } | State::Draining)
+        {
+            self.restart_audio(self.clock.position(now), now);
+        }
         self.observe(now);
         match *self.machine.state() {
             State::Playing => self.pump_playing(now),
@@ -509,6 +534,7 @@ where
                         State::Playing | State::Paused { .. }
                     ) {
                         self.audio_disabled = true;
+                        self.leaving_audio = false;
                         self.demux.deselect_audio();
                         self.audio.flush();
                         self.audio_out.flush();
@@ -552,15 +578,20 @@ where
         };
         self.audio.flush();
         self.flush_video();
-        if let Some(stream) = self.selected_sub_stream()
-            && let Err(message) = self.prime_subtitles(stream, target)
+        self.cues_skipped = self.has_embedded_subs() && self.selected_sub_stream().is_none();
+        if self.selected_sub_stream().is_some()
+            && let Err(message) = self.prime_subtitles(target)
         {
             self.fail(message);
             return;
         }
         self.demux.seek(target);
         self.audio_out.flush();
+        self.leaving_audio = false;
         self.observe(now);
+        if self.has_active_audio() && !self.clock.is_audio_driven() {
+            self.clock.use_audio_time(now);
+        }
         self.audio_backlog.clear();
         self.startup_audio.clear();
         self.prerolling_video = false;
@@ -579,7 +610,10 @@ where
             if have_audio && have_video {
                 break;
             }
-            if have_video && self.audio_backlog.len() >= SEEK_PREROLL_CHUNKS as usize {
+            if have_video
+                && (self.audio_backlog.len() >= SEEK_PREROLL_CHUNKS as usize
+                    || self.pending_frames.len() >= AUDIO_SEARCH_FRAMES)
+            {
                 break;
             }
             match self.demux.read() {
@@ -680,21 +714,21 @@ where
         Ok(())
     }
 
-    fn prime_subtitles(&mut self, stream: usize, target: f64) -> Result<(), String> {
+    fn prime_subtitles(&mut self, target: f64) -> Result<(), String> {
         let start = (target - SUBTITLE_PRIME_WINDOW).max(0.0);
         self.demux.seek(start);
         self.sub_cursor = start;
-        let mut seen = 0usize;
-        while seen < SUBTITLE_PRIME_PACKETS {
+        for _ in 0..SUBTITLE_PRIME_PACKETS {
             match self.demux.read() {
+                DemuxEvent::Packet(packet) if packet.kind == StreamKind::Subtitle => {
+                    if packet.pts.is_some_and(|pts| pts > target) {
+                        break;
+                    }
+                    self.feed_sub(packet);
+                }
                 DemuxEvent::Packet(packet) => {
-                    seen += 1;
-                    if packet.kind == StreamKind::Subtitle && packet.stream == stream {
-                        let pts = stamp(packet.pts, &mut self.sub_cursor);
-                        if pts > target {
-                            break;
-                        }
-                        self.feed_sub(packet);
+                    if packet.pts.is_some_and(|pts| pts > target + SUBTITLE_PRIME_MARGIN) {
+                        break;
                     }
                 }
                 DemuxEvent::Eof | DemuxEvent::Error(_) => break,
@@ -729,9 +763,7 @@ where
                     self.audio_backlog.push_back(chunk);
                 }
             }
-            StreamKind::Subtitle if self.selected_sub_stream() == Some(packet.stream) => {
-                self.feed_sub(packet);
-            }
+            StreamKind::Subtitle => self.feed_sub(packet),
             StreamKind::Video => {
                 let pts = stamp(packet.pts, &mut self.video_cursor);
                 let mut packet = packet;
@@ -843,10 +875,35 @@ where
         self.has_active_audio()
             && self.audio_backlog.is_empty()
             && self.audio_out.queued_seconds() < AUDIO_HIGH_WATER
+            && self.pending_frames.len() < AUDIO_SEARCH_FRAMES
+    }
+
+    /// Plays on without sound where the audio track ends before the video or has a long gap.
+    fn leave_audio(&mut self, now: f64) -> Result<(), String> {
+        self.leaving_audio |= self.has_active_audio()
+            && self.clock.is_audio_driven()
+            && self.pending_frames.len() >= AUDIO_SEARCH_FRAMES
+            && self.audio_backlog.is_empty()
+            && self.audio_out.queued_seconds() < AUDIO_HIGH_WATER;
+        if self.leaving_audio {
+            self.audio_out.finish()?;
+            if self.audio_out.drained() {
+                self.leaving_audio = false;
+                self.clock.use_system_time(now);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets audio drive the clock again. Its output starts at the current position.
+    fn return_to_audio(&mut self, now: f64) {
+        self.audio_out.flush();
+        self.output_cursor = self.clock.position(now);
+        self.clock.use_audio_time(now);
     }
 
     fn packets_wanted(&self, now: f64) -> bool {
-        self.backlog_seconds() < AUDIO_BACKLOG_LIMIT && (self.audio_wanted() || self.video_wanted(now))
+        !self.leaving_audio && self.backlog_seconds() < AUDIO_BACKLOG_LIMIT && (self.audio_wanted() || self.video_wanted(now))
     }
 
     pub fn next_wakeup(&self, now: f64) -> Option<f64> {
@@ -886,6 +943,10 @@ where
         if self.feed_output() {
             return;
         }
+        if !self.prerolling_video && let Err(message) = self.leave_audio(now) {
+            self.fail(message);
+            return;
+        }
         if !self.prerolling_video && !self.packets_wanted(now) {
             self.present_due(now);
             self.observe(now);
@@ -896,7 +957,7 @@ where
             let video_before = self.pending_frames.len();
             match self.demux.read() {
                 DemuxEvent::Packet(packet) => {
-                    if self.feed(packet) {
+                    if self.feed(packet, now) {
                         return;
                     }
                 }
@@ -962,7 +1023,7 @@ where
         self.observe(now);
     }
 
-    fn feed(&mut self, packet: Packet) -> bool {
+    fn feed(&mut self, packet: Packet, now: f64) -> bool {
         match packet.kind {
             StreamKind::Audio if !self.audio_disabled && packet.stream == self.demux.selected_audio() => {
                 let pts = stamp(packet.pts, &mut self.audio_cursor);
@@ -974,6 +1035,9 @@ where
                 }
                 match self.audio.drain() {
                     Ok(chunks) => {
+                        if !chunks.is_empty() && !self.clock.is_audio_driven() {
+                            self.return_to_audio(now);
+                        }
                         for chunk in chunks {
                             self.audio_cursor = chunk.pts + chunk_duration(&chunk);
                             if self.prerolling_video {
@@ -1011,9 +1075,7 @@ where
                     }
                 }
             }
-            StreamKind::Subtitle if self.selected_sub_stream() == Some(packet.stream) => {
-                self.feed_sub(packet);
-            }
+            StreamKind::Subtitle => self.feed_sub(packet),
             _ => {}
         }
         false
