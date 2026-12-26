@@ -186,6 +186,10 @@ pub struct Scheduler<D, A, V, AO, VO> {
     /// No more audio was found, and the output is playing the rest of what it has.
     leaving_audio: bool,
     sub_cursor: f64,
+    /// The last seek did not collect the cues before its target, because no embedded track was selected.
+    cues_skipped: bool,
+    /// A selected track needs those cues.
+    cues_due: bool,
     /// The generation of a seek that has not shown its first frame yet.
     in_flight_seek: Option<u64>,
 }
@@ -230,6 +234,8 @@ where
             audio_disabled: false,
             leaving_audio: false,
             sub_cursor: 0.0,
+            cues_skipped: false,
+            cues_due: false,
             in_flight_seek: None,
         }
     }
@@ -344,6 +350,7 @@ where
         if selected != self.selected_sub {
             self.selected_sub = selected.filter(|index| *index < self.subs.len());
             self.sub_cursor = 0.0;
+            self.cues_due = self.cues_skipped && self.selected_sub_stream().is_some();
         }
     }
 
@@ -369,10 +376,15 @@ where
             .and_then(|sub| sub.source().stream)
     }
 
+    fn has_embedded_subs(&self) -> bool {
+        self.subs.iter().any(|sub| sub.source().stream.is_some())
+    }
+
+    /// Collects the cue for its track, selected or not, so that a track shows its cues as soon as it is selected.
     fn feed_sub(&mut self, packet: Packet) {
         let pts = stamp(packet.pts, &mut self.sub_cursor);
         let duration = packet.duration.unwrap_or(0.0).max(0.0);
-        if let Some(sub) = self.selected_sub.and_then(|index| self.subs.get_mut(index)) {
+        if let Some(sub) = self.subs.iter_mut().find(|sub| sub.source().stream == Some(packet.stream)) {
             sub.feed(&packet.payload, pts, duration);
         }
     }
@@ -425,6 +437,11 @@ where
         self.stats.steps += 1;
         self.observe(now);
         self.run_commands(now);
+        if std::mem::take(&mut self.cues_due)
+            && matches!(self.machine.state(), State::Playing | State::Paused { .. } | State::Draining)
+        {
+            self.restart_audio(self.clock.position(now), now);
+        }
         self.observe(now);
         match *self.machine.state() {
             State::Playing => self.pump_playing(now),
@@ -559,8 +576,9 @@ where
         };
         self.audio.flush();
         self.flush_video();
-        if let Some(stream) = self.selected_sub_stream()
-            && let Err(message) = self.prime_subtitles(stream, target)
+        self.cues_skipped = self.has_embedded_subs() && self.selected_sub_stream().is_none();
+        if self.selected_sub_stream().is_some()
+            && let Err(message) = self.prime_subtitles(target)
         {
             self.fail(message);
             return;
@@ -694,23 +712,19 @@ where
         Ok(())
     }
 
-    fn prime_subtitles(&mut self, stream: usize, target: f64) -> Result<(), String> {
+    fn prime_subtitles(&mut self, target: f64) -> Result<(), String> {
         let start = (target - SUBTITLE_PRIME_WINDOW).max(0.0);
         self.demux.seek(start);
         self.sub_cursor = start;
-        let mut seen = 0usize;
-        while seen < SUBTITLE_PRIME_PACKETS {
+        for _ in 0..SUBTITLE_PRIME_PACKETS {
             match self.demux.read() {
-                DemuxEvent::Packet(packet) => {
-                    seen += 1;
-                    if packet.kind == StreamKind::Subtitle && packet.stream == stream {
-                        let pts = stamp(packet.pts, &mut self.sub_cursor);
-                        if pts > target {
-                            break;
-                        }
-                        self.feed_sub(packet);
+                DemuxEvent::Packet(packet) if packet.kind == StreamKind::Subtitle => {
+                    if packet.pts.is_some_and(|pts| pts > target) {
+                        break;
                     }
+                    self.feed_sub(packet);
                 }
+                DemuxEvent::Packet(_) => {}
                 DemuxEvent::Eof | DemuxEvent::Error(_) => break,
             }
         }
@@ -743,9 +757,7 @@ where
                     self.audio_backlog.push_back(chunk);
                 }
             }
-            StreamKind::Subtitle if self.selected_sub_stream() == Some(packet.stream) => {
-                self.feed_sub(packet);
-            }
+            StreamKind::Subtitle => self.feed_sub(packet),
             StreamKind::Video => {
                 let pts = stamp(packet.pts, &mut self.video_cursor);
                 let mut packet = packet;
@@ -1057,9 +1069,7 @@ where
                     }
                 }
             }
-            StreamKind::Subtitle if self.selected_sub_stream() == Some(packet.stream) => {
-                self.feed_sub(packet);
-            }
+            StreamKind::Subtitle => self.feed_sub(packet),
             _ => {}
         }
         false

@@ -38,15 +38,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **First slice shipped (2026-12-16):** simple luma positions run on explicit fearless_simd i16x16 kernels — the key insight being that vertical positions (the cost center at ~550ns per 16x16 scalar-shaped) only vectorize in explicit rowwise form (24.5ns witness), which autovectorization cannot derive at any width. Integrated serial sintel decode improved ~5% (18.325s to 17.42s median, 4 interleaved rounds zero overlap), byte-exact across the conformance sweep. See docs/metrics.md.
 - **Post-slice profile (2026-12-16, serial sintel bench):** interpolation no longer registers in the decode profile at all (0.00% of samples; mc::gather 0.3%). The remaining chroma/cascade narrowing slices are therefore deprioritized — they chase cost that does not measure. If a future profile contradicts this, the slice order is: (1) chroma bilinear narrowing — for 8-bit the full bilinear sum is bounded by 255*64+32 = 16352 so plain i16 lanes suffice, no widening ops needed (widening only matters for 10-bit); (2) the j/i/k/q cascade positions, requiring ffmpeg-style per-position signedness tricks since intermediates reach ±428400; (3) direct gather16 eliminating the per-invocation i32→i16 window narrowing copy; (4) x86-64 qualification of any further kernels on instabox (the composition rule from the PLAY-78 verdict addendum applies: body textual inside kernel!, helpers small). Deblocking is again the top kernel cost (deblock_luma_mb 5.5% of serial samples) with entropy spread broad beneath it — kernel-level attention belongs there next, not here.
 
-### PLAY-91 · P2 · A newly selected embedded subtitle track misses the current cues
-
-- **Area:** Subtitles
-- **Where:** `crates/player-engine/src/sched.rs` (`feed_sub`, `select_sub`).
-- **Problem:** Only the selected track collects cues. After a switch the cue on screen, and any that were already read ahead, never show. While paused nothing shows until the next seek. Found by a random search over the scheduler simulation.
-- **Recommendation:** Collect the cues of every embedded track. Where a seek ran without a selected track, read the cues before the position again when one is selected.
-- **Fix with:** none
-- **Effort:** S
-
 ## P3
 
 ### PLAY-26 · P3 · SubRip formatting is discarded instead of rendered

@@ -1838,7 +1838,7 @@ mod tests {
     const CUES: [(usize, f64, &str); 4] = [(7, 0.5, "S1"), (8, 0.55, "E1"), (7, 1.2, "S2"), (8, 1.25, "E2")];
 
     #[test]
-    fn only_the_selected_subtitle_stream_reaches_the_track() {
+    fn each_subtitle_stream_reaches_its_own_track() {
         let mut h = Harness::new(with_subtitles(FakeDemux::av(2.0, 25.0, 0.04), &CUES), false);
         h.sim.set_subs(vec![embedded_sub(7), embedded_sub(8)]);
         h.sim.select_sub(Some(0));
@@ -1846,7 +1846,7 @@ mod tests {
         assert_eq!(h.sim.state(), State::Ended);
         assert_eq!(h.sim.subs()[0].text_at(700), "S1");
         assert_eq!(h.sim.subs()[0].text_at(1300), "S2");
-        assert_eq!(h.sim.subs()[1].text_at(700), "");
+        assert_eq!(h.sim.subs()[1].text_at(700), "E1");
     }
 
     #[test]
@@ -1856,7 +1856,34 @@ mod tests {
         h.sim.select_sub(Some(1));
         h.run(1, DT, &[(0, Command::Seek(0.8, SeekPrecision::Exact, 1))]);
         assert_eq!(h.stats().seeks_completed, 1);
-        assert_eq!(h.sim.subs()[1].text_at(800), "E1");
-        assert_eq!(h.sim.subs()[0].text_at(800), "");
+        assert_eq!(h.sim.subtitle_text(0.0), "E1");
+        assert_eq!(h.sim.subs()[0].text_at(800), "S1");
+    }
+
+    #[test]
+    fn a_newly_selected_track_shows_the_cue_on_screen() {
+        // Both cues of 0.5 s show at 0.8 s. The second case gets there by a seek without a selected track.
+        for seek in [false, true] {
+            for paused in [false, true] {
+                let mut h = Harness::new(with_subtitles(FakeDemux::av(2.0, 25.0, 0.04), &CUES), false);
+                h.sim.set_subs(vec![embedded_sub(7), embedded_sub(8)]);
+                h.sim.open();
+                if seek {
+                    h.step_checked(DT);
+                    h.sim.send(Command::Seek(0.8, SeekPrecision::Exact, 1));
+                }
+                while h.sim.clock_position(h.now) < 0.8 {
+                    h.step_checked(DT);
+                }
+                h.sim.send(Command::Pause(paused));
+                h.step_checked(DT);
+                for (track, text) in [(0, "S1"), (1, "E1")] {
+                    h.sim.select_sub(Some(track));
+                    h.step_checked(DT);
+                    assert_eq!(h.sim.subtitle_text(h.now), text, "seek {seek}, paused {paused}");
+                }
+                assert!(h.sim.clock_position(h.now) < 0.9);
+            }
+        }
     }
 }
