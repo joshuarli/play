@@ -205,6 +205,26 @@ mod tests {
         }
     }
 
+    /// Refusals of command-line arguments and playlist entries are printed as they are.
+    #[test]
+    fn refusals_never_carry_a_control_character() {
+        for refused in ["http://a/b", "http:/a", "data:a", "x+y-z.w://a", "file:///%41"] {
+            for at in 0..=refused.len() {
+                for control in ('\0'..='\u{9f}').filter(|ch| ch.is_control()) {
+                    let input = format!("{}{control}{}", &refused[..at], &refused[at..]);
+                    for allow_file_uri in [false, true] {
+                        if let Err(error) = classify_input(&input, allow_file_uri) {
+                            assert!(!error.to_string().contains(char::is_control), "{input:?}: {error:?}");
+                        }
+                    }
+                }
+            }
+        }
+        let refused = classify_input("http://a/\x1b[2J.mp4", false).unwrap_err();
+        assert_eq!(refused.to_string(), "Refusing non-local input: remote scheme: http");
+        assert_eq!(local("ht\x1b[2Jtp://a", false), PathBuf::from("ht\x1b[2Jtp://a"));
+    }
+
     #[test]
     fn file_uri_escapes_decode_in_either_hex_case() {
         assert_eq!(local("file:///tmp/a%2fb%2Fc%41", true), PathBuf::from("/tmp/a/b/cA"));
