@@ -15,7 +15,8 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 changes="$root/scripts/ci/changes.sh"
 aggregate="$root/scripts/ci/aggregate.sh"
 table="$root/scripts/ci/changed-paths.txt"
-scratch=${TMPDIR:-/tmp}/play-test-changes.$$
+mkdir -p "$root/.work/tmp"
+scratch=$(mktemp -d "$root/.work/tmp/play-test-changes.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
