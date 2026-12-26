@@ -38,11 +38,15 @@ uninstall:
 	rm -rf "$(INSTALLED_HOME)"
 endif
 
+# build.warnings also denies the warnings of path dependencies, so cap the lints of every package outside the
+# workspace: the vendored crates keep upstream's code, and only the workspace's own warnings fail.
+CARGO_LINT := CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets -Zprofile-rustflags --config "profile.dev.package.\"*\".rustflags=[\"--cap-lints=allow\"]"
+
 lint:
 ifeq ($(shell uname -s),Darwin)
-	CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets
+	$(CARGO_LINT)
 else
-	scripts/linux-container.sh bash -c 'scripts/build-ffmpeg-vendored.sh x86_64-unknown-linux-musl && scripts/build-rust-fontconfig-linux.sh && CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets'
+	scripts/linux-container.sh bash -c 'scripts/build-ffmpeg-vendored.sh x86_64-unknown-linux-musl && scripts/build-rust-fontconfig-linux.sh && $(CARGO_LINT)'
 endif
 
 test:
