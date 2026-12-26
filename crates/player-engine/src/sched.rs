@@ -442,6 +442,13 @@ where
                     if self.machine.apply(event).is_ok() {
                         self.clock.set_paused(pause, now);
                         self.audio_out.set_paused(pause);
+                        if pause && self.in_flight_seek.is_some() {
+                            if let Err(message) = self.present_paused(now) {
+                                self.fail(message);
+                                return;
+                            }
+                            self.complete_seek();
+                        }
                     } else {
                         self.stats.commands_ignored += 1;
                     }
@@ -623,7 +630,7 @@ where
             }
             self.complete_seek();
         }
-        if self.eof_seen {
+        if self.eof_seen && self.pending_frames.is_empty() {
             self.complete_seek();
         }
         if self.eof_seen && resume == SeekResume::Playing {

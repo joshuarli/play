@@ -1127,6 +1127,22 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_right_after_a_seek_still_shows_the_new_position() {
+        // The second seek also reaches the end of the file.
+        for (target, shown) in [(1.03, 1.0), (1.95, 1.92)] {
+            let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04).with_keyframes(5.0), false);
+            h.sim.open();
+            h.step_checked(DT);
+            h.sim.send(Command::Seek(target, SeekPrecision::Exact, 1));
+            h.sim.send(Command::Pause(true));
+            h.step_checked(DT);
+            assert!(matches!(h.sim.state(), State::Paused { .. }));
+            assert_eq!(h.stats().seek_completed_generation, 1);
+            assert_eq!(shown_after(&h, 1), [shown]);
+        }
+    }
+
+    #[test]
     fn seek_while_paused_stays_paused() {
         let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);
         h.run(
