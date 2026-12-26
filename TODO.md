@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 108
+Next: 109
 
 # Backlog
 
@@ -275,6 +275,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** Keep the current pause state, as volume, mute and speed are kept. First settle the pause that `--keep-open` sets at the end of a file, so that a file loaded after it does not wait paused by surprise.
 - **Fix with:** none
 - **Effort:** S
+
+### PLAY-108 · P3 · A seek that fails still moves the reported position
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/backend.rs` (`EngineDemux::seek`), `crates/player-engine/src/sched.rs` (`command_seek`).
+- **Problem:** The engine drops the error of a failed seek, and the scheduler sets its clock to the target anyway while the packets go on from the old position. After a failed seek from 8 s back to 2 s the player reports 2 s and counts up. The picture stays still and there is only silence until the clock is back at 8 s. When paused it reports 2 s with the picture from 8 s. Shown in the scheduler simulation with a demuxer whose seeks do nothing. A failed seek forward ends at the target, but decodes everything on the way. The common causes are fixed (PLAY-101, PLAY-107); damaged files and a file that is gone when it must be reopened remain.
+- **Recommendation:** Let `Demuxer::seek` return the error. If a seek fails, take the clock and the cursors from the next packet instead of the target, complete the seek, and show a message.
+- **Fix with:** none
+- **Effort:** M
 
 ## P4
 
