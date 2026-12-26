@@ -6,7 +6,7 @@ Player opens local filesystem paths and local playlist files. It does not implem
 
 - Ordinary paths, including relative and absolute paths, spaces, `:`, Unicode, symlinks, and mounted volumes.
 - Local playlists in M3U, M3U8, and PLS form. A network URL in a playlist is rejected while the local entries continue.
-- External audio files and SubRip (`.srt`) subtitle files beside a local file. Subtitles are SubRip only, external or embedded.
+- External audio files and SubRip (`.srt`) subtitle files beside a local file. Subtitles are SubRip only, external or embedded. A subtitle file is read by its byte order mark (UTF-8 or UTF-16), or else as UTF-8, and lines that aren't as Windows-1252. One that can't be read is named on standard error, and the film plays without it.
 - `file://` from drag-and-drop when it resolves to an existing local path. The CLI, `--playlist`, `loadlist`, IPC `loadfile`, playlist entries, and external files reject `file://`.
 
 `player-core::input::classify_input` rejects every other `scheme://` URL and the protocol wrappers `data:`, `lavfi:`, `edl:`, `memory:`, `fd:`, `fdclose:`, `av:`, `avdevice:`, `mf:`, `null:`, `slice:`, `appending:`, `mpv:`, `ffmpeg:`, `lavf:`, `http:`, `https:`, `ftp:`, `sftp:`, `ssh:`, `rtsp:`, `rtmp:`, `hls:`, `dash:`, and `smb:` (`WRAPPERS` in `crates/player-core/src/input.rs`). A mounted network volume is an ordinary filesystem path; the player makes no network connection of its own. The network scheme set is `scripts/network-schemes.txt`; the manifest, measure, audit, and protocol-list gates read it.

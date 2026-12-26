@@ -93,8 +93,7 @@ impl EngineSub {
         }
         let content = read_bounded(path, MAX_SUBTITLE_BYTES)
             .map_err(|error| format!("cannot read subtitle file '{shown}': {error}"))?;
-        let text = String::from_utf8(content).map_err(|_| format!("subtitle file '{shown}' is not UTF-8"))?;
-        let cues = parse_srt(&text).map_err(|error| format!("subtitle file '{shown}': {error}"))?;
+        let cues = parse_srt(&decode_text(&content)).map_err(|error| format!("subtitle file '{shown}': {error}"))?;
         let title = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -149,14 +148,50 @@ impl EngineSub {
     }
 }
 
-fn parse_timestamp(text: &str) -> Option<i64> {
-    let text = text.trim();
-    let (clock, millis) = text.split_once([',', '.'])?;
-    let mut parts = clock.split(':');
-    let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() || millis.is_empty() || millis.len() > 3 {
-        return None;
+/// The text of a subtitle file. A byte order mark says how it is encoded. Without one, a line that isn't UTF-8 is read
+/// as Windows-1252, by itself, so that one bad byte doesn't garble the rest of a UTF-8 file.
+fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        String::from_utf16_lossy(&bytes.as_chunks::<2>().0.iter().map(|pair| unit(*pair)).collect::<Vec<_>>())
+    };
+    match bytes {
+        [0xef, 0xbb, 0xbf, text @ ..] => String::from_utf8_lossy(text).into_owned(),
+        [0xff, 0xfe, text @ ..] => utf16(text, u16::from_le_bytes),
+        [0xfe, 0xff, text @ ..] => utf16(text, u16::from_be_bytes),
+        _ => {
+            let mut text = String::with_capacity(bytes.len());
+            for line in bytes.split_inclusive(|byte| matches!(byte, b'\n' | b'\r')) {
+                match std::str::from_utf8(line) {
+                    Ok(line) => text.push_str(line),
+                    Err(_) => text.extend(line.iter().map(|byte| windows_1252(*byte))),
+                }
+            }
+            text
+        }
     }
+}
+
+/// The five bytes that have no character there are control characters, as in web browsers.
+fn windows_1252(byte: u8) -> char {
+    const FROM_0X80: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+        '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9f => FROM_0X80[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
+fn parse_timestamp(text: &str) -> Option<i64> {
+    let (hours, rest) = text.trim().split_once(':')?;
+    let (minutes, rest) = rest.split_once(':')?;
+    let (seconds, millis) = match rest.split_once([':', ',', '.']) {
+        Some((seconds, millis)) if millis.len() <= 3 => (seconds, millis),
+        // Three digits would be the milliseconds of a time without hours.
+        None if rest.len() <= 2 => (rest, "0"),
+        _ => return None,
+    };
     let number = |part: &str| -> Option<i64> {
         (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())).then(|| part.parse().ok()).flatten()
     };
@@ -180,8 +215,8 @@ fn parse_timing(line: &str) -> Option<(i64, i64)> {
 /// optional, text runs to the next blank line, and cues with no text or an
 /// end before their start are skipped.
 pub fn parse_srt(content: &str) -> Result<Vec<Cue>, String> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    // Some programs write two carriage returns before the line feed.
+    let normalized = content.replace("\r\r\n", "\n").replace("\r\n", "\n").replace('\r', "\n");
     let mut cues = Vec::new();
     let mut lines = normalized.lines().peekable();
     while let Some(line) = lines.next() {
@@ -303,9 +338,49 @@ mod tests {
     }
 
     #[test]
-    fn tolerates_bom_crlf_missing_numbers_dots_and_coordinates() {
-        let srt = "\u{feff}00:00:01.5 --> 00:00:02,000 X1:10 X2:20 Y1:0 Y2:5\r\nNo number\r\n\r\n\r\n7\r\n100:00:00,000 --> 100:00:01,000\r\nLong film\r\n";
+    fn tolerates_crlf_missing_numbers_dots_and_coordinates() {
+        let srt = "00:00:01.5 --> 00:00:02,000 X1:10 X2:20 Y1:0 Y2:5\r\nNo number\r\n\r\n\r\n7\r\n100:00:00,000 --> 100:00:01,000\r\nLong film\r\n";
         assert_eq!(parse_srt(srt).unwrap(), vec![cue(1500, 2000, "No number"), cue(360_000_000, 360_001_000, "Long film")]);
+    }
+
+    #[test]
+    fn reads_other_encodings() {
+        let srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\nCafé – “naïve” 5 €\r\n\r\n";
+        let with_mark = |mark: &[u8], units: Vec<[u8; 2]>| [mark, units.as_flattened()].concat();
+        let latin: Vec<u8> = srt
+            .chars()
+            .map(|char| (0..=255).find(|byte| windows_1252(*byte) == char).unwrap())
+            .collect();
+        for (name, bytes) in [
+            ("UTF-8", srt.as_bytes().to_vec()),
+            ("UTF-8 with a mark", [b"\xef\xbb\xbf", srt.as_bytes()].concat()),
+            ("UTF-16, low byte first", with_mark(b"\xff\xfe", srt.encode_utf16().map(u16::to_le_bytes).collect())),
+            ("UTF-16, high byte first", with_mark(b"\xfe\xff", srt.encode_utf16().map(u16::to_be_bytes).collect())),
+            ("Windows-1252", latin),
+        ] {
+            assert_eq!(parse_srt(&decode_text(&bytes)).unwrap(), vec![cue(1000, 2000, "Café – “naïve” 5 €")], "{name}");
+        }
+    }
+
+    #[test]
+    fn bad_bytes_garble_only_their_line() {
+        let text = |bytes: &[u8]| parse_srt(&decode_text(bytes)).unwrap()[0].text.clone();
+        assert_eq!(text(b"00:00:01,000 --> 00:00:02,000\nCaf\xc3\xa9\nna\xefve \xc3\xa9\nCaf\xc3\xa9\n"), "Café\nnaïve Ã©\nCafé");
+        assert_eq!(text(b"\xef\xbb\xbf00:00:01,000 --> 00:00:02,000\nCaf\xc3\xa9 \xff\n"), "Café \u{fffd}");
+        // Half a character at the end.
+        assert_eq!(text(b"\xff\xfe0\x000\0:\x000\x000\0:\x000\x001\0-\0-\0>\x000\x000\0:\x000\x000\0:\x000\x002\0\n\0a\0\n"), "a");
+    }
+
+    #[test]
+    fn times_can_lack_milliseconds_or_have_a_colon_before_them() {
+        let srt = "00:00:01 --> 00:00:02:500\na\n\n00:00:03:000 --> 00:00:04\nb\n";
+        assert_eq!(parse_srt(srt).unwrap(), vec![cue(1000, 2500, "a"), cue(3000, 4000, "b")]);
+    }
+
+    #[test]
+    fn a_second_carriage_return_is_no_empty_line() {
+        let srt = "1\r\r\n00:00:01,000 --> 00:00:02,000\r\r\na\r\r\nb\r\r\n\r\r\n2\r\r\n00:00:03,000 --> 00:00:04,000\r\r\nc";
+        assert_eq!(parse_srt(srt).unwrap(), vec![cue(1000, 2000, "a\nb"), cue(3000, 4000, "c")]);
     }
 
     #[test]
@@ -359,7 +434,9 @@ mod tests {
         assert_eq!(parse_timestamp("01:02:03.04"), Some(3_723_040));
         assert_eq!(parse_timestamp("01:02,500"), None);
         assert_eq!(parse_timestamp("00:60:00,000"), None);
-        assert_eq!(parse_timestamp("00:00:01"), None);
+        for text in ["00:01", "01:02,050", "00:05,000", "00:05.000", "00:05:000", "00:05:", "1.2.3", "1,2,3", "00:00:01,", "00:00:01:000:0"] {
+            assert_eq!(parse_timestamp(text), None, "{text}");
+        }
     }
 
     #[test]
