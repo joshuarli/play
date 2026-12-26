@@ -2307,6 +2307,52 @@ mod tests {
         }
     }
 
+    /// The second sound track of an ordinary file can be empty, for example.
+    #[test]
+    fn mp4_seeks_leave_a_track_without_samples_alone() {
+        let mut session = open_small("empty-track.mp4");
+        session.seek_seconds(1.5).expect("seeks");
+        let packet = session.read_packet().expect("a packet follows");
+        assert_eq!((packet.stream_index, packet.pts_seconds), (0, Some(1.0)));
+    }
+
+    /// Both files are damaged after the first second. A seek past that place fails after it has moved the sound,
+    /// or has read a fragment.
+    #[test]
+    fn a_failed_mp4_seek_leaves_the_reader_in_place() {
+        for name in ["short-chunk-list.mp4", "damaged-fragment.mp4"] {
+            for before in [0, 3] {
+                let rest = |seek: bool| {
+                    let mut session = open_small(name);
+                    for _ in 0..before {
+                        session.read_packet().expect("reads the start");
+                    }
+                    if seek {
+                        session.seek_seconds(1.5).expect_err("the target is behind the damage");
+                    }
+                    let mut packets = Vec::new();
+                    loop {
+                        match session.read_packet() {
+                            Ok(packet) => packets.push((packet.stream_index, packet.pts_seconds)),
+                            Err(error) => return (packets, error.to_string()),
+                        }
+                    }
+                };
+                let expected = rest(false);
+                assert!(expected.0.len() > 5, "{name}: {expected:?}");
+                assert_eq!(rest(true), expected, "{name} after {before} packets");
+            }
+        }
+    }
+
+    fn small(name: &str) -> String {
+        format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn open_small(name: &str) -> MediaSession {
+        MediaSession::open(&small(name)).expect("fixture opens")
+    }
+
     /// Each of these files once ended the player.
     #[test]
     fn damaged_mp4_numbers_are_an_error_not_a_stop() {
