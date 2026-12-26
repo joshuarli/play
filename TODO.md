@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 81
+Next: 82
 
 # Backlog
 
@@ -277,6 +277,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** On a terminal, end the version output with the maintainer footer once. Keep the redirected output as it is, because scripts read it. Test both on a PTY and redirected.
 - **Acceptance:** A PTY test and a redirected test cover the version output, and the next release prints it.
 - **Fix with:** none
+- **Effort:** S
+
+### PLAY-81 · P3 · Unclosed tags make SubRip parsing quadratic
+
+- **Area:** Resource bounds
+- **Where:** `crates/player-engine/src/sub.rs` (`markup_free`).
+- **Problem:** Every `<` or `{` searches ahead for its closing bracket, and every `<` before one far `>` also copies and lowercases the text between. Many unclosed openers make the work grow with the square of the text. Measured with the dev profile: 32, 64 and 128 KiB of `<` took 34, 132 and 522 ms, and the same text with one final `>` took 1.2, 4.6 and 18.3 s. The engine worker parses external files and embedded packets, so playback stops for that time.
+- **Recommendation:** Search for each closing bracket once and read only the tag name. Keep the output for normal and malformed tags, and test the amount of text searched instead of the time.
+- **Fix with:** root-cause
 - **Effort:** S
 
 ## P4
