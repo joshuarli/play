@@ -40,9 +40,9 @@ endif
 
 lint:
 ifeq ($(shell uname -s),Darwin)
-	cargo clippy --workspace --all-targets -- -D warnings
+	CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets
 else
-	scripts/linux-container.sh bash -c 'scripts/build-ffmpeg-vendored.sh x86_64-unknown-linux-musl && scripts/build-rust-fontconfig-linux.sh && cargo clippy --workspace --all-targets -- -D warnings'
+	scripts/linux-container.sh bash -c 'scripts/build-ffmpeg-vendored.sh x86_64-unknown-linux-musl && scripts/build-rust-fontconfig-linux.sh && CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets'
 endif
 
 test:

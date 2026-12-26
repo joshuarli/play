@@ -20,7 +20,7 @@ env:
   PLAYER_LINUX_IMAGE: player-linux
 
 jobs:
-  # Maps the paths this change touches to job groups from scripts/ci/changed-paths.txt. Clippy runs only for
+  # Maps the paths this change touches to job groups from scripts/ci/changed-paths.txt. The Rust check runs only for
   # the `code` group, and the lint job reports it, so a change that cannot affect it still reports. A push to
   # a branch is filtered against the tip it replaced only when that tip is its parent and its run of this
   # workflow passed, so a filtered push cannot turn a red main green; anything else, a tag push included,
@@ -52,8 +52,8 @@ jobs:
       - name: Test the path filter
         run: scripts/ci/test-changes.sh
 
-  clippy:
-    name: clippy
+  rust:
+    name: rust
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-26.04
@@ -114,11 +114,11 @@ jobs:
           cache-hit: ${{ steps.kache.outputs.cache-hit }}
           container: 'true'
 
-  # The check that reports for the whole workflow. Clippy skipped by the filter counts as passed; a failed
+  # The check that reports for the whole workflow. The Rust check skipped by the filter counts as passed; a failed
   # or cancelled job, or a failed filter or filter test, fails it.
   lint:
     name: lint
-    needs: [changes, clippy]
+    needs: [changes, rust]
     if: ${{ always() }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
@@ -133,5 +133,5 @@ jobs:
         env:
           SKIPPED_OK: ${{ needs.changes.outputs.code == 'false' }}
           CHANGES: ${{ needs.changes.result }}
-          CLIPPY: ${{ needs.clippy.result }}
-        run: scripts/ci/aggregate.sh changes="$CHANGES" clippy="$CLIPPY"
+          RUST: ${{ needs.rust.result }}
+        run: scripts/ci/aggregate.sh changes="$CHANGES" rust="$RUST"

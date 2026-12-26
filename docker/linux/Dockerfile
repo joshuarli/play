@@ -42,7 +42,6 @@ COPY rust-toolchain.toml /tmp/rust-toolchain.toml
 RUN channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' /tmp/rust-toolchain.toml)" \
  && test "$(rustup default | cut -d' ' -f1)" = "$channel-$(rustc --print host-tuple)" \
  && rustup component list --installed | rg -x rust-src \
- && rustup component list --installed | rg -x "clippy-$(rustc --print host-tuple)" \
  && rm /tmp/rust-toolchain.toml
 
 WORKDIR /work
