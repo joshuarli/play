@@ -9,7 +9,7 @@ const MAX_PLAYLIST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Entry {
-    pub path: String,
+    pub path: PathBuf,
     pub title: Option<String>,
 }
 
@@ -114,12 +114,9 @@ impl Playlist {
     }
 }
 
-pub fn local_entry(path: &str) -> Result<Entry, String> {
+pub fn local_entry(path: &Path) -> Result<Entry, String> {
     match classify_input(path, false) {
-        Ok(InputPath::Local(path)) => Ok(Entry {
-            path: path.to_string_lossy().into_owned(),
-            title: None,
-        }),
+        Ok(InputPath::Local(path)) => Ok(Entry { path, title: None }),
         Err(error) => Err(error.to_string()),
     }
 }
@@ -129,13 +126,14 @@ const DIRECTORY_MEDIA_EXTENSIONS: &[&str] = &[
     "oga", "opus",
 ];
 
-pub fn entries_for_path(path: &str) -> Result<Vec<Entry>, String> {
+pub fn entries_for_path(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {
+    let path = path.as_ref();
     if let InputPath::Local(local) = classify_input(path, false).map_err(|error| error.to_string())?
         && local.is_dir()
     {
         return directory_entries(&local);
     }
-    let extension = Path::new(path)
+    let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or("")
@@ -174,10 +172,7 @@ fn directory_entries(directory: &Path) -> Result<Vec<Entry>, String> {
     files.sort_by(|one, other| natural_order(name(one), name(other)));
     Ok(files
         .into_iter()
-        .map(|file| Entry {
-            path: file.to_string_lossy().into_owned(),
-            title: None,
-        })
+        .map(|path| Entry { path, title: None })
         .collect())
 }
 
@@ -208,7 +203,7 @@ fn natural_order(one: &[u8], other: &[u8]) -> Ordering {
     left.len().cmp(&right.len()).then_with(|| one.cmp(other))
 }
 
-pub fn read_playlist(path: &str) -> Result<Vec<Entry>, String> {
+pub fn read_playlist(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {
     let source = match classify_input(path, false) {
         Ok(InputPath::Local(path)) => path,
         _ => return Err("Refusing non-local playlist".to_owned()),
@@ -298,14 +293,13 @@ fn resolve_entry(value: &str, base: &Path, title: Option<String>) -> Option<Entr
     } else {
         base.join(path)
     };
-    let path = path.to_string_lossy().into_owned();
     local_entry(&path).ok().map(|entry| Entry { title, ..entry })
 }
 
 #[cfg(test)]
 mod insertion_tests {
     use super::*;
-    fn entry(path: &str) -> Entry { Entry { path: path.to_owned(), title: None } }
+    fn entry(path: &str) -> Entry { Entry { path: path.into(), title: None } }
 
     #[test]
     fn insertion_preserves_active_entry_and_navigation() {
@@ -315,9 +309,9 @@ mod insertion_tests {
             list.set_current(Some(1));
             list.insert(index, (0..inserted).map(|_| entry("X")).collect());
             assert_eq!(list.current(), Some(expected));
-            assert_eq!(list.current_entry().unwrap().path, "B");
-            assert_eq!(list.entries()[list.next_index().unwrap()].path, if index == 2 { "X" } else { "C" });
-            assert_eq!(list.entries()[list.previous_index().unwrap()].path, if index == 1 { "X" } else { "A" });
+            assert_eq!(list.current_entry().unwrap().path, Path::new("B"));
+            assert_eq!(list.entries()[list.next_index().unwrap()].path, Path::new(if index == 2 { "X" } else { "C" }));
+            assert_eq!(list.entries()[list.previous_index().unwrap()].path, Path::new(if index == 1 { "X" } else { "A" }));
         }
         let mut list = Playlist::new();
         list.insert(99, vec![entry("X")]);
@@ -325,7 +319,7 @@ mod insertion_tests {
     }
 
     fn names(list: &Playlist) -> Vec<&str> {
-        list.entries().iter().map(|entry| entry.path.as_str()).collect()
+        list.entries().iter().map(|entry| entry.path.to_str().unwrap()).collect()
     }
 
     fn abcd(current: usize) -> Playlist {
@@ -341,7 +335,7 @@ mod insertion_tests {
     fn removal_keeps_the_active_entry_or_forgets_it() {
         for (index, current) in [(0, Some(1)), (1, Some(1)), (2, None), (3, Some(2))] {
             let mut list = abcd(2);
-            assert_eq!(list.remove(index).map(|entry| entry.path), Some(["A", "B", "C", "D"][index].to_owned()));
+            assert_eq!(list.remove(index).map(|entry| entry.path), Some(["A", "B", "C", "D"][index].into()));
             assert_eq!(list.current(), current, "removing {index}");
             assert_eq!(list.count(), 3);
         }
@@ -373,7 +367,7 @@ mod insertion_tests {
             let mut list = abcd(2);
             assert!(list.move_entry(from, to));
             assert_eq!(names(&list).concat(), order, "move {from} to {to}");
-            assert_eq!(list.current_entry().unwrap().path, "C", "move {from} to {to}");
+            assert_eq!(list.current_entry().unwrap().path, Path::new("C"), "move {from} to {to}");
             assert_eq!(list.current(), Some(current), "move {from} to {to}");
         }
         let mut list = abcd(2);
@@ -423,7 +417,7 @@ mod read_tests {
     }
 
     fn paths(entries: &[Entry]) -> Vec<&str> {
-        entries.iter().map(|entry| entry.path.as_str()).collect()
+        entries.iter().map(|entry| entry.path.to_str().unwrap()).collect()
     }
 
     #[test]
@@ -484,6 +478,24 @@ mod read_tests {
         let empty = Scratch::new();
         std::fs::write(empty.0.join("notes.txt"), b"").unwrap();
         assert!(entries_for_path(empty.0.to_str().unwrap()).unwrap_err().ends_with("has no playable files"));
+    }
+
+    /// Linux takes any bytes in a name. macOS takes only UTF-8, so there is nothing to list there.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_name_that_is_not_utf8_keeps_its_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = Scratch::new();
+        let folder = scratch.0.join(OsStr::from_bytes(b"\xfcber"));
+        let file = folder.join(OsStr::from_bytes(b"caf\xe9.wav"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, b"").unwrap();
+        std::fs::write(folder.join("list.m3u"), b"a.wav\n").unwrap();
+        for (given, expected) in [(&folder, &file), (&file, &file), (&folder.join("list.m3u"), &folder.join("a.wav"))] {
+            let entries = entries_for_path(given).unwrap();
+            assert_eq!(entries.iter().map(|entry| &entry.path).collect::<Vec<_>>(), [expected]);
+        }
     }
 
     #[test]

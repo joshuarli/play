@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use player_audio::sink::SinkKind;
@@ -359,7 +360,7 @@ impl App {
             return Ok(());
         };
         let probe = properties::probe(&entry.path)
-            .map_err(|error| LoadError::Entry(format!("failed to open {}: {error}", entry.path)))?;
+            .map_err(|error| LoadError::Entry(format!("failed to open {}: {error}", entry.path.display())))?;
         let has_audio = probe
             .streams
             .iter()
@@ -411,7 +412,7 @@ impl App {
                     self.defer_event(ipc::event("video-reconfig", Vec::new()));
                     self.defer_event(ipc::event("video-reconfig", Vec::new()));
                 }
-                return Err(LoadError::Entry(format!("failed to open {}: {error}", entry.path)));
+                return Err(LoadError::Entry(format!("failed to open {}: {error}", entry.path.display())));
             }
         };
         if has_audio {
@@ -472,7 +473,7 @@ impl App {
             osc.start_file(Instant::now());
         }
         if !self.options.quiet {
-            println!("Playing: {}", printable(&entry.path));
+            println!("Playing: {}", printable(&entry.path.to_string_lossy()));
         }
         if self.paused {
             self.set_paused(true).map_err(LoadError::Player)?;
@@ -483,7 +484,7 @@ impl App {
         if let Some(backend) = &self.backend {
             for file in &self.options.sub_files {
                 if let Err(message) = backend.add_sub(file) {
-                    eprintln!("player: cannot load subtitle {}: {}", printable(file), printable(&message));
+                    eprintln!("player: cannot load subtitle {}: {}", printable(&file.to_string_lossy()), printable(&message));
                 }
             }
         }
@@ -817,10 +818,9 @@ impl App {
         let title = self
             .playlist
             .current_entry()
-            .and_then(|entry| Path::new(&entry.path).file_name())
-            .and_then(|name| name.to_str())
-            .unwrap_or("player");
-        let mut window = HostWindow::open(title, width.max(64), height.max(64), self.options.gpu_api)?;
+            .and_then(|entry| entry.path.file_name())
+            .map_or("player".into(), |name| name.to_string_lossy());
+        let mut window = HostWindow::open(&title, width.max(64), height.max(64), self.options.gpu_api)?;
         let fullscreen = self
             .options
             .fullscreen
@@ -1132,8 +1132,8 @@ impl App {
         }
         // A long path would push the reason off the line.
         let short = self.playlist.current_entry().and_then(|entry| {
-            let name = Path::new(&entry.path).file_name()?.to_str()?;
-            Some(message.replacen(&entry.path, name, 1))
+            let name = entry.path.file_name()?.to_string_lossy();
+            Some(message.replacen(&*entry.path.to_string_lossy(), &name, 1))
         });
         self.failure = Some((printable(short.as_deref().unwrap_or(message)), false));
     }
@@ -1853,8 +1853,7 @@ impl TuiPlayer for App {
             .unwrap_or_default();
         let probe = self.probe.as_ref();
         let title = metadata_value(probe, "title").unwrap_or_else(|| {
-            Path::new(&path)
-                .file_stem()
+            path.file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "NO FILE".to_owned())
         });
@@ -1883,7 +1882,7 @@ impl TuiPlayer for App {
             },
             pos: status.position,
             duration,
-            playing: !self.paused && !path.is_empty(),
+            playing: !self.paused && !path.as_os_str().is_empty(),
             volume: status.volume as f64,
             muted: status.muted,
             failure: self.failure.as_ref().map(|(text, _)| text.clone()),
@@ -1919,7 +1918,7 @@ impl TuiPlayer for App {
         }
     }
 
-    fn cover_art(&mut self, path: &str) -> Option<Cover> {
+    fn cover_art(&mut self, path: &Path) -> Option<Cover> {
         if self.options.disable_art {
             return None;
         }
@@ -1957,11 +1956,11 @@ fn expand_message(app: &App, template: &str) -> String {
     out
 }
 
-fn local_inputs(paths: Vec<String>) -> Vec<String> {
+fn local_inputs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut kept = Vec::new();
     for path in paths {
         match classify_input(&path, false) {
-            Ok(InputPath::Local(path)) => kept.push(path.to_string_lossy().into_owned()),
+            Ok(InputPath::Local(path)) => kept.push(path),
             Err(error) => eprintln!("{error}"),
         }
     }
@@ -2044,7 +2043,7 @@ fn toggle_value(toggle: Toggle, current: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub fn run_program(args: &[String]) -> Result<(), String> {
+pub fn run_program(args: &[OsString]) -> Result<(), String> {
     if options::help_requested(args) {
         print!("{}", options::help());
         return Ok(());
@@ -2059,7 +2058,7 @@ pub fn run_program(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn run_program(args: &[String]) -> Result<(), String> {
+pub fn run_program(args: &[OsString]) -> Result<(), String> {
     if options::help_requested(args) {
         print!("{}", options::help());
         return Ok(());
@@ -2067,19 +2066,19 @@ pub fn run_program(args: &[String]) -> Result<(), String> {
     run(&environment_args(args)?)
 }
 
-fn environment_args(args: &[String]) -> Result<Vec<String>, String> {
+fn environment_args(args: &[OsString]) -> Result<Vec<OsString>, String> {
     let environment = std::env::var(options::ENVIRONMENT).ok();
     options::with_environment(environment.as_deref(), args)
 }
 
 #[cfg(target_os = "macos")]
-fn may_open_window(args: &[String]) -> bool {
+fn may_open_window(args: &[OsString]) -> bool {
     options::parse(args).is_ok_and(|options| {
         !options.list_protocols && !options.tui && !options.null_video && !options.no_video
     })
 }
 
-pub fn run(args: &[String]) -> Result<(), String> {
+pub fn run(args: &[OsString]) -> Result<(), String> {
     let options = match options::parse(args) {
         Ok(options) => options,
         Err(message) if message == "__version__" => {
@@ -2160,7 +2159,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures");
         let mut app = App::new(Options { null_audio: true, quiet: true, ..Options::default() });
         for name in ["audio-wav.wav", "audio-mono.wav"] {
-            app.playlist.push(playlist::Entry { path: root.join(name).to_str().unwrap().to_owned(), title: None });
+            app.playlist.push(playlist::Entry { path: root.join(name), title: None });
         }
         app.playlist.set_current(Some(0));
         app.load_current().unwrap();
@@ -2196,9 +2195,9 @@ mod tests {
         app.open_files(vec![path("audio-wav.wav"), "/no/such/1.wav".to_owned(), path("audio-mono.wav")], false).unwrap();
         command(&mut app, &["playlist-remove", "0"]);
         let playing = |app: &App| app.backend.is_some().then(|| app.playlist.current_entry().unwrap().path.clone());
-        assert_eq!((playing(&app), app.playlist.current(), app.unopened), (Some(path("audio-mono.wav")), Some(1), 1));
+        assert_eq!((playing(&app), app.playlist.current(), app.unopened), (Some(path("audio-mono.wav").into()), Some(1), 1));
         command(&mut app, &["playlist-remove", "0"]);
-        assert_eq!((playing(&app), app.playlist.current()), (Some(path("audio-mono.wav")), Some(0)));
+        assert_eq!((playing(&app), app.playlist.current()), (Some(path("audio-mono.wav").into()), Some(0)));
         command(&mut app, &["playlist-remove", "0"]);
         assert_eq!((playing(&app), app.playlist.count()), (None, 0));
     }
@@ -2224,7 +2223,7 @@ mod tests {
         let sound = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures/audio-wav.wav");
         let mut app = App::new(Options { null_audio: true, quiet: true, ..Options::default() });
         for path in ["/no/such/1.wav", sound.to_str().unwrap(), "/no/such/2.wav", sound.to_str().unwrap(), "/no/such/3.wav"] {
-            app.playlist.push(playlist::Entry { path: path.to_owned(), title: None });
+            app.playlist.push(playlist::Entry { path: path.into(), title: None });
         }
         app.play_first(0..5).unwrap();
         assert_eq!((app.playlist.current(), app.backend.is_some(), app.unopened), (Some(1), true, 1));
@@ -2246,7 +2245,7 @@ mod tests {
         let sound = sound.to_str().unwrap();
         let mut app = App::new(Options { tui: true, null_audio: true, quiet: true, ..Options::default() });
         for path in [sound, "/no/such/2.wav", sound, sound, "/no/such/5\x1b.wav"] {
-            app.playlist.push(playlist::Entry { path: path.to_owned(), title: None });
+            app.playlist.push(playlist::Entry { path: path.into(), title: None });
         }
         let failure = |app: &mut App| TuiPlayer::snapshot(app).failure.unwrap_or_default();
         app.play_first(0..5).unwrap();
@@ -2280,12 +2279,12 @@ mod tests {
 
     #[test]
     fn a_run_that_can_open_nothing_is_an_error() {
-        let missing = |name: &str| options::Item::File(name.to_owned());
+        let missing = |name: &str| options::Item::File(name.into());
         let options = Options {
             null_audio: true,
             null_video: true,
             quiet: true,
-            files: vec!["/no/such/1.wav".to_owned()],
+            files: vec!["/no/such/1.wav".into()],
             items: vec![missing("/no/such/1.wav"), missing("/no/such/2.wav")],
             ..Options::default()
         };
@@ -2296,20 +2295,34 @@ mod tests {
     #[test]
     fn messages_escape_control_characters_from_the_file_but_not_from_the_template() {
         let mut app = App::new(Options::default());
-        app.playlist.push(playlist::Entry { path: "/m/x\x1b[2J\u{9b}.flac".to_owned(), title: Some("t\x07".to_owned()) });
+        app.playlist.push(playlist::Entry { path: "/m/x\x1b[2J\u{9b}.flac".into(), title: Some("t\x07".to_owned()) });
         app.playlist.set_current(Some(0));
         assert_eq!(expand_message(&app, "\x1b[1m${filename}\x1b[0m\n${media-title}"), "\x1b[1mx\\u{1b}[2J\\u{9b}.flac\x1b[0m\nt\\u{7}");
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_is_shown_with_replacement_characters() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/m/caf\xe9.wav"));
+        let mut app = App::new(Options { quiet: true, ..Options::default() });
+        app.playlist.push(playlist::Entry { path: path.to_owned(), title: None });
+        app.playlist.set_current(Some(0));
+        assert_eq!(expand_message(&app, "${path} ${filename} ${media-title}"), "/m/caf\u{fffd}.wav caf\u{fffd}.wav caf\u{fffd}.wav");
+        let snapshot = TuiPlayer::snapshot(&mut app);
+        assert_eq!((snapshot.path.as_path(), snapshot.track.title.as_str()), (path, "caf\u{fffd}"));
+        app.play_first(0..1).unwrap();
+        let shown = TuiPlayer::snapshot(&mut app).failure.unwrap();
+        assert!(shown.starts_with("failed to open caf\u{fffd}.wav: "), "{shown}");
     }
 
     #[test]
     fn disable_art_suppresses_the_tui_cover() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures");
         let path = root.join("audio-cover.flac");
-        let path = path.to_str().unwrap();
         let mut enabled = App::new(Options::default());
-        assert!(TuiPlayer::cover_art(&mut enabled, path).is_some());
+        assert!(TuiPlayer::cover_art(&mut enabled, &path).is_some());
         let mut disabled = App::new(Options { disable_art: true, ..Options::default() });
-        assert!(TuiPlayer::cover_art(&mut disabled, path).is_none());
+        assert!(TuiPlayer::cover_art(&mut disabled, &path).is_none());
     }
 
     #[test]
@@ -2333,7 +2346,7 @@ mod tests {
         for is_gone in [false, true] {
             std::fs::copy(&sound, &path).unwrap();
             let mut app = App::new(Options { tui: true, null_audio: true, quiet: true, ..Options::default() });
-            app.playlist.push(playlist::Entry { path: path.to_str().unwrap().to_owned(), title: None });
+            app.playlist.push(playlist::Entry { path: path.clone(), title: None });
             app.playlist.set_current(Some(0));
             app.load_current().unwrap();
             app.seek_absolute(2.8);

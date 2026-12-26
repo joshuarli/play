@@ -2000,6 +2000,24 @@ def unprintable_playlist(results, tone):
     broken.unlink()
 
 
+def undecodable_playlist(results, tone):
+    """Plays a name that is not UTF-8, given as a file and as its folder. macOS has no such names."""
+    if sys.platform == "darwin":
+        return
+    folder = TMP / "playlist-bytes"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    file = folder / os.fsdecode(b"caf\xe9.wav")
+    shutil.copy(tone, file)
+    for label, given in (("file", file), ("folder", folder)):
+        with Mpv(["--vo=null", "--ao=null", "--pause=yes", given]) as mpv:
+            mpv.wait_property("duration", lambda value: isinstance(value, (int, float)) and value > 0, timeout=10)
+            shown = mpv.get_property("filename")
+            results.check(f"playlist: a name that is not UTF-8 plays as a {label}", shown == "caf\ufffd.wav", str(shown))
+        results.check(f"playlist: not UTF-8 {label} exit", mpv.returncode == 0, f"exit {mpv.returncode}")
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 def gate_playlist(results, args):
     first = fixture_entry("h264")
     second = fixture_entry("unicode")
@@ -2084,6 +2102,7 @@ def gate_playlist(results, args):
         results.check(f"playlist: {label} m3u exit", mpv.returncode == 0, f"exit {mpv.returncode}")
     shutil.rmtree(folder, ignore_errors=True)
     unprintable_playlist(results, tone)
+    undecodable_playlist(results, tone)
 
 
 def gate_state(results, args):

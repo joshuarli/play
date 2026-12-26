@@ -1,7 +1,9 @@
+use std::path::Path;
+
 use player_media::{HwRequest, MediaSession, VideoSession};
 use player_tui::{COVER_SIZE, Cover};
 
-pub fn cover_art(path: &str) -> Option<Cover> {
+pub fn cover_art(path: &Path) -> Option<Cover> {
     let session = MediaSession::open(path).ok()?;
     let attachment = session.attachments().ok()?.into_iter().next()?;
     let mut decoder = VideoSession::open(path, attachment.stream_index, HwRequest::None).ok()?;
@@ -11,7 +13,7 @@ pub fn cover_art(path: &str) -> Option<Cover> {
     Cover::new(pixels)
 }
 
-pub(crate) fn gui_cover(path: &str) -> Result<Option<player_engine::video::PresentedFrame>, String> {
+pub(crate) fn gui_cover(path: impl AsRef<Path>) -> Result<Option<player_engine::video::PresentedFrame>, String> {
     let media = MediaSession::open(path).map_err(|error| error.to_string())?;
     let Some(attachment) = media.attachments().map_err(|error| error.to_string())?.into_iter().next() else {
         return Ok(None);

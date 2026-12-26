@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::decode::PacketDecoder;
 use crate::mix::Layout;
 use player_media::{MediaSession, StreamKind};
@@ -10,7 +12,7 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn open(path: &str, stream_index: usize, target_rate: u32) -> Result<Self, String> {
+    pub fn open(path: impl AsRef<Path>, stream_index: usize, target_rate: u32) -> Result<Self, String> {
         let session = MediaSession::open(path).map_err(|err| err.to_string())?;
         let info = session
             .streams()

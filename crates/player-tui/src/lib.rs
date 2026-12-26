@@ -5,6 +5,7 @@ mod term;
 pub use art::{COVER_SIZE, Cover};
 
 use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use art::Rgb;
@@ -31,7 +32,7 @@ pub struct Track {
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
-    pub path: String,
+    pub path: PathBuf,
     pub track: Track,
     pub pos: f64,
     pub duration: f64,
@@ -45,7 +46,7 @@ pub struct Snapshot {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
-            path: String::new(),
+            path: PathBuf::new(),
             track: Track::default(),
             pos: 0.0,
             duration: 0.0,
@@ -72,7 +73,7 @@ pub enum Control {
 pub trait Player {
     fn snapshot(&mut self) -> Snapshot;
     fn control(&mut self, control: Control) -> Result<(), String>;
-    fn cover_art(&mut self, path: &str) -> Option<Cover>;
+    fn cover_art(&mut self, path: &Path) -> Option<Cover>;
     fn shutdown(&mut self) -> bool;
 }
 
@@ -96,10 +97,10 @@ pub fn run(player: &mut dyn Player) -> Result<(), String> {
                 break;
             }
             let snapshot = player.snapshot();
-            let cover_key = (snapshot.path.clone(), snapshot.path.is_empty());
+            let cover_key = (snapshot.path.clone(), snapshot.path.as_os_str().is_empty());
             if model.cover_key.as_ref() != Some(&cover_key) {
                 model.cover_key = Some(cover_key);
-                model.cover = if snapshot.path.is_empty() {
+                model.cover = if snapshot.path.as_os_str().is_empty() {
                     None
                 } else {
                     player.cover_art(&snapshot.path)
@@ -173,7 +174,7 @@ type HalfBlocks = Vec<(Rgb, Rgb)>;
 
 struct Model {
     snapshot: Snapshot,
-    cover_key: Option<(String, bool)>,
+    cover_key: Option<(PathBuf, bool)>,
     cover: Option<Cover>,
     accent: Rgb,
     blocks: Option<(usize, usize, HalfBlocks)>,
@@ -414,7 +415,7 @@ struct Signature {
     album: String,
     year: String,
     format: String,
-    path: String,
+    path: PathBuf,
     playing: bool,
     muted: bool,
     pos: i64,
@@ -521,7 +522,7 @@ mod tests {
 
     fn snapshot(title: &str) -> Snapshot {
         Snapshot {
-            path: "/music/a.flac".to_owned(),
+            path: "/music/a.flac".into(),
             track: Track {
                 title: title.to_owned(),
                 artist: "Mira Vale".to_owned(),

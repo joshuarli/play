@@ -1,6 +1,7 @@
 use crate::overlay::{OverlayRenderer, Scene};
 use player_engine::{video::PresentedFrame, EngineStatus, SchedulerEngine, SeekPrecision, TrackKind};
 pub use player_overlay::{DisplayList, OverlayImage};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_OSD_DURATION: Duration = Duration::from_millis(1000);
@@ -60,7 +61,7 @@ impl EngineBackend {
         self.sub_visible
     }
 
-    pub fn add_sub(&self, path: &str) -> Result<(), String> {
+    pub fn add_sub(&self, path: impl AsRef<Path>) -> Result<(), String> {
         self.engine.add_sub(path)
     }
 
