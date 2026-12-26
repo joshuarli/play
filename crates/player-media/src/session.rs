@@ -2469,6 +2469,17 @@ mod tests {
         assert!((end - expected).abs() < 0.001, "ends at {end}");
     }
 
+    /// Only the sample entry counts the channels of MP3 sound.
+    #[test]
+    fn mp3_sound_in_an_mp4_has_its_channels() {
+        for name in ["mp3.mp4", "mp3.mov"] {
+            let session = open_small(name);
+            let sound = &session.streams()[0];
+            let format = (sound.codec_name.as_str(), sound.sample_rate, sound.channels);
+            assert_eq!(format, ("mp3", 22_050, 2), "{name}");
+        }
+    }
+
     #[test]
     fn a_file_that_was_cut_short_plays_up_to_there() {
         for name in ["moov-first.mp4", "no-length.mp4", "no-length.mkv"] {

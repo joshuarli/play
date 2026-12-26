@@ -93,3 +93,11 @@ ffmpeg "${short[@]}" -c:a aac -movflags +frag_keyframe+empty_moov+default_base_m
 ffmpeg "${short[@]}" -c:a libmp3lame -live 1 -cluster_time_limit 1000 -f matroska no-length.mkv
 ffmpeg "${short[@]}" -c:a aac -movflags +faststart moov-first.mp4
 ```
+
+`mp3.*` have MP3 sound, which has no settings of its own in either kind of file:
+
+```sh
+mp3=(-fflags +bitexact -f lavfi -i sine=r=22050:d=0.5 -ac 2 -c:a libmp3lame -b:a 16k -flags:a +bitexact)
+ffmpeg "${mp3[@]}" mp3.mp4
+ffmpeg "${mp3[@]}" mp3.mov
+```

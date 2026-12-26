@@ -176,7 +176,10 @@ impl AudioSampleEntry {
             sample_rate: Some(self.sample_rate as u32),
             bits_per_sample: self.bits_per_sample,
             bits_per_coded_sample: self.bits_per_coded_sample,
-            channels: self.channels.clone(),
+            // Codecs without settings of their own, like MP3, only have the number of channels.
+            channels: self.channels.clone().or_else(|| {
+                Position::usual_for_count(self.num_channels.max(1)).map(Channels::Positioned)
+            }),
             max_frames_per_packet: self.frames_per_packet,
             verification_check: self.verification_check,
             extra_data: self.extra_data.clone(),
