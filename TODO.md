@@ -285,15 +285,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** S
 
-### PLAY-111 · P3 · A seek past the end of a file that has ended reads it all again
-
-- **Area:** Playback
-- **Where:** `crates/player-media/src/session.rs` (`seek_seconds`).
-- **Problem:** After the end the session reopens the file before it seeks. The WAV, FLAC and MP3 readers refuse a target past the end, and by then the session has already switched to the reopened reader, which is at the start. The engine then reads up to 16,384 packets that nobody hears. This breaks the rule that reading goes on where it was after a failed seek. Found by reading the code.
-- **Recommendation:** Seek in the reopened reader first, and switch to it only if that works.
-- **Fix with:** none
-- **Effort:** S
-
 ## P4
 
 ### PLAY-67 · P4 · Small dead-code and safety leftovers from the application and harness pass
