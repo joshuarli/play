@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 113
+Next: 114
 
 # Backlog
 
@@ -219,6 +219,16 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Where:** `crates/player-engine/src/sched.rs` (`search_video`, `restart_audio`), `crates/player-engine/src/backend.rs` (`EngineDemux::read`).
 - **Problem:** The scheduler reads ahead of the sound when it looks for more video, up to 64 MiB. `EngineDemux::read` drops the packets of the sound tracks that are not selected. A switch to another track reads them again after a seek. In a file that can't seek they are gone, so the new track is silent until playback reaches the place where the reader is.
 - **Recommendation:** Let the demuxer return the packets of every sound track while the scheduler reads ahead, and keep them until they are due.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-113 · P3 · Playback ends when a line can't be printed
+
+- **Area:** Application
+- **Where:** `crates/player-app/src/app.rs` (`Playing:`, `player: ...`, `Exiting...` and others), `crates/player-app/src/ipc.rs`, `crates/player-app/src/playlist.rs`, `crates/player-engine/src/backend.rs`.
+- **Problem:** The player prints with `println!` and `eprintln!` while it plays. Both panic when the output can't be written, and the release build aborts on a panic. Playback would end at the next line, for example at the next playlist entry, when the disk with a redirected log is full or the terminal of a player started with `nohup` or `disown` is gone. A pipe that nobody reads would hold the player up instead. The terminal player and `--quiet` print less, but still report errors. Found by reading, not run.
+- **Recommendation:** Print through one function that drops a line it can't write, as Tinyland's `diagnostics.rs` does for its log. Keep the exit status and the text of what is printed today.
+- **Acceptance:** With standard output and standard error on `/dev/full`, a playlist of two files plays to the end and the player exits as it does with a working output.
 - **Fix with:** none
 - **Effort:** S
 
