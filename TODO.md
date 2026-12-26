@@ -149,33 +149,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** test-audit
 - **Effort:** S
 
-### PLAY-58 · P3 · File names with control characters reach the terminal unsanitized
-
-- **Area:** Security
-- **Where:** `crates/player-app/src/app.rs:322`, `crates/player-app/src/app.rs:374`, `crates/player-app/src/app.rs:437`, `crates/player-app/src/app.rs:1873`.
-- **Problem:** println!("Playing: {}", entry.path) and the open-failure message print the path raw. Reproduced: cp t.flac $'x\e[31mevil\e]0;pw\a.flac' then build/mpv --no-config --vo=null --ao=null that file | cat -v shows 'Playing: x^[[31mevil^[]0;pw^G.flac', and a missing $'nofile\e[2Jx.mp3' prints '^[[2J' in 'failed to open'. A directory argument or an m3u entry can name such a file, so a downloaded folder or playlist can inject cursor, clear and title sequences. The TUI is safe (Canvas::put maps controls to spaces; tested) and container title, artist and stream-title tags carrying ESC were not printed by the plain player in my probes (chapter titles were not probed).
-- **Recommendation:** Escape or replace C0, C1 and DEL characters in every path or tag string the plain player writes (one helper next to expand_message), keeping the file path itself untouched for opening. Test the Playing line, the failed-to-open line and ${filename}.
-- **Fix with:** security
-- **Effort:** S
-
-### PLAY-59 · P3 · parse_srt timestamp arithmetic is unchecked: dev builds kill the scheduler, release builds wrap
-
-- **Area:** Resource bounds
-- **Where:** `crates/player-engine/src/sub.rs:144` (`parse_timestamp`), `crates/player-engine/src/sub.rs:116` (`EngineSub::feed`).
-- **Problem:** parse_timestamp parses unbounded digit strings into i64 and computes ((hours * 60 + minutes) * 60 + seconds) * 1000 without checks. Reproduced: printf '1\n99999999999999:00:00,000 --> 99999999999999:00:01,000\nboom\n' > big.srt, then build/mpv --no-config --vo=null --ao=null --sub-file=big.srt a.wav prints 'player: scheduler worker died' (dev profile: overflow checks on, the worker thread panics). dist/Player.app with the same arguments exits normally because release wraps, so the shipped build shows a garbage cue time rather than rejecting the file. EngineSub::feed has the same sum for an embedded packet with a huge duration (not reproduced).
-- **Recommendation:** Use checked arithmetic in both external timestamp parsing and embedded cue end calculation. Skip out-of-range cues as malformed and add tests for both paths.
-- **Fix with:** error-model
-- **Effort:** S
-
-### PLAY-60 · P3 · Playlist and subtitle readers load whole files with no size bound
-
-- **Area:** Resource bounds
-- **Where:** `crates/player-app/src/playlist.rs:175`, `crates/player-engine/src/sub.rs:90`.
-- **Problem:** Playlist and external SubRip readers both use `std::fs::read`, including for paths supplied by the user, without a file-size or file-type bound. A historical playlist run reading a non-terminating device reached about 7 GB RSS. The current source still admits unbounded reads. The subtitle path has no separate measurement.
-- **Recommendation:** Open the file, require a regular file, and read at most a fixed cap (for example 16 MiB for playlists and 4 MiB for subtitles) through Read::take, failing with a clear error past it. Test with a file one byte over the cap.
-- **Fix with:** os-boundaries
-- **Effort:** S
-
 ### PLAY-61 · P3 · player-app uses unsafe zlib FFI but AGENTS.md doesn't list it among the unsafe crates
 
 - **Area:** Security
