@@ -391,15 +391,18 @@ impl<'s> MkvReader<'s> {
         tb: TimeBase,
         ts: Timestamp,
     ) -> Result<SeekedTo> {
-        // Save the iterator and cluster states to restore in-case of and error.
+        // Save the iterator and cluster states to restore in-case of and error. The frames left over
+        // from the last block belong to the old position.
         let iter_state = self.iter.save_state();
         let cluster_state = self.current_cluster;
+        let frames = std::mem::take(&mut self.frames);
 
         match self.seek_track_by_ts(mode, id, tb, ts) {
             Err(err) => {
                 // Restore saved iterator and cluster states.
                 self.iter.restore_state(iter_state)?;
                 self.current_cluster = cluster_state;
+                self.frames = frames;
                 Err(err)
             }
             value => value,

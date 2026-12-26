@@ -2189,6 +2189,14 @@ mod tests {
         assert_eq!(packet_times(&mut session, 2), [40, 64]);
     }
 
+    #[test]
+    fn mkv_seeks_drop_what_is_left_of_the_old_block() {
+        let mut session = late_packed_audio();
+        assert_eq!(packet_times(&mut session, 2), [40, 64]);
+        session.seek_seconds(0.3).expect("seeks");
+        assert_eq!(packet_times(&mut session, 2), [232, 256]);
+    }
+
     /// Each of these files once ended the player.
     #[test]
     fn damaged_mp4_numbers_are_an_error_not_a_stop() {
