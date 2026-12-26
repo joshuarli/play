@@ -25,14 +25,14 @@ impl CttsAtom {
     /// Get the composition offset for the sample indicated by `sample_num`.
     /// Samples past the last entry have offset 0. Complexity O(N).
     pub fn find_offset_for_sample(&self, sample_num: u32) -> i64 {
-        let mut next_entry_first_sample = 0u32;
+        let mut remaining = sample_num;
 
         for entry in &self.entries {
-            next_entry_first_sample += entry.sample_count;
-
-            if sample_num < next_entry_first_sample {
+            if remaining < entry.sample_count {
                 return entry.sample_offset;
             }
+
+            remaining -= entry.sample_count;
         }
 
         0

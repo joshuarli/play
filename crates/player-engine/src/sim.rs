@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod tests {
+    mod search;
+
     use crate::sched::{SeekPrecision, 
         AudioChunk, AudioDecoder, AudioOutput, Command, DecodedFrame, DemuxEvent, Demuxer, Packet,
         PresentOutcome, Scheduler, Stats, StreamKind, VideoDecoder, VideoOutput,
@@ -25,6 +27,18 @@ mod tests {
     }
 
     impl FakeDemux {
+        /// The last keyframe at or before `seconds`. The first frame of each interval is one.
+        fn keyframe_at(&self, interval: f64, seconds: f64) -> f64 {
+            let kind = if self.has_video { StreamKind::Video } else { StreamKind::Audio };
+            let times = || self.script.iter().filter(|packet| packet.kind == kind).filter_map(|packet| packet.pts);
+            let first_from = |from: f64| times().filter(|pts| *pts >= from - 1e-6).min_by(f64::total_cmp);
+            (0..)
+                .map_while(|index| first_from(index as f64 * interval))
+                .take_while(|pts| *pts <= seconds + 1e-6)
+                .last()
+                .unwrap_or(0.0)
+        }
+
         fn with_keyframes(mut self, interval: f64) -> Self {
             self.keyframe_interval = Some(interval);
             self
@@ -112,7 +126,7 @@ mod tests {
 
     impl Demuxer for FakeDemux {
         fn has_audio(&self) -> bool {
-            self.has_audio
+            self.has_audio && self.selected != usize::MAX
         }
 
         fn has_video(&self) -> bool {
@@ -135,7 +149,7 @@ mod tests {
 
         fn seek(&mut self, seconds: f64) {
             let seconds = match self.keyframe_interval {
-                Some(interval) => (seconds / interval).floor() * interval,
+                Some(interval) => self.keyframe_at(interval, seconds),
                 None => seconds,
             };
             self.cursor = self
@@ -245,6 +259,7 @@ mod tests {
         drained: u64,
         decoded: u64,
         evicted: u64,
+        flushes: u64,
     }
 
     impl FakeStorage {
@@ -297,6 +312,7 @@ mod tests {
 
         fn flush(&mut self) {
             self.frames.clear();
+            self.flushes += 1;
             self.drained = self.next_id;
         }
     }
@@ -408,6 +424,9 @@ mod tests {
     struct FakeAudioOutput {
         log: Vec<(f64, usize)>,
         queued: f64,
+        /// Seconds that stay queued until `finish`.
+        partial: f64,
+        finishing: bool,
         position: f64,
         paused: bool,
         pushes: usize,
@@ -421,6 +440,8 @@ mod tests {
             FakeAudioOutput {
                 log: Vec::new(),
                 queued: 0.0,
+                partial: 0.0,
+                finishing: false,
                 position: 0.0,
                 paused: false,
                 pushes: 0,
@@ -434,7 +455,8 @@ mod tests {
             if self.paused {
                 return;
             }
-            let played = self.queued.min(dt);
+            let held = if self.finishing { 0.0 } else { self.partial.min(self.queued) };
+            let played = (self.queued - held).min(dt);
             self.queued -= played;
             self.position += played;
         }
@@ -442,6 +464,7 @@ mod tests {
 
     impl AudioOutput for FakeAudioOutput {
         fn push(&mut self, chunk: AudioChunk) -> Result<(), String> {
+            assert!(!self.finishing, "audio was pushed after the output had finished");
             self.pushes += 1;
             if self.fail_at_push == Some(self.pushes) {
                 return Err("output device lost".to_string());
@@ -472,6 +495,12 @@ mod tests {
 
         fn flush(&mut self) {
             self.queued = 0.0;
+            self.finishing = false;
+        }
+
+        fn finish(&mut self) -> Result<(), String> {
+            self.finishing = true;
+            Ok(())
         }
 
         fn drained(&self) -> bool {
@@ -1190,6 +1219,57 @@ mod tests {
         assert!((heard - position).abs() < 0.001, "heard {heard}, clock at {position}");
     }
 
+    /// Plays a clip whose audio misses the packets in `silent`. Returns the harness at the end of playback.
+    fn play_without_audio(silent: std::ops::Range<f64>) -> Harness {
+        let mut demux = FakeDemux::av(4.0, 50.0, 0.04);
+        demux.script.retain(|packet| packet.kind != StreamKind::Audio || !silent.contains(&packet.pts.unwrap()));
+        let mut h = Harness::with_video_delay(demux, 16);
+        // Devices keep a part-filled buffer queued until they are told that no more follows.
+        h.sim.audio_output_mut().partial = 0.01;
+        h.sim.open();
+        for _ in 0..1000 {
+            h.step_checked(DT);
+            let out = h.sim.audio_output();
+            if let Some((pts, _)) = out.log.last()
+                && h.sim.state() == State::Playing
+                && out.queued > 0.02
+            {
+                let playing = h.sim.clock_position(h.now) + out.queued;
+                assert!((pts - 0.01..pts + 0.05).contains(&playing), "audio for {pts} is heard at {playing}");
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn video_plays_to_the_end_when_the_audio_ends_first() {
+        let h = play_without_audio(1.0..4.0);
+        assert_eq!(h.sim.state(), State::Ended);
+        assert_eq!(h.stats().delivered, 200, "{:?}", h.stats());
+    }
+
+    #[test]
+    fn audio_and_video_stay_together_across_a_long_gap_in_the_audio() {
+        for silent in [0.0..2.0, 1.0..3.0] {
+            let h = play_without_audio(silent.clone());
+            assert_eq!(h.sim.state(), State::Ended);
+            assert_eq!(h.stats().delivered, 200, "{:?}", h.stats());
+            assert!(h.sim.audio_output().log.iter().any(|(pts, _)| *pts >= silent.end));
+        }
+    }
+
+    #[test]
+    fn a_seek_past_the_end_of_the_audio_keeps_every_frame() {
+        let mut demux = FakeDemux::av(4.0, 50.0, 0.04);
+        demux.script.retain(|packet| packet.kind != StreamKind::Audio || packet.pts < Some(1.0));
+        let mut h = Harness::new(demux, false);
+        h.run(1000, DT, &[(5, Command::Seek(2.0, SeekPrecision::Exact, 1))]);
+        assert_eq!(h.sim.state(), State::Ended);
+        assert_eq!((h.stats().evicted, h.stats().missing), (0, 0), "{:?}", h.stats());
+        let from_target = shown_after(&h, 0).iter().filter(|pts| **pts >= 2.0).count();
+        assert_eq!(from_target, 100);
+    }
+
     #[test]
     fn seek_while_paused_stays_paused() {
         let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);
@@ -1758,7 +1838,7 @@ mod tests {
     const CUES: [(usize, f64, &str); 4] = [(7, 0.5, "S1"), (8, 0.55, "E1"), (7, 1.2, "S2"), (8, 1.25, "E2")];
 
     #[test]
-    fn only_the_selected_subtitle_stream_reaches_the_track() {
+    fn each_subtitle_stream_reaches_its_own_track() {
         let mut h = Harness::new(with_subtitles(FakeDemux::av(2.0, 25.0, 0.04), &CUES), false);
         h.sim.set_subs(vec![embedded_sub(7), embedded_sub(8)]);
         h.sim.select_sub(Some(0));
@@ -1766,7 +1846,7 @@ mod tests {
         assert_eq!(h.sim.state(), State::Ended);
         assert_eq!(h.sim.subs()[0].text_at(700), "S1");
         assert_eq!(h.sim.subs()[0].text_at(1300), "S2");
-        assert_eq!(h.sim.subs()[1].text_at(700), "");
+        assert_eq!(h.sim.subs()[1].text_at(700), "E1");
     }
 
     #[test]
@@ -1776,7 +1856,48 @@ mod tests {
         h.sim.select_sub(Some(1));
         h.run(1, DT, &[(0, Command::Seek(0.8, SeekPrecision::Exact, 1))]);
         assert_eq!(h.stats().seeks_completed, 1);
-        assert_eq!(h.sim.subs()[1].text_at(800), "E1");
-        assert_eq!(h.sim.subs()[0].text_at(800), "");
+        assert_eq!(h.sim.subtitle_text(0.0), "E1");
+        assert_eq!(h.sim.subs()[0].text_at(800), "S1");
+    }
+
+    #[test]
+    fn a_newly_selected_track_shows_the_cue_on_screen() {
+        // Both cues of 0.5 s show at 0.8 s. The second case gets there by a seek without a selected track.
+        for seek in [false, true] {
+            for paused in [false, true] {
+                let mut h = Harness::new(with_subtitles(FakeDemux::av(2.0, 25.0, 0.04), &CUES), false);
+                h.sim.set_subs(vec![embedded_sub(7), embedded_sub(8)]);
+                h.sim.open();
+                if seek {
+                    h.step_checked(DT);
+                    h.sim.send(Command::Seek(0.8, SeekPrecision::Exact, 1));
+                }
+                while h.sim.clock_position(h.now) < 0.8 {
+                    h.step_checked(DT);
+                }
+                h.sim.send(Command::Pause(paused));
+                h.step_checked(DT);
+                for (track, text) in [(0, "S1"), (1, "E1")] {
+                    h.sim.select_sub(Some(track));
+                    h.step_checked(DT);
+                    assert_eq!(h.sim.subtitle_text(h.now), text, "seek {seek}, paused {paused}");
+                }
+                assert!(h.sim.clock_position(h.now) < 0.9);
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_stops_looking_for_cues_soon_after_its_target() {
+        let demux = with_subtitles(FakeDemux::av(100.0, 25.0, 0.04), &[(7, 0.5, "S1"), (7, 99.0, "S2")]);
+        let mut h = Harness::new(demux, false);
+        h.sim.set_subs(vec![embedded_sub(7)]);
+        h.sim.select_sub(Some(0));
+        h.sim.open();
+        h.sim.send(Command::Seek(10.0, SeekPrecision::Exact, 1));
+        h.sim.step(h.now);
+        // 50 packets a second: the 10 s before the target, and little more than a second after it.
+        let reads = h.sim.demux().reads;
+        assert!((500..700).contains(&reads), "the seek read {reads} packets");
     }
 }

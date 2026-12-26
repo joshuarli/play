@@ -43,7 +43,9 @@ elif switch == "-devices" and tool == "ffmpeg":
     print(" D  lavfi")
 elif switch == "-demuxers" and tool == "ffmpeg":
     for name in ("concat", "ffmetadata", "srt", "webvtt", "flac", "mp3", "matroska,webm",
-                 "movx,mp4" if mode == "demux-missing" else "mov,mp4,m4a"):
+                 "movx,mp4" if mode == "demux-missing" else "mov,mp4,m4a",
+                 "avix" if mode == "avi-demux-missing" else "avi",
+                 "wavx" if mode == "wav-demux-missing" else "wav"):
         print(f" D  {name}")
 elif switch == "-muxers" and tool == "ffmpeg":
     for name in ("mp4", "matroska", "webm", "avi", "flac", "mp3", "wav", "ogg", "ipod", "image2"):
@@ -108,6 +110,8 @@ class FixtureCapabilitiesTest(unittest.TestCase):
             ("filter-missing", "-filters missing: color", "ffmpeg -filters"),
             ("query-error", "-filters failed (23): synthetic filter query failed", "ffmpeg -filters"),
             ("demux-missing", "-demuxers missing: mov", "ffmpeg -demuxers"),
+            ("avi-demux-missing", "-demuxers missing: avi", "ffmpeg -demuxers"),
+            ("wav-demux-missing", "-demuxers missing: wav", "ffmpeg -demuxers"),
             ("probe-missing", "-demuxers missing: mov", "ffprobe -demuxers"),
             ("probe-error", "-demuxers failed (29)", "ffprobe -demuxers"),
             ("version-error", "cannot query fixture ffmpeg version", "ffmpeg -version"),

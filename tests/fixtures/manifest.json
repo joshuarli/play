@@ -64,6 +64,21 @@
       "subtitle": [],
       "video": []
     },
+    "audio-gap": {
+      "audio": [
+        "pcm_s16le"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "audio-gap.mkv",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "h264"
+      ]
+    },
     "audio-mono": {
       "audio": [
         "pcm_s16le"
@@ -453,6 +468,21 @@
         "mpeg4"
       ]
     },
+    "mpeg4-no-index": {
+      "audio": [
+        "mp3"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 2,
+      "path": "mpeg4-no-index.avi",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "mpeg4"
+      ]
+    },
     "multiaudio": {
       "audio": [
         "aac",
@@ -468,6 +498,70 @@
       "role": "corpus",
       "sha256": "bf3d9b3f956540e39ca0a377706a6f2b5906c565a3f29f2d8674fa304a4559ea",
       "subtitle": [],
+      "video": [
+        "h264"
+      ]
+    },
+    "short-audio": {
+      "audio": [
+        "aac"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "short-audio.mkv",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "h264"
+      ]
+    },
+    "sound-first": {
+      "audio": [
+        "aac"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "sound-first.mkv",
+      "role": "engine",
+      "subtitle": [
+        "subrip"
+      ],
+      "video": [
+        "h264"
+      ]
+    },
+    "sound-first-avi": {
+      "audio": [
+        "mp3"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 2,
+      "path": "sound-first.avi",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "mpeg4"
+      ]
+    },
+    "sound-first-no-index": {
+      "audio": [
+        "aac"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 3,
+      "path": "sound-first-no-index.mkv",
+      "role": "engine",
+      "subtitle": [
+        "subrip"
+      ],
       "video": [
         "h264"
       ]

@@ -128,7 +128,10 @@ impl TrackState {
                         entry.media_rate_int == 1 && entry.media_time >= 0
                     }) =>
             {
-                let segments: u64 = elst.entries.iter().map(|entry| entry.segment_duration).sum();
+                let segments = elst
+                    .entries
+                    .iter()
+                    .fold(0u64, |sum, entry| sum.saturating_add(entry.segment_duration));
                 let scaled = u128::from(segments)
                     * u128::from(timespan.timescale.get())
                     / u128::from(movie_timescale.max(1));
@@ -542,8 +545,13 @@ impl<'s> IsoMp4Reader<'s> {
         track.cur_seg = info.seg_idx;
 
         // Advance the track's next sample number and position.
-        track.next_sample += 1;
-        track.next_sample_pos = pos + u64::from(sample_data_desc.size);
+        track.next_sample = track
+            .next_sample
+            .checked_add(1)
+            .ok_or(Error::DecodeError("isomp4: sample number overflow"))?;
+        track.next_sample_pos = pos
+            .checked_add(u64::from(sample_data_desc.size))
+            .ok_or(Error::DecodeError("isomp4: sample outside of the stream"))?;
 
         Ok(Some(SampleDataInfo { pos, len: sample_data_desc.size }))
     }
@@ -590,7 +598,7 @@ impl<'s> IsoMp4Reader<'s> {
                             self.segs.last().expect("always at least one segment from moov atom");
 
                         // Create a new segment for the moof atom.
-                        let seg = MoofSegment::new(moof, self.moov.clone(), last_seg.as_ref());
+                        let seg = MoofSegment::new(moof, self.moov.clone(), last_seg.as_ref())?;
 
                         // Segments should have a monotonic sequence number.
                         if seg.sequence_num() <= last_seg.sequence_num() {
@@ -700,16 +708,17 @@ impl<'s> IsoMp4Reader<'s> {
         // Get the sample information.
         let data_desc = seg.sample_data(track_num, seek_loc.sample_num, true)?;
 
+        let sample_pos = match data_desc.offset.and_then(|o| data_desc.base_pos.checked_add(o)) {
+            Some(pos) => pos,
+            None => return seek_error(SeekErrorKind::OutOfRange),
+        };
+
         // Update the track's next sample information to point to the seeked sample.
         let track = &mut self.track_states[track_num];
 
         track.cur_seg = seek_loc.seg_idx;
         track.next_sample = seek_loc.sample_num;
-        track.next_sample_pos = data_desc.base_pos
-            + match data_desc.offset {
-                Some(o) => o,
-                None => return seek_error(SeekErrorKind::OutOfRange),
-            };
+        track.next_sample_pos = sample_pos;
 
         debug!(
             "seeked track_num={} (track_id={}) to packet_ts={} (delta={})",

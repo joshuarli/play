@@ -213,7 +213,7 @@ impl Atom for AudioSampleEntry {
                 // Version 0.
                 if is_pcm_codec {
                     entry.codec_id = pcm_codec_id(header.atom_type);
-                    let bits_per_sample = 8 * bytes_per_pcm_sample(entry.codec_id);
+                    let bits_per_sample = 8 * bytes_per_pcm_sample(entry.codec_id)?;
 
                     // Validate the codec-derived bytes-per-sample equals the declared
                     // bytes-per-sample.
@@ -246,7 +246,7 @@ impl Atom for AudioSampleEntry {
 
                 if is_pcm_codec {
                     entry.codec_id = pcm_codec_id(header.atom_type);
-                    let codec_bytes_per_sample = bytes_per_pcm_sample(entry.codec_id);
+                    let codec_bytes_per_sample = bytes_per_pcm_sample(entry.codec_id)?;
 
                     // Validate the codec-derived bytes-per-sample equals the declared
                     // bytes-per-sample.
@@ -367,8 +367,8 @@ fn pcm_codec_id(atype: AtomType) -> AudioCodecId {
 }
 
 /// Determines the number of bytes per PCM sample for a PCM codec ID.
-fn bytes_per_pcm_sample(pcm_codec_id: AudioCodecId) -> u32 {
-    match pcm_codec_id {
+fn bytes_per_pcm_sample(pcm_codec_id: AudioCodecId) -> Result<u32> {
+    let len = match pcm_codec_id {
         CODEC_ID_PCM_S8 | CODEC_ID_PCM_U8 => 1,
         CODEC_ID_PCM_S16BE | CODEC_ID_PCM_S16LE => 2,
         CODEC_ID_PCM_U16BE | CODEC_ID_PCM_U16LE => 2,
@@ -378,8 +378,11 @@ fn bytes_per_pcm_sample(pcm_codec_id: AudioCodecId) -> u32 {
         CODEC_ID_PCM_U32BE | CODEC_ID_PCM_U32LE => 4,
         CODEC_ID_PCM_F32BE | CODEC_ID_PCM_F32LE => 4,
         CODEC_ID_PCM_F64BE | CODEC_ID_PCM_F64LE => 8,
-        _ => unreachable!(),
-    }
+        // An LPCM sample entry only describes its samples in version 2.
+        _ => return unsupported_error("isomp4 (stsd): unknown pcm sample format"),
+    };
+
+    Ok(len)
 }
 
 /// Gets the PCM codec from the LPCM parameters in the version 2 sample entry atom.

@@ -31,7 +31,7 @@ def main(ffmpeg, ffprobe):
     ))
     require(ffmpeg, "-filters", r"[A-Z.]+", ("testsrc2", "sine", "color"))
     require(ffmpeg, "-devices", r"D[.E]?", ("lavfi",))
-    require(ffmpeg, "-demuxers", r"D[.E]?", ("concat", "ffmetadata", "srt", "webvtt", "flac", "mp3", "matroska", "mov"))
+    require(ffmpeg, "-demuxers", r"D[.E]?", ("concat", "ffmetadata", "srt", "webvtt", "flac", "mp3", "matroska", "mov", "avi", "wav"))
     require(ffmpeg, "-muxers", r"[D.]?E", ("mp4", "matroska", "webm", "avi", "flac", "mp3", "wav", "ogg", "ipod", "image2"))
     require(ffprobe, "-demuxers", r"D[.E]?", ("mov", "matroska", "webm", "avi", "flac", "mp3", "wav", "ogg", "ass", "srt", "webvtt"))
 

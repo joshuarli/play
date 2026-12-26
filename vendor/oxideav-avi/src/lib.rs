@@ -9,6 +9,7 @@
 
 mod bufio;
 pub mod demuxer;
+mod keyframe;
 pub(crate) mod packaging;
 pub(crate) mod raw_dib;
 #[doc(hidden)] // internal RIFF chunk plumbing, not part of the supported API

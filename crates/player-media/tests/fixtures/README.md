@@ -17,4 +17,17 @@ The frame count permits the threaded decoder to produce a frame during paused se
 ffmpeg -f lavfi -i 'nullsrc=s=64x32:r=32:d=1,format=yuv420p10le,geq=lum=X/W*1023:cb=512:cr=512' -c:v libx264 -preset ultrafast -crf 0 -pix_fmt yuv420p10le crates/player-media/tests/fixtures/gradient-high10.mp4
 ```
 
-Verify both files with `ffprobe` before replacing them. Encode-time rotation tags alone do not establish a display matrix.
+Verify these two files with `ffprobe` before replacing them. Encode-time rotation tags alone do not establish a display matrix.
+
+Three small files hold numbers that once ended the player. The first two start as the same three-frame clip:
+
+```sh
+ffmpeg -bitexact -f lavfi -i 'color=size=16x16:rate=24:duration=0.1' -c:v libx264 -preset ultrafast -pix_fmt yuv420p -x264-params no-info=1 -movflags empty_moov+default_base_moof+frag_keyframe -fflags +bitexact clip.mp4
+ffmpeg -bitexact -f lavfi -i 'anullsrc=r=8000:cl=mono' -t 0.004 -c:a pcm_s16be sound.mov
+```
+
+- `damaged-run-offset.mp4`: the data offset in `trun`, at byte 828, is `80000000`, which points before the start of the file.
+- `odd-sample-flags.mp4`: the flags of the first sample in `trun`, at byte 832, are `02000004`. The file is valid.
+- `damaged-lpcm-entry.mov`: the sample entry `twos` of `sound.mov`, at byte 569, is renamed `lpcm`. This version of the entry then no longer says how a sample is stored.
+
+`late-packed-audio.mkv` is silent MP3 that starts at 0.040 s and has four packets in each block, as mkvmerge packs sound. `late-packed-audio.py` in this directory writes it. `late-packed-audio-no-index.mkv` is the same without the index, written with `--no-index`.

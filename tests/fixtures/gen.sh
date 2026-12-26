@@ -208,6 +208,28 @@ ff -f lavfi -i "testsrc2=size=320x240:rate=12:duration=1" \
 printf "file '%s'\nfile '%s'\n" "$seg24" "$seg12" >"$concat"
 ff -f concat -safe 0 -i "$concat" -c copy -fps_mode vfr "$FIXTURES/vfr.mkv"
 
+# More frames follow the last sound, or fill the gap, than the video decoder keeps (64).
+fast3=(-f lavfi -i "testsrc2=size=320x240:rate=60:duration=3")
+fast_h264=(-c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p
+    -x264-params keyint=60:min-keyint=60:scenecut=0)
+ff "${fast3[@]}" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.5" \
+    -map 0:v -map 1:a "${fast_h264[@]}" -c:a aac -b:a 64k -ac 2 \
+    "$FIXTURES/short-audio.mkv"
+# The sound stops after 0.5 s and comes back at 2 s. PCM packets keep their own timestamps, so the gap stays.
+gap_start="$TMP/gap-start.wav"
+gap_end="$TMP/gap-end.wav"
+gap_concat="$TMP/gap-concat.txt"
+ff -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.5" -ac 2 -c:a pcm_s16le "$gap_start"
+ff -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -ac 2 -c:a pcm_s16le "$gap_end"
+printf "file '%s'\nduration 2\nfile '%s'\n" "$gap_start" "$gap_end" >"$gap_concat"
+ff "${fast3[@]}" -f concat -safe 0 -i "$gap_concat" -map 0:v -map 1:a \
+    "${fast_h264[@]}" -c:a copy "$FIXTURES/audio-gap.mkv"
+
+# The sound is the first track. The second file has no index, because a pipe can't seek back to write one.
+ff -i "$FIXTURES/h264-embedded-srt.mkv" -map 0:a -map 0:v -map 0:s -c copy "$FIXTURES/sound-first.mkv"
+ff -i "$FIXTURES/sound-first.mkv" -map 0 -c copy -f matroska /dev/stdout | cat >"$FIXTURES/sound-first-no-index.mkv"
+ff -i "$FIXTURES/mpeg4.avi" -map 0:a -map 0:v -c copy "$FIXTURES/sound-first.avi"
+
 cp "$FIXTURES/h264.mp4" "$FIXTURES/naïve 日本語.mp4"
 cp "$FIXTURES/h264.mp4" "$FIXTURES/with space.mp4"
 cp "$FIXTURES/h264.mp4" "$FIXTURES/colon:name.mp4"
@@ -218,6 +240,13 @@ import pathlib, sys
 source, target = map(pathlib.Path, sys.argv[1:])
 data = source.read_bytes()
 target.write_bytes(data[:max(4096, len(data) // 20)])
+PY
+
+python3 - "$FIXTURES/mpeg4.avi" "$FIXTURES/mpeg4-no-index.avi" <<'PY'
+import pathlib, sys
+source, target = map(pathlib.Path, sys.argv[1:])
+data = source.read_bytes()
+target.write_bytes(data[:data.rindex(b"idx1")])
 PY
 
 python3 - "$FIXTURES/hevc.mkv" "$FIXTURES/corrupt.mkv" <<'PY'
@@ -316,6 +345,19 @@ entries = {
                      "video": [], "audio": [], "subtitle": ["ass"], "channels": []},
     "external-vtt": {"path": "external.vtt", "role": "subtitle", "duration": 3,
                      "video": [], "audio": [], "subtitle": ["webvtt"], "channels": []},
+    "short-audio": {"path": "short-audio.mkv", "role": "engine", "duration": 3,
+                    "video": ["h264"], "audio": ["aac"], "subtitle": [], "channels": [2]},
+    "audio-gap": {"path": "audio-gap.mkv", "role": "engine", "duration": 3,
+                  "video": ["h264"], "audio": ["pcm_s16le"], "subtitle": [], "channels": [2]},
+    "sound-first": {"path": "sound-first.mkv", "role": "engine", "duration": 3,
+                    "video": ["h264"], "audio": ["aac"], "subtitle": ["subrip"], "channels": [2]},
+    "sound-first-no-index": {"path": "sound-first-no-index.mkv", "role": "engine", "duration": 3,
+                             "video": ["h264"], "audio": ["aac"], "subtitle": ["subrip"],
+                             "channels": [2]},
+    "sound-first-avi": {"path": "sound-first.avi", "role": "engine", "duration": 2,
+                        "video": ["mpeg4"], "audio": ["mp3"], "subtitle": [], "channels": [2]},
+    "mpeg4-no-index": {"path": "mpeg4-no-index.avi", "role": "engine", "duration": 2,
+                       "video": ["mpeg4"], "audio": ["mp3"], "subtitle": [], "channels": [2]},
     "truncated": {"path": "truncated.mp4", "role": "failure", "kind": "truncated"},
     "corrupt": {"path": "corrupt.mkv", "role": "failure", "kind": "corrupt"},
     "unsupported": {"path": "unsupported-ffv1.mkv", "role": "failure",

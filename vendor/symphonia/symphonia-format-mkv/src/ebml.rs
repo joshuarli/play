@@ -384,6 +384,14 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         }
     }
 
+    /// Returns `true` if the inner reader can seek.
+    pub(crate) fn is_seekable(&self) -> bool
+    where
+        R: MediaSource,
+    {
+        self.reader.is_seekable()
+    }
+
     /// Save and return the state of the iterator.
     pub(crate) fn save_state(&self) -> EbmlIteratorState<S> {
         EbmlIteratorState {
@@ -872,6 +880,23 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
                 }
                 _ => Err(EbmlError::UnexpectedElementDataType),
             },
+            _ => Err(EbmlError::UnknownElement),
+        }
+    }
+
+    /// Read the first bytes of the binary data carried by a binary element into a provided byte
+    /// slice, and return how many there were. Reading the next header skips the rest.
+    pub(crate) fn read_binary_start(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let element = self.current_or_err()?;
+
+        match element.element_info {
+            Some(info) if info.data_type() == EbmlDataType::Binary => {
+                let size = element.data_size.ok_or(EbmlError::UnknownElementDataSize)?;
+                let len = size.min(buf.len() as u64) as usize;
+                self.reader.read_buf_exact(&mut buf[..len])?;
+                Ok(len)
+            }
+            Some(_) => Err(EbmlError::UnexpectedElementDataType),
             _ => Err(EbmlError::UnknownElement),
         }
     }
