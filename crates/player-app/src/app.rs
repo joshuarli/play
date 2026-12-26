@@ -32,6 +32,7 @@ use crate::window::{HostEvent, HostWindow};
 const GATE_FRAMES: u64 = 24;
 const GATE_OVERLAY_INK: usize = 100;
 const OVERLAY_MIN_INTERVAL: Duration = Duration::from_millis(16);
+const LEFT_OUT_DURATION: Duration = Duration::from_secs(4);
 const SUBTITLE_INTERVAL: Duration = Duration::from_millis(50);
 
 struct Observer {
@@ -475,6 +476,7 @@ impl App {
         if !self.options.quiet {
             println!("Playing: {}", printable(&entry.path.to_string_lossy()));
         }
+        self.report_left_out();
         if self.paused {
             self.set_paused(true).map_err(LoadError::Player)?;
         }
@@ -1124,6 +1126,18 @@ impl App {
         if let Some(error) = error {
             self.report_failure(error);
         }
+    }
+
+    fn report_left_out(&mut self) {
+        let Some(probe) = self.probe.as_ref().filter(|probe| !probe.left_out.is_empty()) else {
+            return;
+        };
+        let message = format!("cannot play {}, so it is left out", printable(&probe.left_out.join(", ")));
+        if !self.on_terminal || !std::io::stderr().is_terminal() {
+            eprintln!("player: {message}");
+        }
+        self.show_text(&message, LEFT_OUT_DURATION);
+        self.failure.get_or_insert((message, false));
     }
 
     fn report_failure(&mut self, message: &str) {
@@ -2260,6 +2274,16 @@ mod tests {
         assert!(failure(&mut app).starts_with("failed to open 5\\u{1b}.wav: "), "{}", failure(&mut app));
         TuiPlayer::control(&mut app, Control::Mute).unwrap();
         assert_eq!(failure(&mut app), "");
+    }
+
+    #[test]
+    fn the_terminal_player_says_which_track_is_left_out() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../player-media/tests/fixtures/two-sounds.mkv");
+        let mut app = App::new(Options { tui: true, null_audio: true, quiet: true, ..Options::default() });
+        app.playlist.push(playlist::Entry { path: path.into(), title: None });
+        app.play_first(0..1).unwrap();
+        assert_eq!(TuiPlayer::snapshot(&mut app).failure.unwrap(), "cannot play track 2 (A_AC3), so it is left out");
+        assert_eq!(app.probe.as_ref().unwrap().streams.len(), 2);
     }
 
     #[test]

@@ -26,9 +26,10 @@ use symphonia_core::codecs::subtitle::SubtitleCodecParameters;
 use symphonia_core::codecs::subtitle::well_known::CODEC_ID_MOV_TEXT;
 use symphonia_core::codecs::video::{VideoCodecId, VideoCodecParameters, VideoExtraData};
 use symphonia_core::codecs::{CodecParameters, CodecProfile};
+use symphonia_core::errors::Error;
 
 use crate::atoms::{
-    AlacAtom, Atom, AtomHeader, AtomIterator, AtomType, AvcCAtom, Dac3Atom, Dec3Atom, DoviAtom,
+    AlacAtom, Atom, AtomError, AtomHeader, AtomIterator, AtomType, AvcCAtom, Dac3Atom, Dec3Atom, DoviAtom,
     EsdsAtom, FlacAtom, HvcCAtom, OpusAtom, ReadAtom, Result, WaveAtom, decode_error,
     unsupported_error,
 };
@@ -40,6 +41,8 @@ use crate::fp::FpU16;
 pub struct StsdAtom {
     /// Sample entry.
     sample_entry: SampleEntry,
+    /// The type of the sample entry as it is in the file.
+    tag: [u8; 4],
 }
 
 impl Atom for StsdAtom {
@@ -52,17 +55,21 @@ impl Atom for StsdAtom {
             return decode_error("isomp4 (stsd): missing sample entry");
         }
 
-        if num_entries > 1 {
-            return unsupported_error("isomp4 (stsd): more than 1 sample entry");
-        }
-
         // Read exactly one sample entry atom.
         let header = match it.next_header()? {
             Some(header) => header,
             _ => return decode_error("isomp4 (stsd): missing expected sample entry"),
         };
 
-        let sample_entry = match header.atom_type() {
+        let (atom_type, tag) = (header.atom_type(), header.tag());
+
+        // Only the first of several sample entries would be used, which is wrong for the samples
+        // that belong to another.
+        if num_entries > 1 {
+            return Ok(StsdAtom { sample_entry: SampleEntry::Other, tag });
+        }
+
+        let sample_entry = match atom_type {
             AtomType::AudioSampleEntryMp4a
             | AtomType::AudioSampleEntryAlac
             | AtomType::AudioSampleEntryAc3
@@ -81,8 +88,7 @@ impl Atom for StsdAtom {
             | AtomType::AudioSampleEntryS32
             | AtomType::AudioSampleEntryF32
             | AtomType::AudioSampleEntryF64 => {
-                let entry = it.read_atom::<AudioSampleEntry>()?;
-                SampleEntry::Audio(entry)
+                it.read_atom::<AudioSampleEntry>().map(SampleEntry::Audio)
             }
             AtomType::VisualSampleEntryAv1
             | AtomType::VisualSampleEntryAvc1
@@ -93,33 +99,33 @@ impl Atom for StsdAtom {
             | AtomType::VisualSampleEntryMp4v
             | AtomType::VisualSampleEntryVp8
             | AtomType::VisualSampleEntryVp9 => {
-                let entry = it.read_atom::<VisualSampleEntry>()?;
-                SampleEntry::Visual(entry)
+                it.read_atom::<VisualSampleEntry>().map(SampleEntry::Visual)
             }
             AtomType::SubtitleSampleEntryText
             | AtomType::SubtitleSampleEntryTimedText
             | AtomType::SubtitleSampleEntryXml => {
-                let entry = it.read_atom::<SubtitleSampleEntry>()?;
-                SampleEntry::Subtitle(entry)
+                it.read_atom::<SubtitleSampleEntry>().map(SampleEntry::Subtitle)
             }
-            AtomType::Other(tag) => SampleEntry::Other(Some(tag)),
             _ => {
                 // Potentially subtitles, metadata, hints, etc.
-                SampleEntry::Other(None)
+                Ok(SampleEntry::Other)
             }
         };
 
-        Ok(StsdAtom { sample_entry })
+        // An entry that can't be used makes this track unplayable, and no other.
+        let sample_entry = match sample_entry {
+            Err(err @ AtomError::Other(Error::IoError(_))) => return Err(err),
+            other => other.unwrap_or(SampleEntry::Other),
+        };
+
+        Ok(StsdAtom { sample_entry, tag })
     }
 }
 
 impl StsdAtom {
-    /// The type of a sample entry that is not known.
-    pub fn codec_tag(&self) -> Option<String> {
-        match self.sample_entry {
-            SampleEntry::Other(tag) => tag.map(|tag| tag.escape_ascii().to_string()),
-            _ => None,
-        }
+    /// The type of the sample entry.
+    pub fn codec_tag(&self) -> String {
+        self.tag.escape_ascii().to_string()
     }
 
     /// Fill the provided `CodecParameters` using the sample entry.
@@ -143,7 +149,7 @@ pub enum SampleEntry {
     Visual(VisualSampleEntry),
     Subtitle(SubtitleSampleEntry),
     // Metadata,
-    Other(Option<[u8; 4]>),
+    Other,
 }
 
 /// Audio sample entry.

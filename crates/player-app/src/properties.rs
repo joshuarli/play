@@ -13,6 +13,8 @@ pub struct Probe {
     pub metadata: Vec<(String, String)>,
     pub chapters: Vec<ChapterInfo>,
     pub streams: Vec<StreamInfo>,
+    /// The names of the tracks that can't be played.
+    pub left_out: Vec<String>,
     pub format: String,
     pub video_frame_rate: Option<f64>,
     pub video_geometry: player_media::VideoGeometry,
@@ -43,8 +45,8 @@ fn is_cover_art(stream: &StreamInfo) -> bool {
 
 pub fn probe(path: impl AsRef<Path>) -> Result<Probe, String> {
     let session = player_media::MediaSession::open(&path).map_err(|error| error.to_string())?;
-    let duration = session
-        .streams()
+    let player_engine::tracks::Tracks { streams, left_out } = player_engine::tracks::readable(&session)?;
+    let duration = streams
         .iter()
         .filter(|stream| {
             matches!(
@@ -64,8 +66,8 @@ pub fn probe(path: impl AsRef<Path>) -> Result<Probe, String> {
         .and_then(|extension| extension.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let streams = session.streams();
-    let video_frame_rate = session.video_frame_rate();
+    let has_video = streams.iter().any(|stream| stream.kind == StreamKind::Video && !stream.attached);
+    let video_frame_rate = session.video_frame_rate().filter(|_| has_video);
     let video_geometry = streams.iter().find(|stream| stream.kind == StreamKind::Video)
         .map(|stream| session.video_geometry(stream.index)).unwrap_or_default();
     if matches!(format.as_str(), "mp3" | "ogg" | "m4a") {
@@ -92,6 +94,7 @@ pub fn probe(path: impl AsRef<Path>) -> Result<Probe, String> {
         metadata,
         chapters,
         streams,
+        left_out,
         format,
         video_frame_rate,
         video_geometry,
@@ -931,6 +934,7 @@ mod tests {
             metadata: Vec::new(),
             chapters: Vec::new(),
             streams: Vec::new(),
+            left_out: Vec::new(),
             format: "mp4".to_owned(),
             video_frame_rate,
             video_geometry: player_media::VideoGeometry::default(),

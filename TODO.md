@@ -185,15 +185,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** `os-boundaries`
 - **Effort:** L
 
-### PLAY-79 · P3 · Unsupported-codec streams emit no video-reconfig — design decision needed
-
-- **Area:** Playback
-- **Where:** `crates/player-media/src/session.rs` (`pilot_track_supported` rejects unsupported tracks), golden `tests/traces/unsupported.json`.
-- **Problem:** the last remaining trace diff (33/34 pass). The ffv1-in-mkv fixture's avformat-era golden expects `video-reconfig` twice because the ffmpeg runtime decoded ffv1; the Rust-native pipeline does not support ffv1 — the stream is rejected at probe, nothing is configured, and no reconfig is emitted (also the whole file is rejected when ANY track is unsupported, so even the supported FLAC audio does not play). The golden encodes ffmpeg-codec-era behavior, not mpv semantics (nothing is unsupported in mpv), so this is a product decision, not a conformance repair: (a) reject unsupported streams silently as now and re-record the golden, (b) surface the stream but emit reconfig only on first decoded frame (never — same observable), or (c) play the supported sibling tracks and only skip the unsupported one (mpv-like partial playback — larger scope).
-- **Recommendation:** owner picks the contract; option (a) matches the current architecture, option (c) is a per-track rejection rework of the pilot. CI-health update (2026-12-16): the golden was re-recorded for current behavior — it could never encode the ffmpeg-era reconfigs again under ANY option since no ffv1 decoder will exist in scope, so the re-record preempts nothing; the gate is green at 34/34 locally with the design question still open here. What the choice actually decides: whether an unsupported video track kills the whole file (a, current) or the supported sibling tracks play (c). Effort is S for (a) and M for (c).
-- **Fix with:** none
-- **Effort:** M
-
 ### PLAY-80 · P3 · Terminal version output omits the maintainer footer
 
 - **Area:** Owned-tool CLI
