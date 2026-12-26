@@ -73,13 +73,17 @@ impl WaveFormatChunk {
                 let _extension_len = reader.read_u16()?;
                 reader.ignore_bytes(22)?;
             }
-            _ => return decode_error("wav: malformed fmt_pcm chunk"),
+            // There is nothing in an extension of another length that is needed.
+            _ => reader.ignore_bytes(u64::from(len) - 16)?,
         }
+
+        // The sample width is rounded up to whole bytes. The sample is in the upper bits.
+        let bits_per_sample = bits_per_sample.checked_next_multiple_of(8).unwrap_or(0);
 
         // Bits per sample for PCM is both the encoded sample width, and the actual sample width.
         // Strictly, this must either be 8 or 16 bits, but there is no reason why 24 and 32 bits
         // can't be supported. Since these files do exist, allow for 8/16/24/32-bit samples, but
-        // error if not a multiple of 8 or greater than 32-bits.
+        // error if greater than 32-bits.
         //
         // Select the appropriate codec using bits per sample. Samples are always interleaved and
         // little-endian encoded for the PCM format.
@@ -97,9 +101,9 @@ impl WaveFormatChunk {
 
         // Block align is redundant for this format, but ideally it should be set correctly. Log if
         // it's incorrect.
-        let expected_block_align = num_channels * (bits_per_sample / 8);
+        let expected_block_align = u32::from(num_channels) * u32::from(bits_per_sample / 8);
 
-        if block_align != expected_block_align {
+        if u32::from(block_align) != expected_block_align {
             info!("fmt_pcm expected block align of {}, got {}", expected_block_align, block_align);
         }
 
@@ -334,6 +338,8 @@ impl WaveFormatChunk {
                 // channel components.
                 map_amb_channel_count(num_channels)?
             }
+            // No mask is given.
+            _ if channel_mask == 0 => map_wave_channel_count(num_channels)?,
             _ => {
                 // For PCM audio, use the channel mask and number of channels to map to positioned
                 // channels.
@@ -717,7 +723,7 @@ fn map_wave_channel_count(count: u16) -> Result<Channels> {
     // There must be atleast one channel.
     (1..)
         .contains(&count)
-        .then(|| Position::from_count(u32::from(count)))
+        .then(|| Position::usual_for_count(u32::from(count)))
         .flatten()
         .map(Channels::Positioned)
         .ok_or(Error::DecodeError("riff: invalid channel count"))
@@ -734,6 +740,16 @@ fn test_map_wave_channel_count() {
     for i in 27..u16::MAX {
         assert!(map_wave_channel_count(i).is_err());
     }
+
+    for i in 1..27 {
+        assert_eq!(map_wave_channel_count(i).unwrap().count(), usize::from(i));
+    }
+
+    let quad = Position::FRONT_LEFT
+        | Position::FRONT_RIGHT
+        | Position::REAR_LEFT
+        | Position::REAR_RIGHT;
+    assert_eq!(map_wave_channel_count(4).unwrap(), Channels::Positioned(quad));
 }
 
 /// Map a channel count to a set of Ambisonic B-format components.

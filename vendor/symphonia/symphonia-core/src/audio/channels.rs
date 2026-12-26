@@ -119,6 +119,23 @@ impl Position {
         1u64.checked_shl(count).and_then(|shifted| Position::from_bits(shifted - 1))
     }
 
+    /// The positions that `count` channels usually have when a file doesn't say. They are in the
+    /// order of the mask.
+    pub fn usual_for_count(count: u32) -> Option<Position> {
+        let front = Position::FRONT_LEFT | Position::FRONT_RIGHT;
+        let centre = Position::FRONT_CENTER | Position::LFE1;
+        let rear = Position::REAR_LEFT | Position::REAR_RIGHT;
+        let side = Position::SIDE_LEFT | Position::SIDE_RIGHT;
+
+        match count {
+            4 => Some(front | rear),
+            5 => Some(front | Position::FRONT_CENTER | rear),
+            7 => Some(front | centre | Position::REAR_CENTER | side),
+            8 => Some(front | centre | rear | side),
+            _ => Position::from_count(count),
+        }
+    }
+
     /// Try to convert a WAVE channel count into a position mask.
     ///
     /// Only the first 18 bits can be set in a valid WAVE channel bitmask. Therefore, the maximum
