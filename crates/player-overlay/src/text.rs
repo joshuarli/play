@@ -38,7 +38,7 @@ pub struct TextBlock {
     pub style: TextStyle,
     /// Width in output pixels to wrap lines at.
     pub max_width: Option<f64>,
-    /// Horizontal alignment of each line within the block.
+    /// Horizontal alignment of each line within the block. `Start` and `End` follow the direction of its paragraph.
     pub align: Align,
 }
 
@@ -70,20 +70,21 @@ pub struct Line {
     /// Byte range of the source text on this line.
     pub range: std::ops::Range<usize>,
     pub width: f64,
+    /// Distance of the baseline from the top of the first line, in pixels.
+    pub baseline: f64,
     pub runs: Vec<GlyphRun>,
 }
 
 /// Shaped and rasterized text. The canvas includes the outline and a
-/// margin of `inset` pixels on every side for outlines and glyph overhang;
-/// `ascent` is the first baseline's distance from the canvas top.
+/// margin of `inset` pixels on every side for outlines and glyph overhang.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextLayout {
     pub canvas: Arc<Canvas>,
     pub inset: f64,
-    pub ascent: f64,
     /// Widest line's advance, without the inset.
     pub text_width: f64,
-    pub line_height: f64,
+    /// Height of all lines, without the inset.
+    pub text_height: f64,
     pub lines: Vec<Line>,
     /// Glyphs no installed font could supply.
     pub missing_glyphs: usize,
@@ -99,13 +100,34 @@ impl TextLayout {
     }
 }
 
+/// How far a line starts from the left edge of its block, which has `room` pixels to spare beside the line.
+fn line_offset(paragraph: &str, align: Align, room: f64) -> f64 {
+    let runs_left = unicode_bidi::get_base_direction(paragraph) == unicode_bidi::Direction::Rtl;
+    match align {
+        Align::Center => room / 2.0,
+        Align::Start if runs_left => room,
+        Align::End if !runs_left => room,
+        Align::Start | Align::End => 0.0,
+    }
+}
+
+/// Places the baseline of each line and returns the height of all. `reach` is how far the fonts of each line go above
+/// and below its baseline, so only a line with a tall font takes more room.
+fn stack_lines(lines: &mut [Line], reach: &[(f64, f64)], line_gap: f64) -> f64 {
+    let mut top = 0.0;
+    for (line, (above, below)) in lines.iter_mut().zip(reach) {
+        line.baseline = top + above.ceil();
+        top += (above + below + line_gap.max(0.0)).ceil();
+    }
+    top
+}
+
 /// What a backend hands back before outlining.
 pub(crate) struct Rendered {
     pub canvas: Canvas,
     pub inset: f64,
-    pub ascent: f64,
     pub text_width: f64,
-    pub line_height: f64,
+    pub text_height: f64,
     pub lines: Vec<Line>,
     pub missing_glyphs: usize,
 }
@@ -167,9 +189,8 @@ impl TextEngine {
         let layout = Arc::new(TextLayout {
             canvas: Arc::new(rendered.canvas),
             inset: rendered.inset,
-            ascent: rendered.ascent,
             text_width: rendered.text_width,
-            line_height: rendered.line_height,
+            text_height: rendered.text_height,
             lines: rendered.lines,
             missing_glyphs: rendered.missing_glyphs,
         });
@@ -260,6 +281,14 @@ mod tests {
         assert_eq!(&out.rgba[rim..rim + 4], &[0, 0, 0, 128]);
         let far = 0;
         assert_eq!(out.rgba[far + 3], 0);
+    }
+
+    #[test]
+    fn a_line_starts_where_its_paragraph_is_read_from() {
+        for (paragraph, start, end) in [("abc שלום", 0.0, 10.0), ("שלום abc", 10.0, 0.0), ("1. مرحبا", 10.0, 0.0), ("12:30", 0.0, 10.0)] {
+            let at = [Align::Start, Align::Center, Align::End].map(|align| line_offset(paragraph, align, 10.0));
+            assert_eq!(at, [start, 5.0, end], "{paragraph}");
+        }
     }
 
     #[test]

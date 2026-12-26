@@ -162,9 +162,8 @@ fn resolve<'a>(item: &'a Item, scale: f64, text: &mut TextEngine) -> Result<(Pai
         }
         Item::Text { origin, anchor, block, clip } => {
             let layout = text.layout(&block.scaled(scale))?;
-            let lines = layout.line_height * layout.lines.len() as f64;
             let left = origin.x * scale + anchor.x.offset(layout.text_width) - layout.inset;
-            let top = origin.y * scale + anchor.y.offset(lines) - layout.inset;
+            let top = origin.y * scale + anchor.y.offset(layout.text_height) - layout.inset;
             let (left, top) = (left.round() as i64, top.round() as i64);
             let bounds = Rect::new(left as f64, top as f64, layout.width(), layout.height());
             (Paint::Bitmap { left, top, image: layout.canvas.clone(), opacity: 1.0 }, bounds, *clip)

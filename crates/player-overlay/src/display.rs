@@ -64,6 +64,7 @@ impl Color {
     }
 }
 
+/// In text, `Start` is where reading starts: the right edge for a paragraph that runs right to left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Start,
