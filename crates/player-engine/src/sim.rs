@@ -1102,6 +1102,17 @@ mod tests {
     }
 
     #[test]
+    fn the_last_picture_shows_when_the_video_ends_before_the_audio() {
+        let mut demux = FakeDemux::av(4.0, 25.0, 0.04);
+        demux.script.retain(|packet| packet.kind == StreamKind::Audio || packet.pts < Some(1.0));
+        let mut h = Harness::with_video_delay(demux, 5);
+        h.run(500, DT, &[]);
+        assert_eq!(h.sim.state(), State::Ended);
+        h.assert_accounting();
+        assert_eq!(shown_after(&h, 0).last(), Some(&0.96), "{:?}", h.stats());
+    }
+
+    #[test]
     fn seek_while_paused_stays_paused() {
         let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);
         h.run(

@@ -1017,6 +1017,7 @@ where
     }
 
     fn present_due(&mut self, now: f64) {
+        let draining = *self.machine.state() == State::Draining;
         let position = self.clock.position(now);
         while let Some(frame) = self.pending_frames.pop_front() {
             match judge_frame(frame.pts, position) {
@@ -1024,13 +1025,14 @@ where
                     self.pending_frames.push_front(frame);
                     break;
                 }
-                FrameVerdict::Present => {
+                // The last picture stays on screen after the end, so it shows even when it arrives late.
+                FrameVerdict::DropLate if !(draining && self.pending_frames.is_empty()) => self.drop_late(frame),
+                FrameVerdict::Present | FrameVerdict::DropLate => {
                     if let Err(message) = self.present_frame(frame) {
                         self.fail(message);
                         return;
                     }
                 }
-                FrameVerdict::DropLate => self.drop_late(frame),
             }
         }
     }

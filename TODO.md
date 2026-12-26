@@ -305,15 +305,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** S
 
-### PLAY-82 · P3 · The last picture is dropped when it arrives late at the end
-
-- **Area:** Playback
-- **Where:** `crates/player-engine/src/sched.rs` (`present_due`).
-- **Problem:** A video decoder gives up its last frames only when the whole file ends. When the audio runs more than 0.1 s longer than the video, or a playing seek goes past the last frame, those frames are late and all are dropped, so the screen stays on an earlier picture. Found by a random search over the scheduler simulation.
-- **Recommendation:** While draining, show the newest frame even when it is late.
-- **Fix with:** none
-- **Effort:** S
-
 ### PLAY-87 · P3 · Seeks and pauses move the clock away from the audio
 
 - **Area:** Playback
