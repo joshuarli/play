@@ -2254,12 +2254,33 @@ mod tests {
         }
     }
 
+    fn read_all(session: &mut MediaSession) -> Vec<(usize, Option<i64>, Vec<u8>)> {
+        let packets = std::iter::from_fn(|| session.read_packet().ok());
+        packets.map(|packet| (packet.stream_index, packet.pts_ticks, packet.data)).collect()
+    }
+
+    /// The second file is the first one cut off before its index, as an interrupted recording is.
+    #[test]
+    fn avi_without_an_index_seeks_like_one_with_it() {
+        let mut counts = Vec::new();
+        for target in [0.3, 0.8, 1.3, 1.8, 9.0] {
+            let [with, without] = ["mpeg4.avi", "mpeg4-no-index.avi"].map(|name| {
+                let mut session = open(name);
+                session.read_packet().expect("a packet");
+                session.seek_seconds(target).expect("seeks");
+                read_all(&mut session)
+            });
+            assert!(with == without, "after a seek to {target} s");
+            counts.push(with.len());
+        }
+        // Four keyframes, and past the end it is the last one again.
+        assert!(counts.is_sorted_by(|a, b| a >= b) && counts[3] > 0, "{counts:?}");
+        counts.dedup();
+        assert_eq!(counts.len(), 4, "{counts:?}");
+    }
+
     #[test]
     fn avi_packets_keep_their_times_after_a_seek() {
-        let read_all = |session: &mut MediaSession| -> Vec<(usize, Option<i64>, Vec<u8>)> {
-            let packets = std::iter::from_fn(|| session.read_packet().ok());
-            packets.map(|packet| (packet.stream_index, packet.pts_ticks, packet.data)).collect()
-        };
         for name in ["mpeg4.avi", "sound-first.avi"] {
             let straight = read_all(&mut open(name));
             for target in [0.3, 0.8, 1.3, 1.8] {
@@ -2275,10 +2296,6 @@ mod tests {
     #[test]
     fn mkv_packets_keep_their_times_after_a_seek() {
         for name in ["hevc.mkv", "vp9.webm"] {
-            let read_all = |session: &mut MediaSession| -> Vec<(usize, Option<i64>, Vec<u8>)> {
-                let packets = std::iter::from_fn(|| session.read_packet().ok());
-                packets.map(|packet| (packet.stream_index, packet.pts_ticks, packet.data)).collect()
-            };
             let straight = read_all(&mut open(name));
             for target in [0.5, 1.5, 1.9] {
                 let mut session = open(name);

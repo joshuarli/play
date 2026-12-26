@@ -276,15 +276,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** S
 
-### PLAY-107 · P3 · A seek in an AVI file without an index does nothing
-
-- **Area:** Playback
-- **Where:** `vendor/oxideav-avi/src/demuxer.rs` (`seek_to_ticks`), `crates/player-engine/src/backend.rs` (`EngineDemux::seek`).
-- **Problem:** Without an `idx1` table or OpenDML indexes the reader refuses every seek, and the engine ignores the error. A seek back goes on from the old position, and a seek forward decodes everything in between. Recordings that were cut off have no index. Shown with the reader alone, not yet in the player.
-- **Recommendation:** Walk the chunk headers once and build the entries that `idx1` would have. The headers don't mark keyframes, so for MPEG-4, H.264 and similar video look at the start of each frame.
-- **Fix with:** none
-- **Effort:** M
-
 ## P4
 
 ### PLAY-67 · P4 · Small dead-code and safety leftovers from the application and harness pass

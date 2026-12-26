@@ -468,6 +468,21 @@
         "mpeg4"
       ]
     },
+    "mpeg4-no-index": {
+      "audio": [
+        "mp3"
+      ],
+      "channels": [
+        2
+      ],
+      "duration": 2,
+      "path": "mpeg4-no-index.avi",
+      "role": "engine",
+      "subtitle": [],
+      "video": [
+        "mpeg4"
+      ]
+    },
     "multiaudio": {
       "audio": [
         "aac",

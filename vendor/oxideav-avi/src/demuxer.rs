@@ -62,6 +62,7 @@ use oxideav_core::{
 };
 use oxideav_core::{Demuxer, ReadSeek};
 
+use crate::keyframe;
 use crate::riff::{AVI_FORM, LIST, RIFF, read_chunk_header, read_form_type, skip_chunk, skip_pad};
 use crate::stream_format::{
     ChannelLayout, ChannelMask, Guid, WAVE_FORMAT_EXTENSIBLE, parse_bitmap_info_header,
@@ -6170,7 +6171,8 @@ pub struct AviDemuxer {
     per_stream_counter: Vec<u64>,
     metadata: Vec<(String, String)>,
     duration_micros: i64,
-    /// Optional idx1-derived seek table (empty = not available).
+    /// Optional idx1-derived seek table (empty = not available). In a
+    /// file without any index, the first seek fills it from the chunks.
     idx_table: Vec<IdxEntry>,
     /// `rec ` LIST entries recorded in idx1, in file order (round-285).
     ///
@@ -6850,8 +6852,8 @@ pub struct AviDemuxer {
     keyframe_per_stream: Vec<Vec<bool>>,
     /// Lazily-built per-stream seek acceleration tables (round-415
     /// perf). `None` until the first `seek_to` call; the source
-    /// tables (`idx_table`, `std_indexes`) are immutable after
-    /// `open()` so the cache never invalidates. See [`SeekCache`].
+    /// tables (`idx_table`, `std_indexes`) don't change after that,
+    /// so the cache never invalidates. See [`SeekCache`].
     seek_cache: Option<SeekCache>,
 }
 
@@ -8518,6 +8520,74 @@ impl AviDemuxer {
             .map_or(0, i64::from)
     }
 
+    /// The entries `idx1` would have, from the chunk headers and the start
+    /// of each video frame. Visits the chunks that `next_packet` visits
+    /// and stops where it stops. Leaves the input anywhere.
+    fn index_from_chunks(&mut self) -> Result<Vec<IdxEntry>> {
+        let mut entries: Vec<IdxEntry> = Vec::new();
+        let mut counters = vec![0i64; self.streams.len()];
+        let mut has_frame = vec![false; self.streams.len()];
+        for segment in 0..self.movi_segments.len() {
+            let (mut offset, end) = self.movi_segments[segment];
+            // Each step moves on by a header at least.
+            while offset < end {
+                self.input.seek(SeekFrom::Start(offset))?;
+                let Some(hdr) = read_chunk_header_lenient(&mut *self.input)? else {
+                    return Ok(entries);
+                };
+                if hdr.id == LIST {
+                    // Go on inside it, after the form type.
+                    offset += 12;
+                    continue;
+                }
+                let body = offset + 8;
+                let mut size = hdr.size;
+                if body + u64::from(size) > end {
+                    // Only the file's last chunk can be cut short.
+                    let left = end.saturating_sub(body);
+                    if segment + 1 < self.movi_segments.len() || left == 0 {
+                        return Ok(entries);
+                    }
+                    size = left as u32; // `left < size`
+                }
+                if let Some(stream) = parse_stream_index(&hdr.id)
+                    && let Some(&suffix) = self.packet_chunk_suffix.get(stream as usize)
+                    && is_packet_chunk_suffix([hdr.id[2], hdr.id[3]], Some(suffix))
+                {
+                    let s = stream as usize;
+                    let is_key = size > 0 && self.starts_with_keyframe(s, size, has_frame[s])?;
+                    has_frame[s] |= size > 0;
+                    entries.push(IdxEntry {
+                        stream,
+                        flags: if is_key { AVIIF_KEYFRAME } else { 0 },
+                        offset,
+                        size,
+                        data: true,
+                        pts: counters[s],
+                    });
+                    let bump = time_delta_with_divisor(self.chunk_divisors[s], size as usize);
+                    counters[s] = counters[s].saturating_add(bump as i64);
+                }
+                offset = body + u64::from(size) + u64::from(size & 1);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Whether decoding can start at the chunk of `size` bytes whose body
+    /// is next in the input. If a video frame doesn't tell, only the
+    /// stream's first one counts: a seek is slower then, but not broken.
+    fn starts_with_keyframe(&mut self, s: usize, size: u32, has_frame: bool) -> Result<bool> {
+        let params = &self.streams[s].params;
+        if params.media_type != MediaType::Video {
+            return Ok(true);
+        }
+        let mut head = [0; keyframe::HEAD_BYTES];
+        let len = keyframe::HEAD_BYTES.min(size as usize);
+        let len = read_up_to(&mut *self.input, &mut head[..len])?;
+        Ok(keyframe::is_keyframe(params.codec_id.as_str(), &head[..len]).unwrap_or(!has_frame))
+    }
+
     /// [`Demuxer::seek_to`] in ticks counted from the stream's first
     /// sample (no `dwStart` offset).
     fn seek_to_ticks(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
@@ -8543,9 +8613,12 @@ impl AviDemuxer {
             if !self.std_indexes.is_empty() {
                 return self.seek_via_std_indexes(stream_index, pts);
             }
-            return Err(Error::unsupported(
-                "AVI: seek requires idx1 or OpenDML ix## standard indexes",
-            ));
+            // No index at all, as in a recording that was cut off. If the
+            // seek fails, reading goes on where it was.
+            let position = self.input.stream_position()?;
+            let table = self.index_from_chunks();
+            self.input.seek(SeekFrom::Start(position))?;
+            self.idx_table = table?;
         }
 
         // Find the last keyframe entry for `stream_index` with

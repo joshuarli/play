@@ -232,6 +232,13 @@ data = source.read_bytes()
 target.write_bytes(data[:max(4096, len(data) // 20)])
 PY
 
+python3 - "$FIXTURES/mpeg4.avi" "$FIXTURES/mpeg4-no-index.avi" <<'PY'
+import pathlib, sys
+source, target = map(pathlib.Path, sys.argv[1:])
+data = source.read_bytes()
+target.write_bytes(data[:data.rindex(b"idx1")])
+PY
+
 python3 - "$FIXTURES/hevc.mkv" "$FIXTURES/corrupt.mkv" <<'PY'
 import pathlib, sys
 source, target = map(pathlib.Path, sys.argv[1:])
@@ -338,6 +345,8 @@ entries = {
                              "channels": [2]},
     "sound-first-avi": {"path": "sound-first.avi", "role": "engine", "duration": 2,
                         "video": ["mpeg4"], "audio": ["mp3"], "subtitle": [], "channels": [2]},
+    "mpeg4-no-index": {"path": "mpeg4-no-index.avi", "role": "engine", "duration": 2,
+                       "video": ["mpeg4"], "audio": ["mp3"], "subtitle": [], "channels": [2]},
     "truncated": {"path": "truncated.mp4", "role": "failure", "kind": "truncated"},
     "corrupt": {"path": "corrupt.mkv", "role": "failure", "kind": "corrupt"},
     "unsupported": {"path": "unsupported-ffv1.mkv", "role": "failure",

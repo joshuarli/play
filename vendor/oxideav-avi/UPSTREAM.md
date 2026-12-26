@@ -8,5 +8,6 @@ Vendored as plain source for the RUST-2c AVI demux pilot. Local modifications af
 - `src/lib.rs`: muxer module and registration removed.
 - `Cargo.toml`: `oxideav-core` is a path dependency on `../oxideav-core`; dev-dependencies and bench target removed.
 - `src/demuxer.rs`: after a seek, each stream's timestamps go on from its first chunk after the landing point. They went on from the one before, so every packet of the other streams was a chunk early.
+- `src/demuxer.rs`, `src/keyframe.rs`: a seek in a file without any index builds one from the chunk headers and the start of each video frame, instead of failing.
 
 `git log -- vendor/oxideav-avi` lists every local change.
