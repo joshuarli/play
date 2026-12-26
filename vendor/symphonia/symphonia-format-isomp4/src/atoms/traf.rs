@@ -26,7 +26,7 @@ impl Atom for TrafAtom {
         let mut tfhd = None;
         let mut truns = Vec::new();
 
-        let mut total_sample_count = 0;
+        let mut total_sample_count = 0u32;
 
         while let Some(header) = it.next_header()? {
             match header.atom_type {
@@ -37,7 +37,10 @@ impl Atom for TrafAtom {
                     let trun = it.read_atom::<TrunAtom>()?;
 
                     // Increment the total sample count.
-                    total_sample_count += trun.sample_count;
+                    total_sample_count = match total_sample_count.checked_add(trun.sample_count) {
+                        Some(count) => count,
+                        None => return decode_error("isomp4 (traf): sample count overflow"),
+                    };
 
                     truns.push(trun);
                 }

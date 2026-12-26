@@ -2170,6 +2170,29 @@ mod tests {
         }
     }
 
+    /// Each of these files once ended the player.
+    #[test]
+    fn damaged_mp4_numbers_are_an_error_not_a_stop() {
+        let path = |name: &str| format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let read_all = |name: &str| -> Result<usize, MediaError> {
+            let mut session = MediaSession::open(&path(name))?;
+            let mut packets = 0;
+            loop {
+                match session.read_packet() {
+                    Ok(_) => packets += 1,
+                    Err(MediaError::Eof) => return Ok(packets),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let offset = read_all("damaged-run-offset.mp4");
+        assert!(matches!(offset, Err(MediaError::Format(_))), "{offset:?}");
+        let entry = read_all("damaged-lpcm-entry.mov");
+        assert!(entry.is_err(), "{entry:?}");
+        // The flags in this file are unusual, but its frames are sound.
+        assert_eq!(read_all("odd-sample-flags.mp4").expect("reads to the end"), 3);
+    }
+
     #[test]
     fn exposes_track_metadata() {
         let session = open("audio-cover.flac");

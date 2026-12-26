@@ -813,6 +813,11 @@ impl<R: ReadAtom> AtomIterator<R> {
     where
         R: MediaSource,
     {
+        // No stream is this long. The reader cannot handle such a distance.
+        if pos >= i64::MAX as u64 {
+            return Err(AtomError::SeekOutOfRange);
+        }
+
         // Attempt a seek within the cache first.
         if self.reader.seek_buffered(pos) != pos {
             if self.reader.is_seekable() {
