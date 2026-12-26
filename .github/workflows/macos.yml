@@ -137,6 +137,7 @@ jobs:
           open(sys.argv[1], "wb").write(header + data)
           PY
           "$player" --no-config --vo=null --ao=null "$smoke/tone.wav"
+          PLAYER_BIN="$player" tests/run.sh damage
 
       - uses: actions/upload-artifact@v7.0.2
         with:

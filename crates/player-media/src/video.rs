@@ -752,6 +752,23 @@ struct VtState {
     seq: u64,
 }
 
+#[cfg(target_os = "macos")]
+impl VtState {
+    /// Lets go of the pictures that wait for their turn.
+    fn drop_waiting(&mut self) {
+        for output in std::mem::take(&mut self.reorder).into_values() {
+            crate::vt::release_buffer(output.buffer);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for VtState {
+    fn drop(&mut self) {
+        self.drop_waiting();
+    }
+}
+
 enum Decoder {
     None,
     #[cfg(any(feature = "test-oracle", target_os = "linux"))]
@@ -1825,7 +1842,6 @@ impl VideoSession {
     }
 
     #[cfg(target_os = "macos")]
-    #[cfg(target_os = "macos")]
     fn vt_pull(&mut self) -> Result<(), String> {
         let time_base = self.time_base;
         loop {
@@ -2060,9 +2076,10 @@ impl VideoSession {
                 decoder.drain()?;
                 state.drained = true;
             }
-            self.vt_pull()?;
+            // A picture that failed doesn't take those from before it along.
+            let pulled = self.vt_pull();
             self.vt_emit_ready(true)?;
-            return Ok(());
+            return pulled;
         }
         if matches!(self.decoder, Decoder::Hevc(_)) {
             let taken = {
@@ -2157,7 +2174,7 @@ impl VideoSession {
                 Ok(fresh) => {
                     if let Decoder::Vt(state) = &mut self.decoder {
                         state.decoder = Some(fresh);
-                        state.reorder.clear();
+                        state.drop_waiting();
                         state.ready.clear();
                         state.drained = false;
                         state.seq = 0;

@@ -77,6 +77,13 @@ ffmpeg "${chirp[@]}" -c:v libx264 -crf 35 -c:a libmp3lame -cluster_time_limit 50
 ffmpeg "${chirp[@]}" -c:v mpeg4 -bf 2 -q:v 20 -c:a libmp3lame chirp.avi
 ```
 
+`damaged-picture.mp4` has a picture that others need, at 2.56 s, overwritten with ones:
+
+```sh
+ffmpeg -fflags +bitexact -f lavfi -i testsrc2=size=320x240:rate=25:duration=4 -c:v libx264 -preset slow -crf 45 -g 25 -bf 3 -pix_fmt yuv420p -flags:v +bitexact damaged-picture.mp4
+head -c 553 /dev/zero | tr '\0' '\377' | dd of=damaged-picture.mp4 bs=1 seek=19983 conv=notrunc
+```
+
 `joined.mp3` is three MP3 files with their own rates and channels, one after the other, as `cat` joins them:
 
 ```sh
