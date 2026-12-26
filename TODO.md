@@ -161,15 +161,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** security
 - **Effort:** S
 
-### PLAY-58 · P3 · File names with control characters reach the terminal unsanitized
-
-- **Area:** Security
-- **Where:** `crates/player-app/src/app.rs:322`, `crates/player-app/src/app.rs:374`, `crates/player-app/src/app.rs:437`, `crates/player-app/src/app.rs:1873`.
-- **Problem:** println!("Playing: {}", entry.path) and the open-failure message print the path raw. Reproduced: cp t.flac $'x\e[31mevil\e]0;pw\a.flac' then build/mpv --no-config --vo=null --ao=null that file | cat -v shows 'Playing: x^[[31mevil^[]0;pw^G.flac', and a missing $'nofile\e[2Jx.mp3' prints '^[[2J' in 'failed to open'. A directory argument or an m3u entry can name such a file, so a downloaded folder or playlist can inject cursor, clear and title sequences. The TUI is safe (Canvas::put maps controls to spaces; tested) and container title, artist and stream-title tags carrying ESC were not printed by the plain player in my probes (chapter titles were not probed).
-- **Recommendation:** Escape or replace C0, C1 and DEL characters in every path or tag string the plain player writes (one helper next to expand_message), keeping the file path itself untouched for opening. Test the Playing line, the failed-to-open line and ${filename}.
-- **Fix with:** security
-- **Effort:** S
-
 ### PLAY-59 · P3 · parse_srt timestamp arithmetic is unchecked: dev builds kill the scheduler, release builds wrap
 
 - **Area:** Resource bounds

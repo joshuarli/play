@@ -1202,6 +1202,25 @@ def gate_cli(results, args):
 
     last = fixture_path(fixture_entry("audio-mono"))
     TMP.mkdir(parents=True, exist_ok=True)
+    hostile = TMP / f"x\x1b[31m\x1b]0;pw\x07-{os.getpid()}.wav"
+    escaped = hostile.name.replace("\x1b", "\\u{1b}").replace("\x07", "\\u{7}")
+    shutil.copy(fixture_path(fixture_entry("audio-wav")), hostile)
+    try:
+        proc = run(["--vo=null", "--ao=null", "--frames=1", "--term-playing-msg=name=${filename}", str(hostile)])
+        output = proc.stdout + proc.stderr
+        results.check("cli: control characters in a file name are escaped",
+                      proc.returncode == 0 and f"Playing: {hostile.parent / escaped}" in output
+                      and f"name={escaped}" in output and "\x1b" not in output and "\x07" not in output,
+                      f"exit {proc.returncode}: {output!r}")
+    finally:
+        hostile.unlink(missing_ok=True)
+    proc = run(["--vo=null", "--ao=null", str(hostile)])
+    output = proc.stdout + proc.stderr
+    results.check("cli: control characters in a missing file's name are escaped",
+                  proc.returncode != 0 and f"failed to open {hostile.parent / escaped}" in output
+                  and "\x1b" not in output and "\x07" not in output,
+                  f"exit {proc.returncode}: {output!r}")
+
     list_path = TMP / f"startup-{os.getpid()}.m3u"
     list_path.write_text(f"{second}\n")
     try:
