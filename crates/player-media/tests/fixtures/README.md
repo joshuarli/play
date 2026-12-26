@@ -30,4 +30,16 @@ ffmpeg -bitexact -f lavfi -i 'anullsrc=r=8000:cl=mono' -t 0.004 -c:a pcm_s16be s
 - `odd-sample-flags.mp4`: the flags of the first sample in `trun`, at byte 832, are `02000004`. The file is valid.
 - `damaged-lpcm-entry.mov`: the sample entry `twos` of `sound.mov`, at byte 569, is renamed `lpcm`. This version of the entry then no longer says how a sample is stored.
 
+Three more start as two seconds of picture and silence, with a keyframe each second:
+
+```sh
+set -- -bitexact -f lavfi -i 'color=size=16x16:rate=4:duration=2' -f lavfi -i 'anullsrc=r=8000:cl=mono' -t 2 -c:v libx264 -preset ultrafast -g 4 -pix_fmt yuv420p -x264-params no-info=1 -c:a aac -fflags +bitexact
+ffmpeg "$@" clip.mp4
+ffmpeg "$@" -movflags empty_moov+default_base_moof+frag_keyframe fragments.mp4
+```
+
+- `empty-track.mp4`: the entry counts in `stts`, `stsc`, `stsz` and `stco` of the sound in `clip.mp4`, at bytes 2007, 2039, 2083 and 2167, are 0. The file is valid, and its sound track has no samples.
+- `short-chunk-list.mp4`: the entry count in `stco` of the picture in `clip.mp4`, at byte 1544, is 4 instead of 8.
+- `damaged-fragment.mp4`: `mfhd` of the last fragment in `fragments.mp4`, at byte 2170, is renamed `free`.
+
 `late-packed-audio.mkv` is silent MP3 that starts at 0.040 s and has four packets in each block, as mkvmerge packs sound. `late-packed-audio.py` in this directory writes it. `late-packed-audio-no-index.mkv` is the same without the index, written with `--no-index`.

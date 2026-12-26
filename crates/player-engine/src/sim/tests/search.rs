@@ -40,6 +40,8 @@ struct Session {
     cues: Vec<(usize, f64, f64)>,
     /// Commands by tick. Those of one tick run in one step, as in the worker.
     acts: Vec<(usize, Act)>,
+    /// Which seeks of the demuxer fail, over and over.
+    failing_seeks: &'static [bool],
 }
 
 struct Random(u64);
@@ -122,12 +124,22 @@ impl Session {
             subs: random.below(3),
             acts,
             cues,
+            failing_seeks: &[],
         }
+    }
+
+    /// The same session with a demuxer that can't always seek. Without subtitles, because a track that is chosen
+    /// then can miss its cues.
+    fn with_failing_seeks(mut self, seed: u64) -> Self {
+        self.failing_seeks = Random(!seed).pick(&[&[true][..], &[true, false], &[false, false, true]]);
+        self.subs = 0;
+        self
     }
 
     fn demux(&self) -> FakeDemux {
         let mut demux = FakeDemux::build(self.duration, self.fps, self.audio, self.audio_streams, false, false)
-            .with_keyframes(self.keyframes);
+            .with_keyframes(self.keyframes)
+            .with_failing_seeks(self.failing_seeks);
         if self.reorder {
             // Each keyframe stays first in its group. The frames after it swap in pairs.
             let video: Vec<usize> =
@@ -247,7 +259,7 @@ fn check(session: &Session) -> Result<(), String> {
             resume_at = None;
             batch.push((0, Act::Pause(false), 0.0));
         }
-        let (mut restarts, mut target) = (0, None);
+        let (mut restarts, mut target, mut exact) = (0, None, 0.0);
         for (_, act, landing) in &batch {
             match *act {
                 Act::Pause(paused) => h.sim.send(Command::Pause(paused)),
@@ -255,6 +267,7 @@ fn check(session: &Session) -> Result<(), String> {
                     generation += 1;
                     restarts += 1;
                     target = Some(*landing);
+                    exact = to;
                     h.sim.send(Command::Seek(to, precision, generation));
                 }
                 Act::Speed(speed) => {
@@ -277,6 +290,7 @@ fn check(session: &Session) -> Result<(), String> {
         let delivered_before = h.sim.video_output().delivered.len();
         let pushed_before = h.sim.audio_output().log.len();
         let (next_frame, flushes) = (h.storage.borrow().next_id, h.storage.borrow().flushes);
+        let failed_before = h.sim.demux().failed_seeks;
 
         h.sim.audio_output_mut().consume(wait);
         h.sim.step(h.now);
@@ -296,10 +310,25 @@ fn check(session: &Session) -> Result<(), String> {
             return fail("seeks completed out of order");
         }
         completed = stats.seek_completed_generation;
+        if h.sim.demux().failed_seeks > failed_before && target.is_some() {
+            // Playback goes on where it was, or reads on to the exact target.
+            target = (stats.seeks_failed == before.seeks_failed).then_some(exact);
+            if target.is_none() && restarts == 1 && batch.len() == 1 {
+                // Only a clock that follows the sound still lacks the last wait.
+                let moved = position - position_before;
+                if h.storage.borrow().flushes > flushes || !(-0.001..=wait * h.sim.speed() + 0.02).contains(&moved) {
+                    return fail(&format!("a failed seek moved playback from {position_before:.4}"));
+                }
+                if matches!(state, State::Paused { .. } | State::Ended) && completed != generation {
+                    return fail("a failed seek did not complete");
+                }
+            }
+        }
         let sought = target.filter(|_| restarts == 1);
-        if h.storage.borrow().flushes > flushes {
+        let reads_on = target.is_some() && h.sim.demux().failed_seeks > failed_before;
+        if h.storage.borrow().flushes > flushes || reads_on {
             let from = target.unwrap_or(position_before.min(position));
-            shown = Shown { from_delivery: delivered_before, from_frame: next_frame, from_pts: newest_at(from).unwrap_or(from) };
+            shown = Shown { from_delivery: delivered_before, from_frame: if reads_on { 0 } else { next_frame }, from_pts: newest_at(from).unwrap_or(from) };
             joined = restarts > 1;
             if joined {
                 // The restarts before the last one may show a picture of their own.
@@ -323,7 +352,9 @@ fn check(session: &Session) -> Result<(), String> {
             && !frames.is_empty()
         {
             let want = newest_at(target).or(frames.first().copied());
-            let got = h.sim.video_output().delivered[delivered_before..].last().map(|(pts, _)| *pts);
+            // If it reads on, the right picture can be on screen already.
+            let from = if reads_on { 0 } else { delivered_before };
+            let got = h.sim.video_output().delivered[from..].last().map(|(pts, _)| *pts);
             if got != want {
                 return fail(&format!("a paused seek to {target} showed {got:?}, not {want:?}"));
             }
@@ -354,10 +385,10 @@ fn check(session: &Session) -> Result<(), String> {
                 return fail(&format!("audio pushed for {start:.4} ends at {end:.4}"));
             }
         }
+        if state == State::Ended && completed != generation {
+            return fail("a seek never completed");
+        }
         if state == State::Ended && resume_at.is_none() {
-            if completed != generation && stats.commands_ignored == before.commands_ignored {
-                return fail("a seek never completed");
-            }
             let last = h.sim.video_output().delivered.last().map(|(pts, _)| *pts);
             if shown.from_pts <= frames.last().copied().unwrap_or(f64::NEG_INFINITY)
                 && !joined
@@ -382,6 +413,16 @@ fn check(session: &Session) -> Result<(), String> {
         // Real steps take time, so time moves even when no wait is asked for.
         wait = wakeup.max(if wakeup == 0.0 { 0.00005 } else { 0.0005 }).min(until_act);
         h.now += wait;
+    }
+}
+
+#[test]
+fn random_sessions_keep_the_rules_when_seeks_fail() {
+    for seed in SEEDS {
+        let session = Session::new(seed).with_failing_seeks(seed);
+        if let Err(broken) = check(&session) {
+            panic!("seed {seed}: {broken}\n{session:#?}");
+        }
     }
 }
 

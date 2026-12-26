@@ -36,6 +36,7 @@ const ISOMP4_FORMAT_INFO: FormatInfo = FormatInfo {
     long_name: "ISO Base Media File Format",
 };
 
+#[derive(Clone)]
 pub struct TrackState {
     /// The track number.
     track_num: usize,
@@ -567,6 +568,20 @@ impl<'s> IsoMp4Reader<'s> {
             return Ok(false);
         }
 
+        // The inner reader of the atom iterator has been used/seeked around to read packets, so
+        // resync the reader and iterator by seeking to the end of the current pending atom. Under
+        // regular circumstances, no actual expensive seek operation is performed since the reader
+        // should be at the end of the last iterated atom if we are trying to read another.
+        match self.iter.seek_atom_end() {
+            Ok(_) | Err(AtomError::NoPendingAtom) => (),
+            // An atom of unknown size goes on to the end of the stream.
+            Err(AtomError::UnknownAtomSize) => {
+                self.iter.finish();
+                return Ok(false);
+            }
+            Err(_) => return decode_error("sync lost"),
+        };
+
         // Continue iterating over atoms until a segment (a moof + mdat atom pair) is found. All
         // other atoms will be ignored.
         loop {
@@ -624,6 +639,66 @@ impl<'s> IsoMp4Reader<'s> {
         Ok(false)
     }
 
+    fn seek_tracks(&mut self, to: SeekTo) -> Result<SeekedTo> {
+        if self.tracks.is_empty() {
+            return seek_error(SeekErrorKind::Unseekable);
+        }
+
+        match to {
+            SeekTo::Timestamp { ts, track_id } => {
+                // The seek timestamp is in timebase units specific to the selected track. Get the
+                // selected track and use the timebase to convert the timestamp into time units so
+                // that the other tracks can be seeked.
+                if let Some((track_num, track)) =
+                    self.tracks.iter().enumerate().find(|(_, track)| track.id == track_id)
+                {
+                    // Convert to time units.
+                    let tb = match track.time_base {
+                        Some(tb) => tb,
+                        None => return seek_error(SeekErrorKind::Unseekable),
+                    };
+                    let time =
+                        tb.calc_time(ts).ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
+
+                    // Seek all tracks excluding the primary track to the desired time.
+                    for t in 0..self.track_states.len() {
+                        if t != track_num {
+                            self.seek_track_by_time(t, time)?;
+                        }
+                    }
+
+                    // Seek the primary track and return the result.
+                    self.seek_track_by_ts(track_num, ts)
+                }
+                else {
+                    seek_error(SeekErrorKind::InvalidTrack)
+                }
+            }
+            SeekTo::Time { time, track_id } => {
+                // If provided, find the track number of the track with the desired track_id, or
+                // default to the first track.
+                let track_num = match track_id {
+                    Some(id) => self
+                        .tracks
+                        .iter()
+                        .position(|track| track.id == id)
+                        .ok_or(Error::SeekError(SeekErrorKind::InvalidTrack))?,
+                    None => 0,
+                };
+
+                // Seek all tracks excluding the selected track and discard the result.
+                for t in 0..self.track_states.len() {
+                    if t != track_num {
+                        self.seek_track_by_time(t, time)?;
+                    }
+                }
+
+                // Seek the primary track and return the result.
+                self.seek_track_by_time(track_num, time)
+            }
+        }
+    }
+
     fn seek_track_by_time(&mut self, track_num: usize, time: Time) -> Result<SeekedTo> {
         // Convert time to timestamp for the track.
         if let Some(track) = self.tracks.get(track_num) {
@@ -673,7 +748,11 @@ impl<'s> IsoMp4Reader<'s> {
 
                 match last {
                     Some(last) => break 'locate last,
-                    None => return seek_error(SeekErrorKind::OutOfRange),
+                    None => {
+                        // A track without samples has no place to go to.
+                        let track_id = self.track_states[track_num].track_id;
+                        return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: ts });
+                    }
                 }
             }
         };
@@ -773,16 +852,6 @@ impl FormatReader for IsoMp4Reader<'_> {
                 break info;
             }
             else {
-                // The inner reader of the atom iterator has been used/seeked around to read
-                // packets, so resync the reader and iterator by seeking to the end of the current
-                // pending atom. Under regular circumstances, no actual expensive seek operation is
-                // performed since the reader should be at the end of the last iterated atom if we
-                // are trying to read another.
-                match self.iter.seek_atom_end() {
-                    Ok(_) | Err(AtomError::NoPendingAtom) => (),
-                    Err(_) => return decode_error("sync lost"),
-                };
-
                 // No more segments. If the stream is unseekable, it may be the case that there are
                 // more segments coming. If the stream is seekable it might be fragmented and no
                 // segments are found in the moov atom. Iterate atoms until a new segment is found
@@ -821,63 +890,24 @@ impl FormatReader for IsoMp4Reader<'_> {
     }
 
     fn seek(&mut self, _mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
-        if self.tracks.is_empty() {
-            return seek_error(SeekErrorKind::Unseekable);
-        }
+        // Each track is seeked by itself, and may read more segments. If one fails, put everything
+        // back, so that reading goes on where it was and meets a damaged segment in its own time.
+        let track_states = self.track_states.clone();
+        let num_segs = self.segs.len();
+        let place = self.iter.place();
 
-        match to {
-            SeekTo::Timestamp { ts, track_id } => {
-                // The seek timestamp is in timebase units specific to the selected track. Get the
-                // selected track and use the timebase to convert the timestamp into time units so
-                // that the other tracks can be seeked.
-                if let Some((track_num, track)) =
-                    self.tracks.iter().enumerate().find(|(_, track)| track.id == track_id)
-                {
-                    // Convert to time units.
-                    let tb = match track.time_base {
-                        Some(tb) => tb,
-                        None => return seek_error(SeekErrorKind::Unseekable),
-                    };
-                    let time =
-                        tb.calc_time(ts).ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
+        let result = self.seek_tracks(to);
 
-                    // Seek all tracks excluding the primary track to the desired time.
-                    for t in 0..self.track_states.len() {
-                        if t != track_num {
-                            self.seek_track_by_time(t, time)?;
-                        }
-                    }
+        if result.is_err() {
+            self.track_states = track_states;
+            self.segs.truncate(num_segs);
 
-                    // Seek the primary track and return the result.
-                    self.seek_track_by_ts(track_num, ts)
-                }
-                else {
-                    seek_error(SeekErrorKind::InvalidTrack)
-                }
-            }
-            SeekTo::Time { time, track_id } => {
-                // If provided, find the track number of the track with the desired track_id, or
-                // default to the first track.
-                let track_num = match track_id {
-                    Some(id) => self
-                        .tracks
-                        .iter()
-                        .position(|track| track.id == id)
-                        .ok_or(Error::SeekError(SeekErrorKind::InvalidTrack))?,
-                    None => 0,
-                };
-
-                // Seek all tracks excluding the selected track and discard the result.
-                for t in 0..self.track_states.len() {
-                    if t != track_num {
-                        self.seek_track_by_time(t, time)?;
-                    }
-                }
-
-                // Seek the primary track and return the result.
-                self.seek_track_by_time(track_num, time)
+            if self.iter.go_back(place).is_err() {
+                warn!("could not go back after a failed seek");
             }
         }
+
+        result
     }
 
     fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>

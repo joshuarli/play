@@ -92,6 +92,10 @@ impl Machine {
         self.error = Some(message.into());
     }
 
+    pub fn accepts(&self, event: Event) -> bool {
+        transition(&self.state, event).is_some()
+    }
+
     pub fn apply(&mut self, event: Event) -> Result<(), Rejected> {
         let next = transition(&self.state, event).ok_or_else(|| Rejected::of(&self.state, event))?;
         if event == Event::Open {
@@ -207,6 +211,27 @@ mod tests {
             Event::Drained,
         ]);
         assert_eq!(*machine.state(), State::Ended);
+    }
+
+    /// The application waits for its last seek to complete, and a refused one never does.
+    #[test]
+    fn an_open_file_accepts_every_seek_until_it_fails() {
+        let open = [Event::Open, Event::Opened, Event::Buffered];
+        let ways: [&[Event]; 8] = [
+            &[],
+            &[Event::Pause],
+            &[Event::Seek],
+            &[Event::Seek, Event::Pause],
+            &[Event::Eof],
+            &[Event::Eof, Event::Pause],
+            &[Event::Eof, Event::Drained],
+            &[Event::Eof, Event::Drained, Event::Pause],
+        ];
+        for way in ways {
+            let machine = drive(&[&open[..], way].concat());
+            assert!(machine.accepts(Event::Seek), "{:?}", machine.state());
+        }
+        assert!(!drive(&[&open[..], &[Event::Fail]].concat()).accepts(Event::Seek));
     }
 
     #[test]
