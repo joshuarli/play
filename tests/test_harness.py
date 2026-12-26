@@ -42,6 +42,29 @@ class GateRegistryTest(unittest.TestCase):
             self.assertTrue(callable(handler), name)
             self.assertEqual(handler.__code__.co_argcount, 2, name)
 
+    def test_unit_gate_includes_fast_fake_tool_checks(self):
+        common = {
+            "unit: scripts/test_perfstat.py",
+            "unit: scripts/test_ctrs_engine.py",
+            "unit: tests/test_harness.py",
+            "unit: tests/test_build_deps.py",
+            "unit: tests/test_bundle.py",
+            "unit: tests/test_linux_container.py",
+        }
+        for platform, expected in (
+            ("darwin", common),
+            ("linux", common | {"unit: tests/test_linux_audit.py"}),
+        ):
+            with self.subTest(platform=platform), patch.object(harness.sys, "platform", platform), \
+                    patch.object(harness, "run_script_gate") as run:
+                harness.gate_unit(harness.Results(), [])
+                commands = {call.args[1]: call.args[2] for call in run.call_args_list}
+                self.assertEqual(set(commands), expected)
+                self.assertEqual(len(run.call_args_list), len(expected))
+                self.assertEqual(commands["unit: tests/test_build_deps.py"][-2:],
+                                 ["-k", "MacosBuildDepsTest"])
+                self.assertNotIn("ProcessCpuTests", commands["unit: scripts/test_perfstat.py"])
+
     def test_every_fixture_the_gates_name_is_in_the_manifest(self):
         manifest = json.loads(harness.MANIFEST_PATH.read_text())["fixtures"]
         named = set(re.findall(r'fixture_entry\("([^"]+)"\)', SOURCE))

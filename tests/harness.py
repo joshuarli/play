@@ -2484,11 +2484,19 @@ UNIT_TESTS = (
                                      "ResultWritingTests", "RangeStatsTests")),
     ("scripts", "test_ctrs_engine.py", ()),
     ("tests", "test_harness.py", ()),
+    ("tests", "test_build_deps.py", ("MacosBuildDepsTest",)),
+    ("tests", "test_bundle.py", ()),
+    ("tests", "test_linux_container.py", ()),
+)
+
+LINUX_UNIT_TESTS = (
+    ("tests", "test_linux_audit.py", ()),
 )
 
 
 def gate_unit(results, args):
-    for directory, pattern, classes in UNIT_TESTS:
+    selected_tests = UNIT_TESTS + (LINUX_UNIT_TESTS if sys.platform.startswith("linux") else ())
+    for directory, pattern, classes in selected_tests:
         selected = [flag for name in classes for flag in ("-k", name)]
         run_script_gate(results, f"unit: {directory}/{pattern}",
                         [sys.executable, "-m", "unittest", "discover", "-s", directory,
