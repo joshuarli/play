@@ -1557,12 +1557,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "static-pie test binaries cannot call the container Vulkan loader; run with RUSTFLAGS=\"-C target-feature=-crt-static\""
-    )]
     fn embedded_subs_prime_on_a_paused_seek_before_playback() {
-        let engine = SchedulerEngine::load(&fixture("h264-embedded-srt.mkv"), SinkKind::Null, StartState::default())
+        let engine = SchedulerEngine::load_null_video(&fixture("h264-embedded-srt.mkv"), SinkKind::Null, StartState::default())
             .expect("engine loads video with subs");
         engine.set_paused(true);
         poll_until(&engine, StdDuration::from_secs(10), |status| status.paused);
@@ -1572,16 +1568,12 @@ mod tests {
         });
         let text = subtitle_at(&engine, 1.0);
         assert!(engine.snapshot().error.is_none());
-        assert!(!text.is_empty(), "no cue after a paused seek");
+        assert_eq!(text, "Hello from SubRip.");
     }
 
     #[test]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "static-pie test binaries cannot call the container Vulkan loader; run with RUSTFLAGS=\"-C target-feature=-crt-static\""
-    )]
     fn embedded_subs_show_at_cue_time() {
-        let engine = SchedulerEngine::load(&fixture("h264-embedded-srt.mkv"), SinkKind::Null, StartState::default())
+        let engine = SchedulerEngine::load_null_video(&fixture("h264-embedded-srt.mkv"), SinkKind::Null, StartState::default())
             .expect("engine loads video with subs");
         engine.select_sub(Some(0));
         poll_until(&engine, StdDuration::from_secs(30), |status| status.ended);
@@ -1593,11 +1585,50 @@ mod tests {
             .expect("embedded sub listed");
         assert_eq!(sub.codec, "subrip");
         assert!(sub.selected, "embedded subs auto-select");
-        let first = subtitle_at(&engine, 0.6);
-        assert!(!first.is_empty(), "no cue at 0.6s");
+        assert_eq!(subtitle_at(&engine, 0.6), "Hello from SubRip.");
         assert_eq!(subtitle_at(&engine, 2.9), "");
-        let second = subtitle_at(&engine, 1.8);
-        assert!(!second.is_empty() && second != first, "second cue {second:?} after {first:?}");
+        assert_eq!(subtitle_at(&engine, 1.8), "Second cue.");
+    }
+
+    /// The cues last from 0.2 to 1.5 s and from 1.6 to 2.8 s.
+    #[test]
+    fn embedded_subs_follow_playback_and_a_seek_during_it() {
+        let start = StartState { paused: true, ..StartState::default() };
+        let engine = SchedulerEngine::load_null_video(&fixture("h264-embedded-srt.mkv"), SinkKind::Null, start)
+            .expect("engine loads video with subs");
+        engine.select_sub(Some(0));
+        poll_until(&engine, StdDuration::from_secs(10), |status| {
+            status.tracks.iter().any(|track| track.kind == TrackKind::Subtitle && track.selected)
+        });
+        // Plays until `ready`, and returns the cues that were shown, in order.
+        let play = |ready: &dyn Fn(&EngineStatus) -> bool| {
+            let shown = std::cell::RefCell::new(Vec::<String>::new());
+            poll_until(&engine, StdDuration::from_secs(10), |status| {
+                let at = status.position;
+                let due = if (0.2..1.5).contains(&at) {
+                    "Hello from SubRip."
+                } else if (1.6..2.8).contains(&at) {
+                    "Second cue."
+                } else {
+                    ""
+                };
+                let is_near_a_change = [0.2, 1.5, 1.6, 2.8].iter().any(|change| (at - change).abs() < 0.002);
+                assert!(is_near_a_change || status.subtitle_text == due, "at {at}: {:?}", status.subtitle_text);
+                let mut shown = shown.borrow_mut();
+                if !status.subtitle_text.is_empty() && shown.last() != Some(&status.subtitle_text) {
+                    shown.push(status.subtitle_text.clone());
+                }
+                ready(status)
+            });
+            shown.into_inner()
+        };
+        engine.set_paused(false);
+        assert_eq!(play(&|status| status.position > 1.8), ["Hello from SubRip.", "Second cue."]);
+        engine.seek(0.7, SeekPrecision::Exact);
+        poll_until(&engine, StdDuration::from_secs(10), |status| {
+            status.seek_generation == 1 && status.seek_completed_generation == 1
+        });
+        assert_eq!(play(&|status| status.ended), ["Hello from SubRip.", "Second cue."]);
     }
 
     #[test]
