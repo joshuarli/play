@@ -32,7 +32,7 @@ fn main() {
         ));
     }
     if let Err(error) = player_app::run_program(&translated) {
-        eprintln!("player-gui: {error}");
+        eprintln!("player-gui: {}", player_app::terminal::printable(&error));
         exit(1);
     }
 }
