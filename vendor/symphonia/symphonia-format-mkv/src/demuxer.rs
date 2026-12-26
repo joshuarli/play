@@ -429,8 +429,10 @@ impl<'s> MkvReader<'s> {
                 target_cue_point = Some(cue_point);
             }
 
-            let target_cue_point =
-                target_cue_point.ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+            // Nothing can be read before the first cue point, so start there for an earlier time.
+            let target_cue_point = target_cue_point
+                .or(cues.points.first())
+                .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
             log::debug!(
                 "found cue point: track_id={}, ts={}, seg_pos={}",

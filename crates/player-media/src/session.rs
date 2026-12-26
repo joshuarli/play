@@ -2170,6 +2170,25 @@ mod tests {
         }
     }
 
+    /// This file starts at 0.040 s, and its index has an entry every 0.192 s.
+    fn late_packed_audio() -> MediaSession {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/late-packed-audio.mkv");
+        MediaSession::open(path).expect("fixture opens")
+    }
+
+    /// The times of the next packets, in milliseconds.
+    fn packet_times(session: &mut MediaSession, count: usize) -> Vec<i64> {
+        (0..count).map(|_| session.read_packet().expect("a packet").pts_ticks.expect("a time")).collect()
+    }
+
+    #[test]
+    fn mkv_seeks_back_to_the_start_of_a_file_that_starts_late() {
+        let mut session = late_packed_audio();
+        assert_eq!(packet_times(&mut session, 8).last(), Some(&208));
+        session.seek_seconds(0.0).expect("seeks");
+        assert_eq!(packet_times(&mut session, 2), [40, 64]);
+    }
+
     /// Each of these files once ended the player.
     #[test]
     fn damaged_mp4_numbers_are_an_error_not_a_stop() {
