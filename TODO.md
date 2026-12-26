@@ -68,15 +68,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** `make-it-fast`
 - **Effort:** M
 
-### PLAY-41 · P3 · Fixture generation validates the FFmpeg version but not its encoders
-
-- **Area:** Tests
-- **Where:** `tests/fixtures/gen.sh:12`, `tests/fixtures/gen.sh:21`, `tests/fixtures/gen.sh:38`.
-- **Problem:** Any binary reporting ffmpeg version 9.0.2 passes the preflight, including builds without the corpus's encoders. The generator then removes the previous fixture directory and fails later on options such as -preset, leaving an incomplete corpus. The earlier claim that every later gate necessarily times out was not established and is removed.
-- **Recommendation:** Check the exact encoders and required generator capabilities before deleting or replacing the fixture directory, with an actionable message naming what is missing. Generate into a temporary directory and publish only a complete validated corpus. Exercise a same-version encoder-deficient stub and assert that existing fixtures survive.
-- **Fix with:** `error-model`
-- **Effort:** S
-
 ### PLAY-51 · P3 · CoreAudio buffer-allocation failure disposes the queue twice
 
 - **Area:** Concurrency
