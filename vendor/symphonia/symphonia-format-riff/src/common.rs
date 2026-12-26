@@ -72,10 +72,17 @@ impl<T: ParseChunkTag> ChunksReader<T> {
                 }
             }
 
-            // Align to the next 2-byte boundary if not currently aligned.
+            // Align to the next 2-byte boundary if not currently aligned. Some writers leave the
+            // padding out. Then the next chunk's tag starts here.
+            let mut tag_start = None;
             if self.consumed & 0x1 == 1 {
-                reader.read_u8()?;
-                self.consumed += 1;
+                let pad = reader.read_u8()?;
+                if pad.is_ascii_alphanumeric() {
+                    tag_start = Some(pad);
+                }
+                else {
+                    self.consumed += 1;
+                }
             }
 
             // Check if there are enough bytes (8) to read a chunk header. If not, there are no more
@@ -87,7 +94,13 @@ impl<T: ParseChunkTag> ChunksReader<T> {
             }
 
             // Read chunk tag and length (the chunk header).
-            let tag = reader.read_quad_bytes()?;
+            let tag = match tag_start {
+                Some(first) => {
+                    let rest = reader.read_triple_bytes()?;
+                    [first, rest[0], rest[1], rest[2]]
+                }
+                None => reader.read_quad_bytes()?,
+            };
 
             let chunk_len = match self.byte_order {
                 ByteOrder::LittleEndian => reader.read_u32()?,
@@ -136,10 +149,7 @@ impl<T: ParseChunkTag> ChunksReader<T> {
                 self.consumed += remaining;
             }
 
-            // Pad the chunk to the next 2-byte boundary.
-            if parent_len & 0x1 == 1 {
-                reader.read_u8()?;
-            }
+            // The reader of the parent's siblings reads the padding.
         }
 
         Ok(())

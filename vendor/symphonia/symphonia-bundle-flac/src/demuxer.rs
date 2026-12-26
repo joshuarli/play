@@ -25,7 +25,7 @@ use symphonia_core::io::*;
 use symphonia_core::meta::{Metadata, MetadataBuilder, MetadataLog};
 use symphonia_metadata::embedded::flac::*;
 
-use log::{debug, info};
+use log::{debug, info, warn};
 
 use super::parser::PacketParser;
 
@@ -104,16 +104,20 @@ impl<'s> FlacReader<'s> {
                     }
                 }
                 MetadataBlockType::Application => {
-                    let vendor_data =
-                        read_flac_application_block(&mut block_stream, header.block_len)?;
-                    attachments.push(Attachment::VendorData(vendor_data));
+                    if let Some(vendor_data) =
+                        readable(read_flac_application_block(&mut block_stream, header.block_len))?
+                    {
+                        attachments.push(Attachment::VendorData(vendor_data));
+                    }
                 }
                 // SeekTable blocks are parsed into a SeekIndex.
                 MetadataBlockType::SeekTable => {
                     // Only a single seek table block is allowed.
                     if index.is_none() {
-                        index =
-                            Some(read_flac_seektable_block(&mut block_stream, header.block_len)?);
+                        index = readable(read_flac_seektable_block(
+                            &mut block_stream,
+                            header.block_len,
+                        ))?;
                     }
                     else {
                         return decode_error("flac: found more than one seek table block");
@@ -121,7 +125,7 @@ impl<'s> FlacReader<'s> {
                 }
                 // VorbisComment blocks are parsed into Tags.
                 MetadataBlockType::VorbisComment => {
-                    read_flac_comment_block(&mut block_stream, &mut metadata_builder)?;
+                    readable(read_flac_comment_block(&mut block_stream, &mut metadata_builder))?;
                 }
                 // Cuesheet blocks are parsed into Cues.
                 MetadataBlockType::Cuesheet => {
@@ -129,7 +133,7 @@ impl<'s> FlacReader<'s> {
                     // timebase is known to calculate the cue times. This should always be the case
                     // since the stream information block must always be the first metadata block.
                     if let Some(tb) = track.as_ref().and_then(|track| track.time_base) {
-                        chapters = Some(read_flac_cuesheet_block(&mut block_stream, tb)?);
+                        chapters = readable(read_flac_cuesheet_block(&mut block_stream, tb))?;
                     }
                     else {
                         return decode_error("flac: cuesheet block before stream info");
@@ -137,7 +141,9 @@ impl<'s> FlacReader<'s> {
                 }
                 // Picture blocks are read as Visuals.
                 MetadataBlockType::Picture => {
-                    metadata_builder.add_visual(read_flac_picture_block(&mut block_stream)?);
+                    if let Some(visual) = readable(read_flac_picture_block(&mut block_stream))? {
+                        metadata_builder.add_visual(visual);
+                    }
                 }
                 // Padding blocks are skipped.
                 MetadataBlockType::Padding => {
@@ -397,6 +403,27 @@ impl FormatReader for FlacReader<'_> {
         Self: 's,
     {
         self.reader
+    }
+}
+
+/// Turns the error of a block that isn't needed to play the sound into `None`.
+///
+/// The block can't be read past its end, which looks like the end of the file.
+fn readable<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::IoError(err))
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Other
+            ) =>
+        {
+            Err(Error::IoError(err))
+        }
+        Err(err) => {
+            warn!("passed over a metadata block: {err}");
+            Ok(None)
+        }
     }
 }
 

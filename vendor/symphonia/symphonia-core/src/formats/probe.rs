@@ -448,9 +448,24 @@ impl Probe {
             }
         }
 
+        // The position just after the start of the first metadata.
+        let mut after_marker = None;
+
         // Loop over all elements in the stream until a container format is found.
         loop {
-            match self.next(&mut mss, hint)? {
+            let found = match self.next(&mut mss, hint, false) {
+                Ok(found) => found,
+                // Metadata that states a length past its end hides what follows it.
+                Err(err) => match after_marker.take() {
+                    Some(pos) if mss.is_seekable() => {
+                        mss.seek(SeekFrom::Start(pos))?;
+                        self.next(&mut mss, hint, true)?
+                    }
+                    _ => return Err(err),
+                },
+            };
+
+            match found {
                 // If a container format is found, return an instance to it's reader.
                 ProbeMatch::Format { factory, .. } => {
                     // Instantiate the format reader.
@@ -459,8 +474,15 @@ impl Probe {
                 // If metadata was found, instantiate the metadata reader, read the metadata, and
                 // push it onto the metadata log.
                 ProbeMatch::Metadata { factory, .. } => {
+                    if after_marker.is_none() {
+                        after_marker = Some(mss.pos() + 1);
+                    }
+
                     let mut reader = factory(mss, meta_opts)?;
-                    read_and_append_metadata(&mut reader, &mut fmt_opts)?;
+                    // If this fails, what follows can still be a container.
+                    if let Err(err) = read_and_append_metadata(&mut reader, &mut fmt_opts) {
+                        warn!("passed over metadata: {err}");
+                    }
                     mss = reader.into_inner();
                 }
             }
@@ -545,15 +567,27 @@ impl Probe {
 
     /// Scans the provided `MediaSourceStream` from the current position for the best next metadata
     /// or format reader. If a match is found, returns it.
-    fn next(&self, mss: &mut MediaSourceStream<'_>, _hint: &Hint) -> Result<ProbeMatch> {
+    fn next(
+        &self,
+        mss: &mut MediaSourceStream<'_>,
+        _hint: &Hint,
+        is_format_only: bool,
+    ) -> Result<ProbeMatch> {
         let mut win = 0u16;
 
         let init_pos = mss.pos();
         let mut count = 0;
+        let mut num_zeros = 0;
 
         // Scan the stream byte-by-byte. Shifting each byte through a 2-byte window.
         while let Ok(byte) = mss.read_byte() {
             win = (win << 8) | u16::from(byte);
+
+            // Zeros in front of the stream have a limit of their own.
+            if win == 0 && num_zeros < MAX_ZEROS {
+                num_zeros += 1;
+                continue;
+            }
 
             count += 1;
 
@@ -576,8 +610,10 @@ impl Probe {
 
                 // Try to find the best matching format or metadata.
                 if let Some(probed) = self.find_best_reader(mss, false)? {
-                    warn_junk_bytes(mss.pos(), init_pos);
-                    return Ok(probed);
+                    if !is_format_only || matches!(probed, ProbeMatch::Format { .. }) {
+                        warn_junk_bytes(mss.pos(), init_pos);
+                        return Ok(probed);
+                    }
                 }
 
                 // If no match was found, re-align the stream to the end of the 2-byte window, and
@@ -747,6 +783,9 @@ fn score(
 
     result
 }
+
+/// How many zeros the probe passes over: 16 MB.
+const MAX_ZEROS: u32 = 16 * 1024 * 1024;
 
 fn warn_junk_bytes(pos: u64, init_pos: u64) {
     // Warn if junk bytes were skipped.

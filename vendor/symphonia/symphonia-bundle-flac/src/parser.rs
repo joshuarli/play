@@ -406,7 +406,8 @@ impl PacketParser {
             // Read the new chunk.
             end += match reader.read_buf(&mut buf[end..next_read_end]) {
                 Ok(read) => read,
-                Err(_) => break 'found end,
+                // A tag after the last frame isn't part of it.
+                Err(_) => break 'found end - trailing_tag_len(&buf[..end]),
             }
         };
 
@@ -644,6 +645,56 @@ fn strict_frame_header_check(
     }
 
     true
+}
+
+/// The length of the ID3v1 and APE tags at the end of the buffer.
+fn trailing_tag_len(buf: &[u8]) -> usize {
+    const ID3V1_LEN: usize = 128;
+    const APE_FOOTER_LEN: usize = 32;
+
+    let mut end = buf.len();
+
+    if end > ID3V1_LEN && buf[end - ID3V1_LEN..].starts_with(b"TAG") {
+        end -= ID3V1_LEN;
+    }
+
+    if end > APE_FOOTER_LEN && buf[end - APE_FOOTER_LEN..end].starts_with(b"APETAGEX") {
+        let footer = &buf[end - APE_FOOTER_LEN..end];
+        // The size includes the footer but not the header.
+        let size = u32::from_le_bytes([footer[12], footer[13], footer[14], footer[15]]) as usize;
+        let has_header = footer[23] & 0x80 != 0;
+        let tag_len = size.saturating_add(if has_header { APE_FOOTER_LEN } else { 0 });
+
+        if tag_len >= APE_FOOTER_LEN && tag_len < end {
+            end -= tag_len;
+        }
+    }
+
+    buf.len() - end
+}
+
+#[test]
+fn verify_trailing_tag_len() {
+    let mut buf = vec![7u8; 100];
+    assert_eq!(trailing_tag_len(&buf), 0);
+
+    let mut footer = [0u8; 32];
+    footer[..8].copy_from_slice(b"APETAGEX");
+    footer[12] = 40;
+    footer[23] = 0x80;
+    buf.extend_from_slice(&[1u8; 40]);
+    buf.extend_from_slice(&footer);
+    assert_eq!(trailing_tag_len(&buf), 72);
+
+    buf.extend_from_slice(b"TAG");
+    buf.extend_from_slice(&[0u8; 125]);
+    assert_eq!(trailing_tag_len(&buf), 200);
+
+    // A size that can't be right.
+    let mut buf = vec![7u8; 10];
+    footer[14] = 0xff;
+    buf.extend_from_slice(&footer);
+    assert_eq!(trailing_tag_len(&buf), 0);
 }
 
 #[inline(always)]
