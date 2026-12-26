@@ -74,7 +74,13 @@ fn rotation_degrees(a: f64, b: f64) -> Option<i32> {
 }
 
 impl TrackState {
-    pub fn make(track_num: usize, trak: &TrakAtom, timespan: &TimeSpan, movie_timescale: u32) -> (Self, Track) {
+    pub fn make(
+        track_num: usize,
+        trak: &TrakAtom,
+        timespan: &TimeSpan,
+        movie: (u32, u64),
+        placement: Placement,
+    ) -> (Self, Track) {
         let mut track = Track::new(trak.tkhd.id);
 
         // Track header flag 0x1 (enabled): an enabled track maps to the
@@ -127,25 +133,41 @@ impl TrackState {
         // duration: the edit list is where AAC encoder priming and
         // padding are trimmed (libavformat mov.c applies the same
         // accounting). Only forward-rate edits participate; anything
-        // exotic falls back to the raw media duration.
+        // exotic falls back to the raw media duration. A recorder that
+        // doesn't know the length yet leaves the last segment at 0. Pictures
+        // are presented as much later than they are decoded as their media
+        // starts later, so only sound loses its start. `movie` has the
+        // movie's time scale and lead.
+        let (movie_timescale, lead) = movie;
+        let priming = match &track.codec_params {
+            Some(CodecParameters::Audio(_)) => placement.media_start.unsigned_abs(),
+            _ => 0,
+        };
         let duration = match trak.edts.as_ref().and_then(|edts| edts.elst.as_ref()) {
             Some(elst)
-                if !elst.entries.is_empty()
-                    && elst.entries.iter().all(|entry| {
-                        entry.media_rate_int == 1 && entry.media_time >= 0
-                    })
-                    && elst.entries.iter().any(|entry| entry.segment_duration > 0) =>
+                if elst.entries.last().is_some_and(|entry| entry.segment_duration > 0)
+                    && (elst.start().is_some()
+                        || elst.entries.iter().all(|entry| {
+                            entry.media_rate_int == 1 && entry.media_time >= 0
+                        })) =>
             {
                 let segments = elst
                     .entries
                     .iter()
-                    .fold(0u64, |sum, entry| sum.saturating_add(entry.segment_duration));
+                    .fold(0u64, |sum, entry| sum.saturating_add(entry.segment_duration))
+                    .saturating_sub(lead);
                 let scaled = u128::from(segments)
                     * u128::from(timespan.timescale.get())
                     / u128::from(movie_timescale.max(1));
                 Duration::new(u64::try_from(scaled).unwrap_or(u64::MAX))
             }
-            _ => timespan.duration,
+            _ => Duration::new(
+                timespan
+                    .duration
+                    .get()
+                    .saturating_add(placement.delay)
+                    .saturating_sub(priming),
+            ),
         };
 
         track
@@ -247,6 +269,10 @@ pub struct IsoMp4Reader<'s> {
     total_len: Option<u64>,
     /// An error said that the file was cut short.
     is_cut_reported: bool,
+    /// Where the edit list of each track puts its media.
+    placements: Arc<[Placement]>,
+    /// The time of each track that the fragments state for the start of the stream.
+    origins: Vec<i64>,
 }
 
 impl<'s> IsoMp4Reader<'s> {
@@ -383,18 +409,35 @@ impl<'s> IsoMp4Reader<'s> {
 
         let mut moov = moov.expect("moov is checked for None above");
 
-        // A recorder can't know the length when it writes the moov atom.
-        let mut fragment_lens = HashMap::new();
+        // The tables have the position of each sample, so the media data can be read without its atom.
+        if is_seekable && it.pending().is_none() && !moov.is_fragmented() {
+            it.finish();
+        }
 
-        if let (true, Some(len), true) =
-            (is_seekable, total_len, it.pending().is_none() && needs_length(&moov))
-            && sidx_end < len
-        {
+        let mut fragment_lens = HashMap::new();
+        let mut origins = vec![0; moov.traks.len()];
+
+        if let (true, true, Some(len)) = (moov.is_fragmented(), is_seekable, total_len) {
+            // The first media data can belong to the movie atom's own samples.
+            let is_in_atom = it.pending().is_some();
+            if is_in_atom {
+                it.seek_atom_start()?;
+            }
+
             let mut mss = it.into_inner();
             let start = mss.pos();
-            (mss, fragment_lens) = find_fragment_lengths(mss, len, &moov)?;
+            (mss, origins) = find_origins(mss, len, &moov)?;
+
+            // A recorder can't know the length when it writes the moov atom.
+            if needs_length(&moov) && sidx_end < len {
+                (mss, fragment_lens) = find_fragment_lengths(mss, start, len, &moov, &origins)?;
+            }
+
             mss.seek(SeekFrom::Start(start))?;
             it = AtomIterator::new(mss, total_len);
+            if is_in_atom {
+                it.next_header()?;
+            }
         }
 
         if moov.is_fragmented() {
@@ -439,6 +482,9 @@ impl<'s> IsoMp4Reader<'s> {
         // Create a track and track state for each Track (trak) atom.
         let mut tracks = Vec::with_capacity(moov.traks.len());
         let mut track_states = Vec::with_capacity(moov.traks.len());
+        let movie = (moov.mvhd.timescale.get(), movie_lead(&moov));
+        let placements: Arc<[Placement]> =
+            moov.traks.iter().map(|trak| Placement::new(&moov, trak, movie.1)).collect();
 
         for (t, trak) in moov.traks.iter().enumerate() {
             // Determine the timespan of the track.
@@ -455,16 +501,14 @@ impl<'s> IsoMp4Reader<'s> {
             }
             else {
                 // If non-fragmented, use the total duration (media timescale) from the track's
-                // stts atom. Since edits are not currently supported, this is the duration of all
-                // samples that will be yielded.
-                //
-                // TODO: Support edits. Once supported, prefer the tkhd duration.
+                // stts atom, which is the duration of all samples that will be yielded.
                 let duration = Duration::from(trak.mdia.minf.stbl.stts.total_duration);
 
                 TimeSpan::new(trak.mdia.mdhd.timescale, duration)
             };
 
-            let (track_state, track) = TrackState::make(t, trak, &timespan, moov.mvhd.timescale.get());
+            let (track_state, track) = 
+                TrackState::make(t, trak, &timespan, movie, placements[t]);
 
             tracks.push(track);
             track_states.push(track_state);
@@ -480,7 +524,8 @@ impl<'s> IsoMp4Reader<'s> {
         // The moov atom will be shared among all segments and the demuxer using an Arc.
         let moov = Arc::new(moov);
 
-        let segs: Vec<Box<dyn StreamSegment>> = vec![Box::new(MoovSegment::new(moov.clone()))];
+        let segs: Vec<Box<dyn StreamSegment>> =
+            vec![Box::new(MoovSegment::new(moov.clone(), placements.clone()))];
 
         // Populate media information.
         let mut media_info = MediaInfo::new();
@@ -497,6 +542,8 @@ impl<'s> IsoMp4Reader<'s> {
             moov,
             total_len,
             is_cut_reported: false,
+            placements,
+            origins,
         })
     }
 
@@ -688,7 +735,13 @@ impl<'s> IsoMp4Reader<'s> {
                             self.segs.last().expect("always at least one segment from moov atom");
 
                         // Create a new segment for the moof atom.
-                        let seg = MoofSegment::new(moof, self.moov.clone(), last_seg.as_ref())?;
+                        let seg = MoofSegment::new(
+                            moof,
+                            self.moov.clone(),
+                            last_seg.as_ref(),
+                            self.placements.clone(),
+                            &mut self.origins,
+                        )?;
 
                         // Segments should have a monotonic sequence number.
                         if seg.sequence_num() <= last_seg.sequence_num() {
@@ -832,17 +885,27 @@ impl<'s> IsoMp4Reader<'s> {
             }
         };
 
-        // Decoding can only start from a sync sample, which may be in an earlier segment. If there
-        // is none, start from the sample itself.
-        let mut last_sample = seek_loc.sample_num;
+        // Sound that doesn't start at its first sample needs the sample before to decode one whole.
+        let is_sound = matches!(self.tracks[track_num].codec_params, Some(CodecParameters::Audio(_)));
+        let first = self.segs[seek_loc.seg_idx].track_sample_range(track_num).start;
+        if is_sound && self.placements[track_num].media_start > 0 && seek_loc.sample_num > first {
+            seek_loc.sample_num -= 1;
+        }
 
-        for (seg_idx, seg) in self.segs[..=seek_loc.seg_idx].iter().enumerate().rev() {
-            if let Some(sample_num) = seg.sync_sample(track_num, last_sample, ts.get() as u64)? {
-                seek_loc = SeekLocation { seg_idx, sample_num };
-                break;
+        // Decoding can only start from a sync sample, which may be in an earlier segment. If none is
+        // presented by the timestamp, which is before the first picture, take any before the sample.
+        // If there is none either, start from the sample itself.
+        'sync: for presented_by in [ts.get() as u64, u64::MAX] {
+            let mut last_sample = seek_loc.sample_num;
+
+            for (seg_idx, seg) in self.segs[..=seek_loc.seg_idx].iter().enumerate().rev() {
+                if let Some(sample_num) = seg.sync_sample(track_num, last_sample, presented_by)? {
+                    seek_loc = SeekLocation { seg_idx, sample_num };
+                    break 'sync;
+                }
+
+                last_sample = seg.track_sample_range(track_num).start.saturating_sub(1);
             }
-
-            last_sample = seg.track_sample_range(track_num).start.saturating_sub(1);
         }
 
         let seg = &self.segs[seek_loc.seg_idx];
@@ -1009,9 +1072,14 @@ impl FormatReader for IsoMp4Reader<'_> {
 
 impl ReadAtom for MediaSourceStream<'_> {}
 
-/// Returns `true` if the file is fragmented and its movie atom doesn't say how long it is.
+/// Returns `true` if the file is fragmented and its movie atom doesn't say how long it is: it has no
+/// length, or that of its own samples.
 fn needs_length(moov: &MoovAtom) -> bool {
-    moov.is_fragmented() && moov.traks.iter().all(|trak| trak.mdia.mdhd.duration == 0)
+    moov.is_fragmented()
+        && moov
+            .traks
+            .iter()
+            .all(|trak| trak.mdia.mdhd.duration <= trak.mdia.minf.stbl.stts.total_duration)
 }
 
 /// How much of the end of the file is searched for the last fragments: more each time, but never
@@ -1021,12 +1089,75 @@ const TAIL_LENS: [u64; 4] = [1 << 18, 1 << 20, 1 << 22, 1 << 24];
 /// How many fragments at the end of the file are read.
 const MAX_LAST_FRAGMENTS: usize = 16;
 
-/// Finds the length of each track, in its own time scale, from the times that the first and the
-/// last fragments state. The first one starts at the stream's position.
-fn find_fragment_lengths<'s>(
-    mss: MediaSourceStream<'s>,
+/// How many fragments at the start of the file are read to find one of each track.
+const MAX_FIRST_FRAGMENTS: usize = 16;
+
+/// Finds the time that the fragments state for the start of the stream, for each track in its own
+/// time scale. A part of a longer recording starts at the time that it had there. The first
+/// fragment is searched from the stream's position on.
+fn find_origins<'s>(
+    mut mss: MediaSourceStream<'s>,
     len: u64,
     moov: &MoovAtom,
+) -> Result<(MediaSourceStream<'s>, Vec<i64>)> {
+    let mut origins = vec![0; moov.traks.len()];
+
+    // If the movie atom has samples, the fragments go on after them.
+    if moov.traks.iter().any(|trak| trak.mdia.minf.stbl.stts.total_duration > 0) {
+        return Ok((mss, origins));
+    }
+
+    let mut times: HashMap<u32, u64> = HashMap::new();
+    let mut num_fragments = 0;
+    let mut it = AtomIterator::new(mss, Some(len));
+
+    while times.len() < moov.traks.len() && num_fragments < MAX_FIRST_FRAGMENTS {
+        // Reading reports what is wrong with a fragment.
+        let Ok(Some(header)) = it.next_header() else { break };
+
+        if header.atom_type() == AtomType::MovieFragment {
+            let Ok(moof) = it.read_atom::<MoofAtom>() else { break };
+            num_fragments += 1;
+
+            for traf in moof.trafs {
+                let time = traf.tfdt.map_or(0, |tfdt| tfdt.base_media_decode_time);
+                times.entry(traf.tfhd.track_id).or_insert(time);
+            }
+
+            // Nothing is earlier, so the other tracks don't matter.
+            if times.values().any(|time| *time == 0) {
+                break;
+            }
+        }
+    }
+
+    mss = it.into_inner();
+
+    // The earliest track starts at 0, and the others keep their distance to it.
+    let scaled = |trak: &TrakAtom| {
+        let time = u128::from(*times.get(&trak.tkhd.id)?);
+        Some((time, u128::from(trak.mdia.mdhd.timescale.get())))
+    };
+    let first = moov.traks.iter().filter_map(scaled).min_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)));
+
+    if let Some((time, timescale)) = first {
+        for (origin, trak) in origins.iter_mut().zip(&moov.traks) {
+            let time = time * u128::from(trak.mdia.mdhd.timescale.get()) / timescale;
+            *origin = i64::try_from(time).unwrap_or(0);
+        }
+    }
+
+    Ok((mss, origins))
+}
+
+/// Finds the length of each track, in its own time scale, from the times that the last fragments
+/// state. The first one is after `start`.
+fn find_fragment_lengths<'s>(
+    mut mss: MediaSourceStream<'s>,
+    start: u64,
+    len: u64,
+    moov: &MoovAtom,
+    origins: &[i64],
 ) -> Result<(MediaSourceStream<'s>, HashMap<u32, u64>)> {
     // The movie extends atom can state the length of the longest track.
     let stated = moov.mvex.as_ref().and_then(|mvex| mvex.mehd.as_ref()).map_or(0, |mehd| mehd.fragment_duration);
@@ -1039,8 +1170,6 @@ fn find_fragment_lengths<'s>(
         return Ok((mss, moov.traks.iter().map(scale).collect()));
     }
 
-    let start = mss.pos();
-    let (mut mss, first) = read_fragment(mss, start, len)?;
     let mut lens = HashMap::new();
     let mut searched_from = len;
 
@@ -1062,15 +1191,10 @@ fn find_fragment_lengths<'s>(
             (mss, moof) = read_fragment(mss, from + offset as u64, len)?;
 
             for (id, time) in moof.iter().flat_map(|moof| fragment_ends(moof, moov)) {
-                // The timestamps of the packets start at 0, whatever the first fragment's time is.
-                let first_time = first
-                    .iter()
-                    .flat_map(|moof| moof.trafs.iter())
-                    .find(|traf| traf.tfhd.track_id == id)
-                    .and_then(|traf| traf.tfdt.as_ref())
-                    .map_or(0, |tfdt| tfdt.base_media_decode_time);
+                let track_num = moov.traks.iter().position(|trak| trak.tkhd.id == id);
+                let origin = track_num.map_or(0, |track_num| origins[track_num]);
                 let track_len = lens.entry(id).or_insert(0);
-                *track_len = time.saturating_sub(first_time).max(*track_len);
+                *track_len = time.saturating_sub_signed(origin).max(*track_len);
             }
 
             if lens.len() == moov.traks.len() {

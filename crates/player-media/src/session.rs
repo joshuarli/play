@@ -2469,6 +2469,100 @@ mod tests {
         assert!((end - expected).abs() < 0.001, "ends at {end}");
     }
 
+    /// The times of the packets of each track, in milliseconds.
+    fn track_times(session: &mut MediaSession) -> [Vec<i64>; 2] {
+        let mut times = [Vec::new(), Vec::new()];
+        while let Ok(packet) = session.read_packet() {
+            times[packet.stream_index].push((packet.pts_seconds.expect("a time") * 1000.0).round() as i64);
+        }
+        times
+    }
+
+    /// Opens a copy with these bytes for as long as `test` runs.
+    fn with_bytes(name: &str, bytes: &[u8], test: impl FnOnce(MediaSession)) {
+        let path = std::env::temp_dir().join(format!("{name}-{}.mp4", std::process::id()));
+        std::fs::write(&path, bytes).expect("copy writes");
+        test(MediaSession::open(path.to_str().expect("a UTF-8 path")).expect("opens"));
+        std::fs::remove_file(&path).expect("copy removes");
+    }
+
+    /// The top-level atoms of an MP4.
+    fn atoms(bytes: &[u8]) -> Vec<&[u8]> {
+        let mut atoms = Vec::new();
+        let mut rest = bytes;
+        while let Some(size) = rest.first_chunk() {
+            let (atom, next) = rest.split_at(u32::from_be_bytes(*size) as usize);
+            atoms.push(atom);
+            rest = next;
+        }
+        atoms
+    }
+
+    /// The sound starts half a second after the picture, and some pictures are shown in another
+    /// order than they are decoded in.
+    #[test]
+    fn an_mp4_in_parts_has_the_times_of_a_plain_one() {
+        let mut plain = open_small("late-sound.mp4");
+        let expected = track_times(&mut plain);
+        assert_eq!(expected[0][..5], [0, 300, 100, 200, 600]);
+        // The first packet only starts the decoder up.
+        assert_eq!(expected[1][..3], [436, 500, 564]);
+
+        let parts = std::fs::read(small("late-sound-parts.mp4")).expect("fixture reads");
+        // A part of a longer recording starts at the time that it had there.
+        let mut late = parts.clone();
+        for at in 0..late.len() - 16 {
+            if &late[at..at + 4] == b"tfdt" {
+                assert_eq!(late[at + 4], 1, "the time has 64 bits");
+                let track = parts[..at].windows(4).rposition(|word| word == b"tfhd").expect("a header") + 11;
+                let hour = 3600 * if parts[track] == 1 { 10_240 } else { 16_000 };
+                let time = u64::from_be_bytes(late[at + 8..at + 16].try_into().unwrap()) + hour;
+                late[at + 8..at + 16].copy_from_slice(&time.to_be_bytes());
+            }
+        }
+        for (name, bytes) in [("parts", &parts), ("late-parts", &late)] {
+            with_bytes(name, bytes, |mut session| {
+                let length = session.duration_seconds().expect("a length");
+                assert!((length - 4.0).abs() < 0.11, "{name} says {length}");
+                assert_eq!(track_times(&mut session), expected, "{name}");
+                // The start is the only key picture before the second one.
+                session.seek_seconds(0.25).expect("seeks");
+                assert_eq!(track_times(&mut session)[0], expected[0], "{name} after a seek");
+            });
+        }
+    }
+
+    #[test]
+    fn an_mp4_plays_without_the_name_of_its_media_data() {
+        let mut bytes = std::fs::read(small("moov-first.mp4")).expect("fixture reads");
+        let expected = track_times(&mut open_small("moov-first.mp4"));
+        let at = bytes.windows(4).rposition(|word| word == b"mdat").expect("media data");
+        bytes[at..at + 4].fill(0);
+        with_bytes("unnamed", &bytes, |mut session| {
+            assert_eq!(track_times(&mut session), expected);
+            session.seek_seconds(0.0).expect("seeks");
+            assert_eq!(track_times(&mut session), expected);
+        });
+    }
+
+    #[test]
+    fn a_missing_part_of_an_mp4_leaves_a_gap() {
+        let parts = std::fs::read(small("late-sound-parts.mp4")).expect("fixture reads");
+        let mut kept = atoms(&parts);
+        let second = kept.iter().enumerate().filter(|(_, atom)| &atom[4..8] == b"moof").nth(1).expect("two parts").0;
+        kept.drain(second..second + 2);
+        with_bytes("gap", &kept.concat(), |mut session| {
+            let [pictures, _] = track_times(&mut session);
+            let mut shown = pictures.clone();
+            shown.sort_unstable();
+            assert_eq!(shown[..12], [0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 2000, 2100]);
+
+            // Nothing is there, so decoding starts from the last key picture before it.
+            session.seek_seconds(1.5).expect("seeks into the gap");
+            assert_eq!(track_times(&mut session)[0], pictures);
+        });
+    }
+
     /// Only the sample entry counts the channels of MP3 sound.
     #[test]
     fn mp3_sound_in_an_mp4_has_its_channels() {

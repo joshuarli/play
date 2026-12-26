@@ -80,7 +80,7 @@ pub use elst::ElstAtom;
 pub use esds::EsdsAtom;
 pub use flac::FlacAtom;
 pub use ftyp::FtypAtom;
-pub use hdlr::HdlrAtom;
+pub use hdlr::{HandlerType, HdlrAtom};
 pub use hvcc::HvcCAtom;
 pub use ilst::IlstAtom;
 pub use mdhd::MdhdAtom;

@@ -101,3 +101,10 @@ mp3=(-fflags +bitexact -f lavfi -i sine=r=22050:d=0.5 -ac 2 -c:a libmp3lame -b:a
 ffmpeg "${mp3[@]}" mp3.mp4
 ffmpeg "${mp3[@]}" mp3.mov
 ```
+
+`late-sound*.mp4` have sound that starts half a second after the picture, and pictures that are shown in another order than they are decoded in. The second one is written in parts:
+
+```sh
+ffmpeg -fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=10:d=4 -itsoffset 0.5 -f lavfi -i sine=r=16000:d=3 -map 0 -map 1 -c:v libx264 -crf 40 -g 10 -bf 2 -c:a aac -b:a 16k -flags:v +bitexact -flags:a +bitexact late-sound.mp4
+ffmpeg -fflags +bitexact -i late-sound.mp4 -c copy -flags +bitexact -movflags +frag_keyframe+delay_moov+default_base_moof late-sound-parts.mp4
+```
