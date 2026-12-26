@@ -2214,6 +2214,19 @@ mod tests {
         }
     }
 
+    /// The index of this file also has the start of each subtitle, at 0.2 and 1.6 s.
+    #[test]
+    fn mkv_seeks_start_at_a_keyframe_with_subtitles_in_the_index() {
+        for (target, keyframe) in [(0.5, 0), (1.3, 1000), (1.9, 1000), (2.5, 2000)] {
+            let mut session = open("h264-embedded-srt.mkv");
+            let video = session.streams().iter().find(|stream| stream.kind == StreamKind::Video).unwrap().index;
+            session.seek_seconds(target).expect("seeks");
+            let mut packets = std::iter::from_fn(|| session.read_packet().ok());
+            let first = packets.find(|packet| packet.stream_index == video).expect("a video packet");
+            assert_eq!(first.pts_ticks, Some(keyframe), "after a seek to {target} s");
+        }
+    }
+
     /// The index of these files points at keyframes inside clusters, after some of the sound.
     #[test]
     fn mkv_packets_keep_their_times_after_a_seek() {

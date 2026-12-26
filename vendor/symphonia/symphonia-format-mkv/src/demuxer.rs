@@ -26,9 +26,9 @@ use crate::ebml::{EbmlElementInfo, EbmlError, EbmlIterator, EbmlSchema, ReadEbml
 use crate::lacing::{BlockHeader, Frame, calculate_block_pts, extract_frames};
 use crate::schema::{MkvElement, MkvSchema};
 use crate::segment::{
-    AttachmentsElement, BlockGroupElement, ChaptersElement, CuesElement, EbmlHeaderElement,
-    InfoElement, MatroskaTicks, NonZeroMatroskaTicks, SeekHeadElement, SegmentTicks,
-    SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement,
+    AttachmentsElement, BlockGroupElement, ChaptersElement, CueTrackPositionsElement, CuesElement,
+    EbmlHeaderElement, InfoElement, MatroskaTicks, NonZeroMatroskaTicks, SeekHeadElement,
+    SegmentTicks, SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement,
 };
 
 const MKV_FORMAT_INFO: FormatInfo =
@@ -487,7 +487,7 @@ impl<'s> MkvReader<'s> {
 
         let entry = match &self.cues {
             // If cues exist, seek to the nearest cue point.
-            Some(cues) if !cues.points.is_empty() => find_cue(cues, tb, ts)?,
+            Some(cues) if !cues.points.is_empty() => find_cue(cues, id, tb, ts)?,
             _ => self.find_entry(id, ts)?,
         };
 
@@ -878,37 +878,41 @@ impl FormatReader for MkvReader<'_> {
     }
 }
 
-/// Find the last cue point at or before `ts`.
-fn find_cue(cues: &CuesElement, tb: TimeBase, ts: Timestamp) -> Result<Entry> {
+/// Find the last cue point of a track at or before `ts`.
+fn find_cue(cues: &CuesElement, id: u32, tb: TimeBase, ts: Timestamp) -> Result<Entry> {
     // Convert the timestamp being seeked to for iterating the cue points. If the timestamp is
     // negative, then this is an error because cue points only contain unsigned ticks.
     let ts = SignedTrackTicks::from(ts)
         .try_into_matroska_ticks(tb)
         .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
-    // Nothing can be read before the first cue point, so start there for an earlier time.
-    let cue_point = cues
-        .points
-        .iter()
-        .take_while(|cue_point| cue_point.time <= ts)
-        .last()
-        .or(cues.points.first())
-        .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+    // The start of a subtitle has a cue point too, and no keyframe there. So another track's cue
+    // points only count if this track has none.
+    let is_own = |positions: &&CueTrackPositionsElement| positions.track.get() == u64::from(id);
+    let has_own = cues.points.iter().any(|cue_point| cue_point.positions.iter().any(|it| is_own(&it)));
 
-    log::debug!(
-        "found cue point: track_id={}, ts={}, seg_pos={}",
-        cue_point.positions.track.get(),
-        cue_point.time,
-        cue_point.positions.cluster_pos
-    );
+    let mut entry = None;
 
-    Ok(Entry {
-        // The cue time is in Segment ticks, which are the track time base units in this demuxer, so
-        // it is already the actual ts.
-        ts: Timestamp::new(cue_point.time.get() as i64),
-        cluster_pos: cue_point.positions.cluster_pos,
-        cluster_rel_pos: cue_point.positions.cluster_rel_pos,
-    })
+    for cue_point in &cues.points {
+        // Nothing can be read before the first cue point, so start there for an earlier time.
+        if cue_point.time > ts && entry.is_some() {
+            break;
+        }
+
+        let mut positions = cue_point.positions.iter();
+
+        if let Some(positions) = positions.find(|it| !has_own || is_own(it)) {
+            entry = Some(Entry {
+                // The cue time is in Segment ticks, which are the track time base units in this
+                // demuxer, so it is already the actual ts.
+                ts: Timestamp::new(cue_point.time.get() as i64),
+                cluster_pos: positions.cluster_pos,
+                cluster_rel_pos: positions.cluster_rel_pos,
+            });
+        }
+    }
+
+    entry.ok_or(Error::SeekError(SeekErrorKind::OutOfRange))
 }
 
 impl Scoreable for MkvReader<'_> {
