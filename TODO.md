@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 109
+Next: 112
 
 # Backlog
 
@@ -37,6 +37,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Prevalence measured** (sintel-trailer-1080p): integer copy positions cover 95.3% of luma pixels; of the fractional remainder, simple positions (horizontal-only 1.6%, vertical-only 1.6%, diagonal e/g/p/r averages 0.4%) cover 3.6% of all pixels vs 1.0% for the j/i/k/q cascade family — simple positions are ~78% of fractional pixel work. Chroma is bilinear-only (no cascade) with products c*sample <= 16320 fitting i16 but sums requiring widening multiply-add — the first genuine fearless_simd widening-op use case.
 - **First slice shipped (2026-12-16):** simple luma positions run on explicit fearless_simd i16x16 kernels — the key insight being that vertical positions (the cost center at ~550ns per 16x16 scalar-shaped) only vectorize in explicit rowwise form (24.5ns witness), which autovectorization cannot derive at any width. Integrated serial sintel decode improved ~5% (18.325s to 17.42s median, 4 interleaved rounds zero overlap), byte-exact across the conformance sweep. See docs/metrics.md.
 - **Post-slice profile (2026-12-16, serial sintel bench):** interpolation no longer registers in the decode profile at all (0.00% of samples; mc::gather 0.3%). The remaining chroma/cascade narrowing slices are therefore deprioritized — they chase cost that does not measure. If a future profile contradicts this, the slice order is: (1) chroma bilinear narrowing — for 8-bit the full bilinear sum is bounded by 255*64+32 = 16352 so plain i16 lanes suffice, no widening ops needed (widening only matters for 10-bit); (2) the j/i/k/q cascade positions, requiring ffmpeg-style per-position signedness tricks since intermediates reach ±428400; (3) direct gather16 eliminating the per-invocation i32→i16 window narrowing copy; (4) x86-64 qualification of any further kernels on instabox (the composition rule from the PLAY-78 verdict addendum applies: body textual inside kernel!, helpers small). Deblocking is again the top kernel cost (deblock_luma_mb 5.5% of serial samples) with entropy spread broad beneath it — kernel-level attention belongs there next, not here.
+
+### PLAY-109 · P2 · No seek works in an MP4 file with an empty track
+
+- **Area:** Playback
+- **Where:** `vendor/symphonia/symphonia-format-isomp4/src/demuxer.rs` (`seek`, `seek_track_by_ts`).
+- **Problem:** A seek moves each track by itself and stops at the first one that fails. A track without samples always fails, so every seek does. The tracks before it have moved by then, so the sound can jump while the picture goes on. Shown with the reader alone, on a file whose second sound track was emptied by hand.
+- **Recommendation:** Leave a track without samples where it is. If the seek fails for another reason, put the other tracks back.
+- **Fix with:** none
+- **Effort:** S
 
 ## P3
 
@@ -276,14 +285,23 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** S
 
-### PLAY-108 · P3 · A seek that fails still moves the reported position
+### PLAY-110 · P3 · The TUI replays without end when the file can't be read again
 
 - **Area:** Playback
-- **Where:** `crates/player-engine/src/backend.rs` (`EngineDemux::seek`), `crates/player-engine/src/sched.rs` (`command_seek`).
-- **Problem:** The engine drops the error of a failed seek, and the scheduler sets its clock to the target anyway while the packets go on from the old position. After a failed seek from 8 s back to 2 s the player reports 2 s and counts up. The picture stays still and there is only silence until the clock is back at 8 s. When paused it reports 2 s with the picture from 8 s. Shown in the scheduler simulation with a demuxer whose seeks do nothing. A failed seek forward ends at the target, but decodes everything on the way. The common causes are fixed (PLAY-101, PLAY-107); damaged files and a file that is gone when it must be reopened remain.
-- **Recommendation:** Let `Demuxer::seek` return the error. If a seek fails, take the clock and the cursors from the next packet instead of the target, complete the seek, and show a message.
+- **Where:** `crates/player-app/src/app.rs` (`tick`, `EndAction::Replay`).
+- **Problem:** At the end of the last file the TUI seeks to 0 to play it again. If that seek fails, because the file is gone for example, the engine stays at the end, and the next tick does the same again. Each round reports another `end-file` event. Found by reading the code, not yet shown in the player.
+- **Recommendation:** Report failed seeks in `EngineStatus` (the scheduler counts them in `seeks_failed`), and unload the file when the replay fails.
 - **Fix with:** none
-- **Effort:** M
+- **Effort:** S
+
+### PLAY-111 · P3 · A seek past the end of a file that has ended reads it all again
+
+- **Area:** Playback
+- **Where:** `crates/player-media/src/session.rs` (`seek_seconds`).
+- **Problem:** After the end the session reopens the file before it seeks. The WAV, FLAC and MP3 readers refuse a target past the end, and by then the session has already switched to the reopened reader, which is at the start. The engine then reads up to 16,384 packets that nobody hears. This breaks the rule that reading goes on where it was after a failed seek. Found by reading the code.
+- **Recommendation:** Seek in the reopened reader first, and switch to it only if that works.
+- **Fix with:** none
+- **Effort:** S
 
 ## P4
 
