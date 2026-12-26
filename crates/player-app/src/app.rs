@@ -778,12 +778,12 @@ impl App {
             return Ok(());
         }
         if append && self.playlist.count() > 0 {
+            let first = self.playlist.count();
             for entry in entries {
                 self.playlist.push(entry);
             }
             if self.backend.is_none() {
-                let count = self.playlist.count();
-                self.play_first(count - 1..count)?;
+                self.play_first(first..self.playlist.count())?;
             }
             return Ok(());
         }
@@ -2130,6 +2130,21 @@ mod tests {
         app.play_first(4..5).unwrap();
         assert_eq!((app.backend.is_some(), app.unopened), (false, 5));
         assert_eq!(app.unopened_result(), Err("5 files could not be opened".to_owned()));
+    }
+
+    #[test]
+    fn files_added_to_an_idle_player_start_at_the_first_that_opens() {
+        let sound = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures/audio-wav.wav");
+        let files = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let sound = sound.to_str().unwrap();
+        let mut app = App::new(Options { null_audio: true, quiet: true, ..Options::default() });
+        app.open_files(files(&["/no/such/1.wav"]), false).unwrap();
+        assert_eq!((app.backend.is_some(), app.unopened), (false, 1));
+        app.open_files(files(&["/no/such/2.wav", sound, sound, "/no/such/3.wav"]), true).unwrap();
+        assert_eq!((app.playlist.current(), app.backend.is_some(), app.unopened), (Some(2), true, 2));
+        // Files added while one plays only wait.
+        app.open_files(files(&[sound]), true).unwrap();
+        assert_eq!((app.playlist.current(), app.playlist.count(), app.unopened), (Some(2), 6, 2));
     }
 
     #[test]

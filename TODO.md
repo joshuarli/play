@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 105
+Next: 108
 
 # Backlog
 
@@ -276,14 +276,14 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** S
 
-### PLAY-104 · P3 · Adding several files to an idle player starts at the last one
+### PLAY-107 · P3 · A seek in an AVI file without an index does nothing
 
 - **Area:** Playback
-- **Where:** `crates/player-app/src/app.rs:780` (`open_files`).
-- **Problem:** When files are added to a playlist and nothing is playing, all of them go on the playlist, but only the last is tried. The files before it are not played, and if the last one can't be opened, none is. Found by reading the code, not yet shown in the player.
-- **Recommendation:** Try the added files in order, from the first one: pass `play_first` the range of all entries that were added.
+- **Where:** `vendor/oxideav-avi/src/demuxer.rs` (`seek_to_ticks`), `crates/player-engine/src/backend.rs` (`EngineDemux::seek`).
+- **Problem:** Without an `idx1` table or OpenDML indexes the reader refuses every seek, and the engine ignores the error. A seek back goes on from the old position, and a seek forward decodes everything in between. Recordings that were cut off have no index. Shown with the reader alone, not yet in the player.
+- **Recommendation:** Walk the chunk headers once and build the entries that `idx1` would have. The headers don't mark keyframes, so for MPEG-4, H.264 and similar video look at the start of each frame.
 - **Fix with:** none
-- **Effort:** S
+- **Effort:** M
 
 ## P4
 
