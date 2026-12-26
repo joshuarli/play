@@ -98,37 +98,10 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 ### PLAY-56 · P3 · Several Python unit-test files still run outside make test and CI
 
 - **Area:** Tests
-- **Where:** `tests/harness.py:2482`, `tests/harness.py:2594`, `tests/test_build_deps.py`, `Makefile:48`, `.github/workflows/ci.yml:68`, `.github/workflows/macos.yml:87`.
-- **Problem:** Both suites run the `unit` gate for harness tests, CTRS engine tests, and deterministic perfstat tests. Linux and macOS CI explicitly run the release archive tests. The build-deps, build-flags, bundle, Linux audit, Linux container, and native rpath test files still have no suite or CI caller. An older discovery run took 235 s, largely in `test_build_deps.py`. The current cost is unmeasured. `ProcessCpuTests` is tracked in PLAY-63.
-- **Recommendation:** Measure the remaining Python test files individually. Add fast, platform-appropriate files to `unit` and put checks that need a native build, real bundle or external tools behind a documented target. Record the added suite cost.
+- **Where:** `tests/harness.py` (`UNIT_TESTS`, `LINUX_UNIT_TESTS`); `tests/test_build_deps.py`, `tests/test_build_flags.py`, `tests/test_native_rpaths.py`; `AGENTS.md` (standalone verification commands).
+- **Problem:** The normal unit gate now runs the fast `MacosBuildDepsTest` subset, bundle, Linux container and Linux audit checks alongside the harness, CTRS and perfstat tests; `ProcessCpuTests` is also included. Current Linux CI has passed these named gates. The remaining `LibplaceboPythonTest`, build-flags and native-rpaths checks have documented standalone commands that need pinned Gluon, x86-64 musl/kache, and macOS/kache respectively. Their current native execution and setup costs are not established by the earlier 235 s discovery measurement.
+- **Recommendation:** Run and measure the documented remaining standalone targets on their pinned platforms, separating setup from execution cost. Retain the fast routine checks and the explicit native/tool-dependent targets unless actual qualification justifies a different roster; record the remaining costs.
 - **Fix with:** test-audit
-- **Effort:** S
-
-### PLAY-61 · P3 · player-app uses unsafe zlib FFI but AGENTS.md doesn't list it among the unsafe crates
-
-- **Area:** Security
-- **Where:** crates/player-app/src/png.rs:3, AGENTS.md
-- **Problem:** png.rs declares unsafe extern "C" compress2 from zlib, but AGENTS.md's list of crates allowed unsafe code omits player-app.
-- **Recommendation:** Document the existing zlib boundary in `AGENTS.md` while it remains in use. The Rust PNG/deflate replacement is tracked under RUST-3 in the [roadmap](docs/roadmap.md).
-- **Fix with:** os-boundaries
-- **Effort:** S
-
-### PLAY-62 · P3 · The meta gate rejects repository-local temp paths and misses linked worktrees
-
-- **Area:** Tests
-- **Where:** `tests/harness.py:2215`, `tests/harness.py:2231`, `tests/harness.py:2594`, `scripts/fetch-gluon.sh:27`.
-- **Problem:** The temp-path check flags `$TMPDIR` even when `scripts/fetch-gluon.sh` sets it under `.work/tmp`. It also flags a dummy `TMUX` value in the TUI test at `tests/harness.py:847`. The exclude check reads `.git/info/exclude` directly and therefore misses the common Git directory in a linked worktree. Neither suite includes `meta`.
-- **Recommendation:** Check for use of system temp paths while allowing repository-local staging and inert test data. Resolve `info/exclude` through Git, verify the gate in a primary checkout and a linked worktree, and add it to the suite.
-- **Fix with:** root-cause
-- **Effort:** S
-
-### PLAY-63 · P3 · perfstat ProcessCpuTests need 50 ms of CPU inside a 100 ms window
-
-- **Area:** Tests
-- **Where:** scripts/test_perfstat.py (ProcessCpuTests)
-- **Problem:** The tests assume the process gets 50 ms of CPU within 100 ms of wall time; on a busy host they failed once.
-- **Recommendation:** Measure CPU with a work-bounded loop or a generous wall bound, so scheduling latency can't fail them.
-- **Fix with:** root-cause
 - **Effort:** S
 
 ### PLAY-64 · P3 · Production presentation code still calls expect
@@ -227,9 +200,9 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 ### PLAY-67 · P4 · Small dead-code and safety leftovers from the application and harness pass
 
 - **Area:** Dead code
-- **Where:** `crates/player-app/src/osc.rs:501`, `crates/player-app/src/app.rs:698`, `scripts/install-layout.sh:43`, `scripts/build-deps.sh:131`, `scripts/build-deps-linux.sh:95`, `tests/harness.py:2553`.
-- **Problem:** `Osc::overlay` and its `Rendered::full` field serve only tests. `install-layout.sh` can reach `rm -rf "$prefix/lib"` without checking that the prefix is nonempty. `GLSLANG_REV`, `SPIRV_HEADERS_REV` and `SPIRV_TOOLS_REV` are assigned in both dependency scripts and exported on macOS, with no in-tree consumers. The `play`, `mpv-diff` and `build` gates are registered outside both suites. A missing first playlist entry still aborts startup, while the historical mpv comparison skipped it. PLAY-62 tracks `meta` separately.
-- **Recommendation:** Guard the install prefix before deleting anything. Remove unused pins together when the resulting dependency-cache rebuild is acceptable. Review the test-only OSC cache, standalone gate callers, and startup handling of missing playlist entries before changing them.
+- **Where:** `crates/player-app/src/osc.rs` (`Osc::overlay`, `Rendered::full`); `scripts/build-deps.sh:131`, `scripts/build-deps-linux.sh:95`; `tests/harness.py` (gate roster).
+- **Problem:** `Osc::overlay` and its `Rendered::full` field serve only tests. `GLSLANG_REV`, `SPIRV_HEADERS_REV` and `SPIRV_TOOLS_REV` are assigned in both dependency scripts and exported on macOS, with no in-tree consumers. The `play`, `mpv-diff` and `build` gates are registered outside both suites.
+- **Recommendation:** Remove unused pins together when the resulting dependency-cache rebuild is acceptable. Review the test-only OSC cache and standalone gate callers before changing them.
 - **Fix with:** dead-code-archaeology
 - **Effort:** S
 
