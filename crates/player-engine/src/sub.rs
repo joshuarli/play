@@ -1,4 +1,9 @@
 use std::collections::HashSet;
+use std::path::Path;
+
+use player_core::local_file::read_bounded;
+
+const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// FFmpeg's names for SubRip, the only subtitle format the player reads.
 pub fn is_subrip(codec_name: &str) -> bool {
@@ -87,7 +92,8 @@ impl EngineSub {
         if extension.as_deref() != Some("srt") {
             return Err(format!("unsupported subtitle file '{path}'; only SubRip (.srt) is supported"));
         }
-        let content = std::fs::read(path).map_err(|error| format!("cannot read subtitle file '{path}': {error}"))?;
+        let content = read_bounded(Path::new(path), MAX_SUBTITLE_BYTES)
+            .map_err(|error| format!("cannot read subtitle file '{path}': {error}"))?;
         let text = String::from_utf8(content).map_err(|_| format!("subtitle file '{path}' is not UTF-8"))?;
         let cues = parse_srt(&text).map_err(|error| format!("subtitle file '{path}': {error}"))?;
         let title = std::path::Path::new(path)
@@ -122,8 +128,11 @@ impl EngineSub {
         if text.trim().is_empty() {
             return;
         }
+        let Some(end_ms) = start_ms.checked_add(duration_ms) else {
+            return;
+        };
         let at = self.cues.partition_point(|cue| cue.start_ms <= start_ms);
-        self.cues.insert(at, Cue { start_ms, end_ms: start_ms + duration_ms, text });
+        self.cues.insert(at, Cue { start_ms, end_ms, text });
     }
 
     /// Every cue showing at `position_ms`, in start order, one per line.
@@ -157,7 +166,9 @@ fn parse_timestamp(text: &str) -> Option<i64> {
     if minutes >= 60 || seconds >= 60 {
         return None;
     }
-    Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + millis)
+    let minutes = hours.checked_mul(60)?.checked_add(minutes)?;
+    let seconds = minutes.checked_mul(60)?.checked_add(seconds)?;
+    seconds.checked_mul(1000)?.checked_add(millis)
 }
 
 fn parse_timing(line: &str) -> Option<(i64, i64)> {
@@ -279,6 +290,18 @@ mod tests {
         assert_eq!(parse_timestamp("00:00:01"), None);
     }
 
+    #[test]
+    fn timestamps_too_large_for_milliseconds_are_malformed() {
+        assert_eq!(parse_timestamp("2562047788015:12:55,807"), Some(i64::MAX));
+        assert_eq!(parse_timestamp("2562047788015:12:55,808"), None);
+        assert_eq!(parse_timestamp("99999999999999:00:00,000"), None);
+        assert_eq!(parse_timestamp("9223372036854775807:00:00,000"), None);
+        let huge = "1\n99999999999999:00:00,000 --> 99999999999999:00:01,000\nboom\n";
+        assert!(parse_srt(huge).is_err());
+        let mixed = format!("{huge}\n2\n00:00:10,000 --> 00:00:11,000\nGood\n");
+        assert_eq!(parse_srt(&mixed).unwrap(), vec![cue(10_000, 11_000, "Good")]);
+    }
+
     fn embedded() -> EngineSub {
         EngineSub {
             source: SubTrack { stream: Some(2), language: None, title: None },
@@ -286,6 +309,55 @@ mod tests {
             fed: HashSet::new(),
             visible: true,
         }
+    }
+
+    #[test]
+    fn embedded_cues_that_end_out_of_range_are_skipped() {
+        let mut sub = embedded();
+        sub.feed(b"endless", 1.0, 1e300);
+        sub.feed(b"late", f64::MAX, 1.0);
+        sub.feed(b"good", 2.0, 1.0);
+        assert_eq!(sub.cues, vec![cue(2000, 3000, "good")]);
+    }
+
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.work/tmp")
+                .join(format!("sub-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().to_owned()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+    }
+
+    #[test]
+    fn external_files_past_the_size_limit_are_rejected() {
+        let scratch = Scratch::new("limit");
+        let path = scratch.path("large.srt");
+        let mut content = b"1\n00:00:10,000 --> 00:00:11,000\nGood\n".to_vec();
+        content.resize(4 * 1024 * 1024, b'\n');
+        std::fs::write(&path, &content).unwrap();
+        assert_eq!(EngineSub::open_external(&path).unwrap().cues, vec![cue(10_000, 11_000, "Good")]);
+        content.push(b'\n');
+        std::fs::write(&path, &content).unwrap();
+        let error = EngineSub::open_external(&path).err().unwrap();
+        assert!(error.starts_with("cannot read subtitle file") && error.ends_with("larger than 4194304 bytes"), "{error}");
+    }
+
+    #[test]
+    fn external_subtitles_must_be_regular_files() {
+        let scratch = Scratch::new("device");
+        let path = scratch.path("device.srt");
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        let error = EngineSub::open_external(&path).err().unwrap();
+        assert!(error.ends_with("not a regular file"), "{error}");
     }
 
     #[test]

@@ -29,7 +29,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
   - CLI flags, help text, exit codes: gates `cli`, `cli-help`; `crates/player-app/src/options.rs` tests.
   - Local-only input and wrappers: `local-only`, `local-paths`; `crates/player-core/src/input.rs` tests; `scripts/audit.sh`.
   - Commands, properties, JSON IPC socket (`--input-ipc-server`): `state`, `input`, `dispatch`, `osc-input`; `ipc.rs` tests. Malformed IPC lines: `ipc.rs` tests; oversized lines: none (PLAY-57).
-  - Playlists (m3u, m3u8, pls, directories): `playlist` gate; `crates/player-app/src/playlist.rs` tests. UTF-8 BOM and Latin-1 playlists: `playlist.rs` `read_tests` and the `playlist` gate; oversized playlist files: none.
+  - Playlists (m3u, m3u8, pls, directories): `playlist` gate; `crates/player-app/src/playlist.rs` tests. UTF-8 BOM and Latin-1 playlists: `playlist.rs` `read_tests` and the `playlist` gate; oversized playlist and subtitle files: `playlist.rs` and `sub.rs` tests.
   - Container and codec decode: `corpus`, `audio`, `cover-art`, `seek` over `tests/fixtures/manifest.json`; truncated and corrupt files: `failures`. Mutated audio and video fixtures: `mutated_audio_files_end_cleanly` and `mutated_video_files_end_cleanly`; fuzzing: none.
   - Release artifacts: `release` gate, `tests/test_release_archives.py`, `scripts/audit-linux.sh`.
   - The `linux-audio` gate covers device-selection errors, and the virtio-snd guest verifies PCM output. The `audio` gate covers CoreAudio. See the [Linux PCM gate](docs/linux.md#alsa-pcm) and the [hardware checklist](docs/manual-checklist.md).
