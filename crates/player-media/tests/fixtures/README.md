@@ -43,3 +43,9 @@ ffmpeg "$@" -movflags empty_moov+default_base_moof+frag_keyframe fragments.mp4
 - `damaged-fragment.mp4`: `mfhd` of the last fragment in `fragments.mp4`, at byte 2170, is renamed `free`.
 
 `late-packed-audio.mkv` is silent MP3 that starts at 0.040 s and has four packets in each block, as mkvmerge packs sound. `late-packed-audio.py` in this directory writes it. `late-packed-audio-no-index.mkv` is the same without the index, written with `--no-index`.
+
+`hevc-x265-settings.mp4` has the settings that x265 writes in its `hvcC` box, which is 2.4 kB long:
+
+```sh
+ffmpeg -f lavfi -i testsrc2=size=64x64:rate=24 -frames:v 3 -c:v libx265 -pix_fmt yuv420p crates/player-media/tests/fixtures/hevc-x265-settings.mp4
+```
