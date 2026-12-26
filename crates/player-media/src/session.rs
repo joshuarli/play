@@ -2254,6 +2254,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn avi_packets_keep_their_times_after_a_seek() {
+        let read_all = |session: &mut MediaSession| -> Vec<(usize, Option<i64>, Vec<u8>)> {
+            let packets = std::iter::from_fn(|| session.read_packet().ok());
+            packets.map(|packet| (packet.stream_index, packet.pts_ticks, packet.data)).collect()
+        };
+        for name in ["mpeg4.avi", "sound-first.avi"] {
+            let straight = read_all(&mut open(name));
+            for target in [0.3, 0.8, 1.3, 1.8] {
+                let mut session = open(name);
+                session.seek_seconds(target).expect("seeks");
+                let after = read_all(&mut session);
+                assert!(!after.is_empty() && straight.ends_with(&after), "{name}: after a seek to {target} s");
+            }
+        }
+    }
+
     /// The index of these files points at keyframes inside clusters, after some of the sound.
     #[test]
     fn mkv_packets_keep_their_times_after_a_seek() {
