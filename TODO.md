@@ -1,9 +1,20 @@
 Prefix: PLAY
-Next: 82
+Next: 90
 
 # Backlog
 
 Priorities are assigned by impact and likelihood. Source-confirmed paths are distinguished from hardware checks and historical measurements that remain unproven on the current build.
+
+## P1
+
+### PLAY-86 · P1 · Video frames are lost once the audio track has ended or has a gap
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`audio_wanted`, `command_seek`).
+- **Problem:** When the audio runs out, the scheduler reads and decodes the rest of the file at once to look for more. The video decoder keeps only 64 frames, so earlier ones are pushed out before they are shown. The clock also stops with the audio until the end of the file is read. The picture freezes and then jumps to the last frames. Files whose audio starts late and seeks past the end of the audio are hit too. Found by a random search over the scheduler simulation.
+- **Recommendation:** Limit how far ahead video is decoded while looking for audio, run the clock on system time meanwhile, and return to the audio clock when audio comes back.
+- **Fix with:** none
+- **Effort:** M
 
 ## P2
 
@@ -37,6 +48,33 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Prevalence measured** (sintel-trailer-1080p): integer copy positions cover 95.3% of luma pixels; of the fractional remainder, simple positions (horizontal-only 1.6%, vertical-only 1.6%, diagonal e/g/p/r averages 0.4%) cover 3.6% of all pixels vs 1.0% for the j/i/k/q cascade family — simple positions are ~78% of fractional pixel work. Chroma is bilinear-only (no cascade) with products c*sample <= 16320 fitting i16 but sums requiring widening multiply-add — the first genuine fearless_simd widening-op use case.
 - **First slice shipped (2026-12-16):** simple luma positions run on explicit fearless_simd i16x16 kernels — the key insight being that vertical positions (the cost center at ~550ns per 16x16 scalar-shaped) only vectorize in explicit rowwise form (24.5ns witness), which autovectorization cannot derive at any width. Integrated serial sintel decode improved ~5% (18.325s to 17.42s median, 4 interleaved rounds zero overlap), byte-exact across the conformance sweep. See docs/metrics.md.
 - **Post-slice profile (2026-12-16, serial sintel bench):** interpolation no longer registers in the decode profile at all (0.00% of samples; mc::gather 0.3%). The remaining chroma/cascade narrowing slices are therefore deprioritized — they chase cost that does not measure. If a future profile contradicts this, the slice order is: (1) chroma bilinear narrowing — for 8-bit the full bilinear sum is bounded by 255*64+32 = 16352 so plain i16 lanes suffice, no widening ops needed (widening only matters for 10-bit); (2) the j/i/k/q cascade positions, requiring ffmpeg-style per-position signedness tricks since intermediates reach ±428400; (3) direct gather16 eliminating the per-invocation i32→i16 window narrowing copy; (4) x86-64 qualification of any further kernels on instabox (the composition rule from the PLAY-78 verdict addendum applies: body textual inside kernel!, helpers small). Deblocking is again the top kernel cost (deblock_luma_mb 5.5% of serial samples) with entropy spread broad beneath it — kernel-level attention belongs there next, not here.
+
+### PLAY-83 · P2 · A paused exact seek can show the wrong picture
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`queue_from`, `present_paused`).
+- **Problem:** The seek stops decoding at the first frame within 0.04 s before its target. At 25 fps it shows one frame too early, at 50 or 60 fps two. When frames are more than 0.04 s apart it can show a later frame, and past the last frame it shows nothing new. Found by a random search over the scheduler simulation.
+- **Recommendation:** Decode until a frame at or after the target arrives, and show the newest one at or before it.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-84 · P2 · A pause right after a seek keeps the old picture and leaves the seek open
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`run_commands`, `command_seek`).
+- **Problem:** The worker runs all waiting commands in one step. When a seek and a pause arrive together during playback, the pause stops the player before the seek has shown a frame. The old picture stays, and the seek is not reported as complete until playback resumes. Found by a random search over the scheduler simulation.
+- **Recommendation:** When a pause meets a seek that has not shown its frame, show the frame and complete the seek.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-85 · P2 · The player uses a full core after one track has ended
+
+- **Area:** Performance
+- **Where:** `crates/player-engine/src/sched.rs` (`next_wakeup`).
+- **Problem:** `next_wakeup` asks for an immediate step while the audio output is empty, or while video is wanted but the audio backlog is full. When the audio or the video track ends before the other, that stays true for the rest of the file, and the worker loops without waiting. Found by a random search over the scheduler simulation.
+- **Recommendation:** Ask for an immediate step only when that step can read packets, and wait on the audio output only while it drives the clock.
+- **Fix with:** none
+- **Effort:** S
 
 ## P3
 
@@ -266,6 +304,42 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Acceptance:** A PTY test and a redirected test cover the version output, and the next release prints it.
 - **Fix with:** none
 - **Effort:** S
+
+### PLAY-82 · P3 · The last picture is dropped when it arrives late at the end
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`present_due`).
+- **Problem:** A video decoder gives up its last frames only when the whole file ends. When the audio runs more than 0.1 s longer than the video, or a playing seek goes past the last frame, those frames are late and all are dropped, so the screen stays on an earlier picture. Found by a random search over the scheduler simulation.
+- **Recommendation:** While draining, show the newest frame even when it is late.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-87 · P3 · Seeks and pauses move the clock away from the audio
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`step`, `command_seek`).
+- **Problem:** Commands run before the clock has seen how far the audio device got since the last step. After a seek the clock starts ahead by that time, and each pause leaves it behind by that time. The worker steps at least every 10 ms, so each error is small, but pauses add up until the next seek. Found by a random search over the scheduler simulation.
+- **Recommendation:** Read the device position before running commands, and again after a seek has flushed the output.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-88 · P3 · Turning audio off in an audio-only file leaves playback running forever
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`Command::DisableAudio`).
+- **Problem:** With no track left to read, the scheduler never reaches the end of the file. It stays in `Playing`, and its position runs past the duration. Found by a random search over the scheduler simulation.
+- **Recommendation:** Owner decision. Either end playback at once, or play silently and end at the duration. Compare with mpv first.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-89 · P3 · The last frames of a video track that ends before the audio are skipped
+
+- **Area:** Playback
+- **Where:** `crates/player-engine/src/sched.rs` (`finish_video`), `crates/player-engine/src/video.rs`.
+- **Problem:** The scheduler learns that the video has ended only when the whole file ends. Until then the video decoder holds back its last frames, up to 16 with reordering. When the audio runs on, the picture stops that many frames early, and only the last one is shown at the end.
+- **Recommendation:** Let the demuxer report the end of each track, or its last timestamp, and finish the video decoder there.
+- **Fix with:** none
+- **Effort:** M
 
 ## P4
 
