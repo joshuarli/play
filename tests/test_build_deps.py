@@ -67,7 +67,8 @@ class MacosBuildDepsTest(unittest.TestCase):
             })
             tools = root / "tools"
             tools.mkdir()
-            self.executable(tools / "curl", """#!/usr/bin/python3
+            self.executable(tools / "curl", """#!/bin/sh
+exec "$FIXTURE_PYTHON" - "$@" <<'PY'
 import os, shutil, sys
 args = sys.argv[1:]
 out = args[args.index('-o') + 1]
@@ -82,9 +83,10 @@ else:
     print('spirv-cross requested', file=sys.stderr)
     sys.exit(42)
 shutil.copyfile(os.path.join(os.environ['FIXTURE_ARCHIVES'], archive), out)
+PY
 """)
             self.executable(tools / "sha256sum", """#!/bin/sh
-if [ "$#" -eq 0 ]; then exec /usr/bin/python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'; fi
+if [ "$#" -eq 0 ]; then exec "$FIXTURE_PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'; fi
 case "$1" in
   *Vulkan-Headers*) digest=4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e ;;
   *vulkan-loader*) digest=6d5ee00d4104774f3ae56e5e9441a59a6a6f5d800f937f4e926a8f9e01ed046f ;;
@@ -94,7 +96,7 @@ esac
 printf '%s  %s\\n' "$digest" "${1:--}"
 """)
             self.executable(tools / "shasum", """#!/bin/sh
-if [ "$#" -eq 2 ]; then exec /usr/bin/python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'; fi
+if [ "$#" -eq 2 ]; then exec "$FIXTURE_PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'; fi
 case "$3" in
   *Vulkan-Headers*) digest=4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e ;;
   *vulkan-loader*) digest=6d5ee00d4104774f3ae56e5e9441a59a6a6f5d800f937f4e926a8f9e01ed046f ;;
@@ -106,7 +108,7 @@ printf '%s  %s\\n' "$digest" "${3:--}"
             for tool in ("install_name_tool", "codesign", "xcrun"):
                 self.executable(tools / tool, "#!/bin/sh\nexit 0\n")
             environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
-                               FIXTURE_ARCHIVES=str(archives), NINJA="/usr/bin/true",
+                               FIXTURE_ARCHIVES=str(archives), FIXTURE_PYTHON=sys.executable, NINJA=str(gluon / "ninja"),
                                HOMEBREW_BOTTLE_TAG="arm64_tahoe")
             prefix = root / ".work/deps/release"
             if reinstall:
