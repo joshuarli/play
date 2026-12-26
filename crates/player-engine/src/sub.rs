@@ -206,31 +206,73 @@ pub fn parse_srt(content: &str) -> Result<Vec<Cue>, String> {
 /// `<font …>`, and their closers) and ASS-style `{\…}` override blocks,
 /// which the renderer does not style, keeping all other text.
 pub fn markup_free(text: &str) -> String {
+    let out = strip_tags(text, &mut NextClose::new('>'), &mut NextClose::new('}'));
+    out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim_matches('\n').to_owned()
+}
+
+fn strip_tags(text: &str, angle: &mut NextClose, brace: &mut NextClose) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find(['<', '{']) {
-        out.push_str(&rest[..index]);
-        let tail = &rest[index..];
-        let close = if tail.starts_with('<') { '>' } else { '}' };
-        let end = tail.find(close);
-        let tag = end.map(|end| &tail[1..end]);
-        let markup_end = match (close, tag, end) {
-            ('>', Some(tag), Some(end)) => {
-                let name = tag.trim_start_matches('/').split([' ', '\t']).next().unwrap_or("").to_ascii_lowercase();
-                matches!(name.as_str(), "i" | "b" | "u" | "s" | "font").then_some(end)
-            }
-            ('}', Some(tag), Some(end)) => tag.starts_with('\\').then_some(end),
-            _ => None,
-        };
-        if let Some(end) = markup_end {
-            rest = &tail[end + 1..];
+    let mut kept = 0;
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(['<', '{']) {
+        let open = from + offset;
+        from = open + 1;
+        let tag = if text[open..].starts_with('<') {
+            angle.after(text, from).filter(|close| is_format_tag(&text[from..*close]))
         } else {
-            out.push_str(&tail[..1]);
-            rest = &tail[1..];
+            brace.after(text, from).filter(|_| text[from..].starts_with('\\'))
+        };
+        if let Some(close) = tag {
+            out.push_str(&text[kept..open]);
+            from = close + 1;
+            kept = from;
         }
     }
-    out.push_str(rest);
-    out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim_matches('\n').to_owned()
+    out.push_str(&text[kept..]);
+    out
+}
+
+/// Whether the text between `<` and `>` is one of SubRip's tags. It reads only the name, because
+/// unmatched openers before one `>` all share its text.
+fn is_format_tag(tag: &str) -> bool {
+    let tag = tag.trim_start_matches('/').as_bytes();
+    ["i", "b", "u", "s", "font"].iter().any(|name| {
+        tag.get(..name.len()).is_some_and(|start| start.eq_ignore_ascii_case(name.as_bytes()))
+            && matches!(tag.get(name.len()), None | Some(b' ' | b'\t'))
+    })
+}
+
+/// Finds the next closing bracket for openers visited in order. The last result is kept while it is still
+/// ahead, so the text is searched once however many openers have no closer of their own.
+struct NextClose {
+    bracket: char,
+    /// The last result, `usize::MAX` when there is none, or 0 before the first search.
+    at: usize,
+    #[cfg(test)]
+    searched: usize,
+}
+
+impl NextClose {
+    fn new(bracket: char) -> Self {
+        NextClose {
+            bracket,
+            at: 0,
+            #[cfg(test)]
+            searched: 0,
+        }
+    }
+
+    /// The position of the first closing bracket at or after `from`, which must be past an opener.
+    fn after(&mut self, text: &str, from: usize) -> Option<usize> {
+        if self.at < from {
+            self.at = text[from..].find(self.bracket).map_or(usize::MAX, |offset| from + offset);
+            #[cfg(test)]
+            {
+                self.searched += self.at.min(text.len()) - from;
+            }
+        }
+        (self.at != usize::MAX).then_some(self.at)
+    }
 }
 
 #[cfg(test)]
@@ -260,6 +302,37 @@ mod tests {
     fn keeps_international_text_and_strips_formatting() {
         let srt = "1\n00:00:01,000 --> 00:00:02,000\n<i>مرحبا</i> <font color=\"#ff0000\">שלום</font>\n{\\an8}नमस्ते 你好 <3 {not a tag}\n";
         assert_eq!(parse_srt(srt).unwrap()[0].text, "مرحبا שלום\nनमस्ते 你好 <3 {not a tag}");
+    }
+
+    #[test]
+    fn malformed_and_unusual_tags_keep_their_text() {
+        for (text, expected) in [
+            ("<I>a</I> <FONT size=1>b</Font>", "a b"),
+            ("<i\tx>a<//b>", "a"),
+            ("<i\nx>a", "<i\nx>a"),
+            ("< i>a<>b<ib>c", "< i>a<>b<ib>c"),
+            ("<<i>a", "<a"),
+            ("<i", "<i"),
+            ("<b <i>a", "a"),
+            ("{\\an8}a{b}{\\c", "a{b}{\\c"),
+            ("{<i>\\}a", "{\\}a"),
+            ("<{\\an8}>a", "<>a"),
+            ("<é>a<fonté>b", "<é>a<fonté>b"),
+        ] {
+            assert_eq!(markup_free(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn closing_brackets_are_searched_for_once() {
+        let openers = 1000;
+        for text in ["<", "{", "<i", "{\\", "<{"].map(|opener| opener.repeat(openers)) {
+            for text in [text.clone(), format!("{text}>"), format!("{text}}}")] {
+                let (mut angle, mut brace) = (NextClose::new('>'), NextClose::new('}'));
+                strip_tags(&text, &mut angle, &mut brace);
+                assert!(angle.searched <= text.len() && brace.searched <= text.len(), "{:?}…", &text[..2]);
+            }
+        }
     }
 
     #[test]
