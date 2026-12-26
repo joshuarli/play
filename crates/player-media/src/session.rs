@@ -591,6 +591,16 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
     out
 }
 
+/// Whether decoders and time bases set up for one reader suit the other. Tags and lengths may differ.
+fn same_streams(a: &dyn symphonia::core::formats::FormatReader, b: &dyn symphonia::core::formats::FormatReader) -> bool {
+    let (a, b) = (pilot_streams(a, &[]), pilot_streams(b, &[]));
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(a, b)| {
+            (a.index, a.kind, &a.codec_name, a.time_base, &a.extradata) == (b.index, b.kind, &b.codec_name, b.time_base, &b.extradata)
+                && (a.width, a.height, a.sample_rate, a.channels) == (b.width, b.height, b.sample_rate, b.channels)
+        })
+}
+
 fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
     use symphonia::core::meta::StandardTag;
     if let Some(standard) = &tag.std {
@@ -1721,23 +1731,6 @@ impl MediaSession {
         if !seconds.is_finite() || seconds < 0.0 {
             return Err(MediaError::Seek("invalid seek target".to_owned()));
         }
-        if self.symphonia_eof && let Some(symphonia) = &self.symphonia {
-            // The fork's mkv reader cannot seek once it has read to the end,
-            // so reopen the file.
-            let Some(path) = self.symphonia_path.clone() else {
-                unreachable!("a symphonia session always carries its path")
-            };
-            let reopened = symphonia_pilot_open(&path)
-                .ok_or_else(|| MediaError::Seek("pilot reopen failed".to_string()))?;
-            *symphonia.borrow_mut() = reopened;
-            self.symphonia_eof = false;
-            self.time_bases = symphonia
-                .borrow()
-                .tracks()
-                .iter()
-                .map(track_time_base)
-                .collect();
-        }
         if let Some(demuxer) = &self.avi {
             use oxideav_core::{Demuxer as _, MediaType};
             let mut demuxer = demuxer.borrow_mut();
@@ -1758,11 +1751,26 @@ impl MediaSession {
                 .map_err(|error| MediaError::Seek(error.to_string()))?;
             return Ok(());
         }
-        if let Some(reader) = &self.symphonia {
+        if let Some(symphonia) = &self.symphonia {
             use symphonia::core::codecs::CodecParameters;
             use symphonia::core::formats::{SeekMode, SeekTo};
             use symphonia::core::units::Timestamp;
-            let mut reader = reader.borrow_mut();
+            let mut current = symphonia.borrow_mut();
+            // The fork's mkv reader cannot seek once it has read to the end, so seek in the file opened
+            // again. It takes over only once that has worked.
+            let mut reopened = None;
+            if self.symphonia_eof {
+                let Some(path) = &self.symphonia_path else {
+                    unreachable!("a symphonia session always carries its path")
+                };
+                let reader = symphonia_pilot_open(path)
+                    .ok_or_else(|| MediaError::Seek("pilot reopen failed".to_string()))?;
+                if !same_streams(&**current, &*reader) {
+                    return Err(MediaError::Seek("the file has changed".to_string()));
+                }
+                reopened = Some(reader);
+            }
+            let reader = reopened.as_mut().unwrap_or(&mut *current);
             // Seek by the video, wherever it is in the list: it can only start at a keyframe, and
             // sound can start anywhere. Cover art is no track here, see `pilot_streams`.
             let mut tracks = reader.tracks().iter();
@@ -1779,6 +1787,10 @@ impl MediaSession {
             reader
                 .seek(SeekMode::Coarse, SeekTo::Timestamp { track_id, ts })
                 .map_err(|error| MediaError::Seek(error.to_string()))?;
+            if let Some(reader) = reopened {
+                *current = reader;
+                self.symphonia_eof = false;
+            }
             return Ok(());
         }
         #[cfg(feature = "test-oracle")]
@@ -2305,6 +2317,81 @@ mod tests {
                 assert_eq!((wrong, after.is_empty()), (0, false), "{name}: of {} packets after {target} s", after.len());
             }
         }
+    }
+
+    /// The second sound track of an ordinary file can be empty, for example.
+    #[test]
+    fn mp4_seeks_leave_a_track_without_samples_alone() {
+        let mut session = open_small("empty-track.mp4");
+        session.seek_seconds(1.5).expect("seeks");
+        let packet = session.read_packet().expect("a packet follows");
+        assert_eq!((packet.stream_index, packet.pts_seconds), (0, Some(1.0)));
+    }
+
+    /// Both files are damaged after the first second. A seek past that place fails after it has moved the sound,
+    /// or has read a fragment.
+    #[test]
+    fn a_failed_mp4_seek_leaves_the_reader_in_place() {
+        for name in ["short-chunk-list.mp4", "damaged-fragment.mp4"] {
+            for before in [0, 3] {
+                let rest = |seek: bool| {
+                    let mut session = open_small(name);
+                    for _ in 0..before {
+                        session.read_packet().expect("reads the start");
+                    }
+                    if seek {
+                        session.seek_seconds(1.5).expect_err("the target is behind the damage");
+                    }
+                    let mut packets = Vec::new();
+                    loop {
+                        match session.read_packet() {
+                            Ok(packet) => packets.push((packet.stream_index, packet.pts_seconds)),
+                            Err(error) => return (packets, error.to_string()),
+                        }
+                    }
+                };
+                let expected = rest(false);
+                assert!(expected.0.len() > 5, "{name}: {expected:?}");
+                assert_eq!(rest(true), expected, "{name} after {before} packets");
+            }
+        }
+    }
+
+    /// The end is where reading was.
+    #[test]
+    fn a_failed_seek_after_the_end_stays_at_the_end() {
+        fn read_to_the_end(session: &mut MediaSession) {
+            while session.read_packet().is_ok() {}
+        }
+        let mut session = open("audio-wav.wav");
+        read_to_the_end(&mut session);
+        session.seek_seconds(1e6).expect_err("past the end");
+        assert!(matches!(session.read_packet(), Err(MediaError::Eof)));
+        session.seek_seconds(0.0).expect("seeks back");
+        session.read_packet().expect("a packet follows");
+
+        let directory = std::env::temp_dir().join(format!("play-changed-file-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a place for the file");
+        let path = directory.join("changing.mp4");
+        std::fs::copy(small("geometry-rotated.mp4"), &path).expect("copies");
+        let mut session = MediaSession::open(path.to_str().unwrap()).expect("opens");
+        read_to_the_end(&mut session);
+        std::fs::copy(small("gradient-high10.mp4"), &path).expect("copies");
+        let error = session.seek_seconds(0.0).expect_err("another file");
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert!(matches!(session.read_packet(), Err(MediaError::Eof)));
+        std::fs::copy(small("geometry-rotated.mp4"), &path).expect("copies");
+        session.seek_seconds(0.0).expect("seeks in the same file");
+        session.read_packet().expect("a packet follows");
+        std::fs::remove_dir_all(&directory).expect("cleans up");
+    }
+
+    fn small(name: &str) -> String {
+        format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn open_small(name: &str) -> MediaSession {
+        MediaSession::open(&small(name)).expect("fixture opens")
     }
 
     /// Each of these files once ended the player.
