@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use player_engine::{EngineStatus, TrackKind};
 use player_core::command::{OscVisibility, OscVisibilityChange};
 use player_media::{ChapterInfo, StreamInfo, StreamKind};
@@ -39,8 +41,8 @@ fn is_cover_art(stream: &StreamInfo) -> bool {
     stream.attached || matches!(stream.codec_name.as_str(), "png" | "bmp" | "tiff" | "webp")
 }
 
-pub fn probe(path: &str) -> Result<Probe, String> {
-    let session = player_media::MediaSession::open(path).map_err(|error| error.to_string())?;
+pub fn probe(path: impl AsRef<Path>) -> Result<Probe, String> {
+    let session = player_media::MediaSession::open(&path).map_err(|error| error.to_string())?;
     let duration = session
         .streams()
         .iter()
@@ -56,7 +58,8 @@ pub fn probe(path: &str) -> Result<Probe, String> {
         .unwrap_or_else(|| session.duration_seconds().unwrap_or(0.0))
         .max(0.0);
     let mut metadata = session.metadata();
-    let format = std::path::Path::new(path)
+    let format = path
+        .as_ref()
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or("")
@@ -143,14 +146,14 @@ pub fn get(app: &App, name: &str) -> Result<NativeValue, String> {
         "path" => Ok(NativeValue::String(
             app.playlist
                 .current_entry()
-                .map(|entry| entry.path.clone())
+                .map(|entry| entry.path.display().to_string())
                 .unwrap_or_default(),
         )),
         "filename" => Ok(NativeValue::String(
             app.playlist
                 .current_entry()
                 .and_then(|entry| {
-                    std::path::Path::new(&entry.path)
+                    entry.path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                 })
@@ -161,7 +164,7 @@ pub fn get(app: &App, name: &str) -> Result<NativeValue, String> {
                 .current_entry()
                 .and_then(|entry| {
                     entry.title.clone().or_else(|| {
-                        std::path::Path::new(&entry.path)
+                        entry.path
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                     })
@@ -849,7 +852,7 @@ fn playlist(app: &App) -> NativeValue {
             .enumerate()
             .map(|(index, entry)| {
                 NativeValue::Map(vec![
-                    ("filename".to_owned(), NativeValue::String(entry.path.clone())),
+                    ("filename".to_owned(), NativeValue::String(entry.path.display().to_string())),
                     (
                         "current".to_owned(),
                         NativeValue::Bool(app.playlist.current() == Some(index)),

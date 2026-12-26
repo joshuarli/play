@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputPath {
@@ -38,7 +38,11 @@ const WRAPPERS: &[&str] = &[
     "rtsp:", "rtmp:", "hls:", "dash:", "smb:",
 ];
 
-pub fn classify_input(input: &str, allow_file_uri: bool) -> Result<InputPath, InputError> {
+/// The path is returned with the bytes it came with. Schemes and wrappers are ASCII, so a name that is not UTF-8 can be
+/// looked at as text for them.
+pub fn classify_input(input: impl AsRef<Path>, allow_file_uri: bool) -> Result<InputPath, InputError> {
+    let path = input.as_ref();
+    let input = path.as_os_str().to_string_lossy();
     if input.is_empty() {
         return Err(InputError::Empty);
     }
@@ -47,7 +51,7 @@ pub fn classify_input(input: &str, allow_file_uri: bool) -> Result<InputPath, In
         let scheme = &input[..pos];
         if valid_scheme(scheme) {
             if scheme.eq_ignore_ascii_case("file") && allow_file_uri {
-                let path = percent_decode(&input[pos + 3..])?;
+                let path = percent_decode(&path.to_str().ok_or(InputError::InvalidFileUri)?[pos + 3..])?;
                 if path.is_empty() {
                     return Err(InputError::InvalidFileUri);
                 }
@@ -64,7 +68,7 @@ pub fn classify_input(input: &str, allow_file_uri: bool) -> Result<InputPath, In
         }
     }
 
-    Ok(InputPath::Local(PathBuf::from(input)))
+    Ok(InputPath::Local(path.to_owned()))
 }
 
 fn valid_scheme(scheme: &str) -> bool {
@@ -125,6 +129,18 @@ mod tests {
                    PathBuf::from("relative:name.mp4"));
         assert_eq!(local("with space and ünïcode.mp4", false),
                    PathBuf::from("with space and ünïcode.mp4"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_keeps_its_bytes_and_is_still_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = |bytes: &'static [u8]| PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+        for name in [&b"caf\xe9.wav"[..], b"\xff://a.wav", b"/m/\xe9/lavfi:a"] {
+            assert_eq!(classify_input(path(name), true), Ok(InputPath::Local(path(name))));
+        }
+        assert_eq!(classify_input(path(b"http://a/\xe9"), true), Err(InputError::RemoteScheme("http".to_string())));
+        assert_eq!(classify_input(path(b"LavFi:\xe9"), true), Err(InputError::Wrapper("lavfi:".to_string())));
+        assert_eq!(classify_input(path(b"file:///m/\xe9"), true), Err(InputError::InvalidFileUri));
     }
 
     #[test]

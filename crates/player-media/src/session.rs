@@ -3,6 +3,7 @@ use std::ffi::{c_int, c_void, CStr, CString};
 use std::marker::PhantomData;
 #[cfg(feature = "test-oracle")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::ptr;
 #[cfg(feature = "test-oracle")]
 use std::slice;
@@ -870,11 +871,11 @@ fn avi_pilot_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer) -> Vec<StreamIn
 }
 
 impl MediaSession {
-    pub fn open(path: &str) -> Result<Self, MediaError> {
-        Self::open_inner(path, true)
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, MediaError> {
+        Self::open_inner(path.as_ref(), true)
     }
 
-    fn open_inner(path: &str, pilot_enabled: bool) -> Result<Self, MediaError> {
+    fn open_inner(path: impl AsRef<Path>, pilot_enabled: bool) -> Result<Self, MediaError> {
         #[cfg(feature = "test-oracle")]
         {
         static QUIET_PROBE_WARNINGS: std::sync::Once = std::sync::Once::new();
@@ -891,7 +892,7 @@ impl MediaSession {
             )));
         }
         }
-        let local = match classify_input(path, false) {
+        let local = match classify_input(path.as_ref(), false) {
             Ok(player_core::input::InputPath::Local(resolved)) => resolved,
             Err(error) => return Err(MediaError::Rejected(error.to_string())),
         };
@@ -992,7 +993,7 @@ impl MediaSession {
         // path never reaches FFmpeg, so no protocol can resolve it.
         // The filename is a probing hint only: the preset custom IO context
         // means libavformat never opens it, so no protocol can resolve it.
-        let url = CString::new(path).ok();
+        let url = CString::new(path.as_ref().as_os_str().as_encoded_bytes()).ok();
         let status = unsafe {
             avformat_open_input(
                 &mut context_ptr,

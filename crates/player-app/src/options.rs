@@ -1,4 +1,7 @@
 use player_output::GpuApi;
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy)]
@@ -11,14 +14,14 @@ pub enum Start {
 
 #[derive(Debug, Clone)]
 pub enum Item {
-    File(String),
-    Playlist(String),
+    File(PathBuf),
+    Playlist(PathBuf),
 }
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    pub files: Vec<String>,
-    pub playlists: Vec<String>,
+    pub files: Vec<PathBuf>,
+    pub playlists: Vec<PathBuf>,
     pub items: Vec<Item>,
     pub ipc: Option<PathBuf>,
     pub idle: bool,
@@ -43,9 +46,9 @@ pub struct Options {
     pub log_file: Option<PathBuf>,
     pub osc: bool,
     pub disable_art: bool,
-    pub sub_files: Vec<String>,
+    pub sub_files: Vec<PathBuf>,
     pub sid: Option<String>,
-    pub audio_files: Vec<String>,
+    pub audio_files: Vec<PathBuf>,
     pub geometry: Option<(i32, i32)>,
     pub quiet: bool,
     pub gpu_api: GpuApi,
@@ -106,13 +109,13 @@ const SCRIPTING: &[&str] = &[
 
 pub const ENVIRONMENT: &str = "PLAYER_OPTIONS";
 
-pub fn with_environment(environment: Option<&str>, args: &[String]) -> Result<Vec<String>, String> {
+pub fn with_environment(environment: Option<&str>, args: &[OsString]) -> Result<Vec<OsString>, String> {
     let mut combined = Vec::new();
     for token in environment.unwrap_or("").split_whitespace() {
         if !token.starts_with("--") {
             return Err(format!("{ENVIRONMENT} holds options only, not '{token}'"));
         }
-        combined.push(token.to_owned());
+        combined.push(token.into());
     }
     combined.extend(args.iter().cloned());
     Ok(combined)
@@ -267,7 +270,8 @@ fn option_kind(name: &str) -> Option<OptionKind> {
     CLI.options.iter().find(|spec| spec.names.contains(&name)).map(|spec| spec.kind)
 }
 
-pub fn help_requested(args: &[String]) -> bool {
+pub fn help_requested(args: &[OsString]) -> bool {
+    let args: Vec<Cow<str>> = args.iter().map(|arg| arg.to_string_lossy()).collect();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -301,7 +305,12 @@ pub fn help_requested(args: &[String]) -> bool {
     false
 }
 
-pub fn parse(args: &[String]) -> Result<Options, String> {
+/// The text of an option's value. Only paths are kept as they were given; no other value works unless it is UTF-8.
+fn text(value: OsString) -> String {
+    value.to_string_lossy().into_owned()
+}
+
+pub fn parse(args: &[OsString]) -> Result<Options, String> {
     if help_requested(args) { return Err("__help__".to_owned()); }
     let mut options = Options::default();
     let mut index = 0;
@@ -309,31 +318,25 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     while index < args.len() {
         let argument = &args[index];
         index += 1;
-        if positional_only {
-            options.files.push(argument.clone());
-            options.items.push(Item::File(argument.clone()));
+        if positional_only || !argument.as_bytes().starts_with(b"--") {
+            options.files.push(argument.into());
+            options.items.push(Item::File(argument.into()));
             continue;
         }
         if argument == "--" {
             positional_only = true;
             continue;
         }
-        if !argument.starts_with("--") {
-            options.files.push(argument.clone());
-            options.items.push(Item::File(argument.clone()));
-            continue;
-        }
-        let (name, inline) = match argument[2..].split_once('=') {
-            Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
-            None => (argument[2..].to_owned(), None),
-        };
+        let mut parts = argument.as_bytes()[2..].splitn(2, |byte| *byte == b'=');
+        let name = String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
+        let inline = parts.next().map(|value| OsStr::from_bytes(value).to_owned());
         if REMOVED.contains(&name.as_str()) {
             return Err(format!("unknown option '--{name}'"));
         }
         if SCRIPTING.contains(&name.as_str()) {
             return Err(format!("option '--{name}' is unsupported: this player has no scripting"));
         }
-        let mut value = |name: &str| -> Result<String, String> {
+        let mut value = |name: &str| -> Result<OsString, String> {
             if let Some(value) = inline.clone() {
                 return Ok(value);
             }
@@ -344,8 +347,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             index += 1;
             Ok(value)
         };
-        let flag = |inline: &Option<String>| -> Result<bool, String> {
-            match inline.as_deref() {
+        let flag = |inline: &Option<OsString>| -> Result<bool, String> {
+            match inline.as_deref().map(OsStr::to_string_lossy).as_deref() {
                 None => Ok(true),
                 Some("yes" | "true" | "1") => Ok(true),
                 Some("no" | "false" | "0") => Ok(false),
@@ -376,13 +379,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             Some(OptionKind::Gate) => options.gui_gate = true,
             Some(OptionKind::ListProtocols) => options.list_protocols = true,
             Some(OptionKind::Frames) => {
-                let count: u64 = value(&name)?
+                let count: u64 = text(value(&name)?)
                     .parse()
                     .map_err(|_| "invalid --frames".to_owned())?;
                 options.frames = (count > 0).then_some(count);
             }
-            Some(OptionKind::AudioDevice) => options.audio_device = Some(value(&name)?),
-            Some(OptionKind::TermPlayingMsg) => options.term_playing_msg = Some(value(&name)?),
+            Some(OptionKind::AudioDevice) => options.audio_device = Some(text(value(&name)?)),
+            Some(OptionKind::TermPlayingMsg) => options.term_playing_msg = Some(text(value(&name)?)),
             Some(OptionKind::LogFile) => options.log_file = Some(PathBuf::from(value(&name)?)),
             Some(OptionKind::Osc) => options.osc = flag(&inline)?,
             Some(OptionKind::NoOsc) => options.osc = false,
@@ -394,34 +397,34 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             Some(OptionKind::Vo) => options.null_video = value(&name)? == "null",
             Some(OptionKind::Ao) => options.null_audio = value(&name)? == "null",
             Some(OptionKind::Hwdec) => {
-                let requested = value(&name)?;
+                let requested = text(value(&name)?);
                 hardware_request(&requested)?;
                 options.hwdec = requested;
             }
-            Some(OptionKind::GpuApi) => options.gpu_api = parse_gpu_api(&value(&name)?)?,
+            Some(OptionKind::GpuApi) => options.gpu_api = parse_gpu_api(&text(value(&name)?))?,
             Some(OptionKind::HwdecCodecs) => {
                 let _ = value(&name)?;
             }
             Some(OptionKind::Ipc) => {
                 options.ipc = Some(PathBuf::from(value(&name)?));
             }
-            Some(OptionKind::Start) => options.start = parse_start(&value(&name)?)?,
+            Some(OptionKind::Start) => options.start = parse_start(&text(value(&name)?))?,
             Some(OptionKind::Volume) => {
-                options.volume = value(&name)?
+                options.volume = text(value(&name)?)
                     .parse()
                     .map_err(|_| "invalid --volume".to_owned())?;
             }
             Some(OptionKind::Mute) => options.muted = flag(&inline)?,
             Some(OptionKind::NoMute) => options.muted = false,
             Some(OptionKind::Playlist) => {
-                let path = value(&name)?;
+                let path = PathBuf::from(value(&name)?);
                 options.playlists.push(path.clone());
                 options.items.push(Item::Playlist(path));
             }
-            Some(OptionKind::SubFile) => options.sub_files.push(value(&name)?),
-            Some(OptionKind::Sid) => options.sid = Some(value(&name)?),
-            Some(OptionKind::AudioFile) => options.audio_files.push(value(&name)?),
-            Some(OptionKind::Geometry) => options.geometry = parse_geometry(&value(&name)?),
+            Some(OptionKind::SubFile) => options.sub_files.push(value(&name)?.into()),
+            Some(OptionKind::Sid) => options.sid = Some(text(value(&name)?)),
+            Some(OptionKind::AudioFile) => options.audio_files.push(value(&name)?.into()),
+            Some(OptionKind::Geometry) => options.geometry = parse_geometry(&text(value(&name)?)),
             Some(OptionKind::Quiet) => options.quiet = true,
             Some(OptionKind::IgnoredValue) if inline.is_none() => {
                 let _ = value(&name)?;
@@ -502,8 +505,8 @@ pub fn help() -> String {
 mod tests {
     use super::*;
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -532,8 +535,8 @@ mod tests {
                     _ if spec.value == "=VALUE" || spec.value.starts_with('=') => "=sample",
                     _ => "",
                 };
-                let argument = format!("--{name}{value}");
-                parse(std::slice::from_ref(&argument)).unwrap_or_else(|error| panic!("{argument}: {error}"));
+                let argument = OsString::from(format!("--{name}{value}"));
+                parse(std::slice::from_ref(&argument)).unwrap_or_else(|error| panic!("{argument:?}: {error}"));
             }
         }
         for example in CLI.examples {
@@ -542,7 +545,7 @@ mod tests {
             assert!(help().contains(&example.join(" ")));
         }
         assert!(parse(&args(&["--volume=bad", "-h"])).unwrap_err() == "__help__");
-        assert_eq!(parse(&args(&["--", "-h"])).unwrap().files, vec!["-h"]);
+        assert_eq!(parse(&args(&["--", "-h"])).unwrap().files, [PathBuf::from("-h")]);
         assert_eq!(parse(&args(&["--log-file", "-h"])).unwrap().log_file, Some(PathBuf::from("-h")));
         assert_eq!(parse(&args(&["--version", "--help"])).unwrap_err(), "__version__");
         assert_eq!(parse(&args(&["--volume", "--help"])).unwrap_err(), "__help__");
@@ -567,7 +570,7 @@ mod tests {
         let options = parse(&combined).expect("combined options parse");
         assert_eq!(options.volume, 70.0);
         assert_eq!(options.fullscreen, Some(false));
-        assert_eq!(options.files, vec!["a.mkv".to_owned()]);
+        assert_eq!(options.files, [PathBuf::from("a.mkv")]);
         assert_eq!(with_environment(None, &args(&["b.mp4"])).unwrap(), args(&["b.mp4"]));
     }
 
@@ -614,14 +617,31 @@ mod tests {
         assert_eq!(on.ipc, Some(PathBuf::from("/tmp/s")));
         assert!(matches!(on.start, Start::Relative(seconds) if seconds == 90.0));
         assert_eq!(on.volume, 55.5);
-        assert_eq!(on.playlists, ["q.m3u"]);
-        assert_eq!(on.sub_files, ["a.srt", "b.srt"]);
+        assert_eq!(on.playlists, [PathBuf::from("q.m3u")]);
+        assert_eq!(on.sub_files, ["a.srt", "b.srt"].map(PathBuf::from));
         assert_eq!(on.sid.as_deref(), Some("2"));
-        assert_eq!(on.audio_files, ["x.flac"]);
+        assert_eq!(on.audio_files, [PathBuf::from("x.flac")]);
         assert_eq!(on.geometry, Some((640, 480)));
         assert_eq!(on.hwdec, "auto");
-        assert_eq!(on.files, ["a.mkv"]);
+        assert_eq!(on.files, [PathBuf::from("a.mkv")]);
         assert!(matches!(on.items.as_slice(), [Item::Playlist(list), Item::File(file)] if list == "q.m3u" && file == "a.mkv"));
+    }
+
+    #[test]
+    fn paths_that_are_not_utf8_keep_their_bytes() {
+        let args = [&b"caf\xe9.wav"[..], b"--sub-file=\xe9=.srt", b"--playlist", b"\xe9.m3u", b"--audio-file=\xe9.wav",
+                    b"--log-file=\xe9.log", b"--input-ipc-server=\xe9.sock", b"--\xe9", b"--", b"--\xe9.wav"]
+            .map(|arg| OsStr::from_bytes(arg).to_owned());
+        let path = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
+        let options = parse(&with_environment(None, &args).unwrap()).unwrap();
+        assert_eq!(options.files, [path(b"caf\xe9.wav"), path(b"--\xe9.wav")]);
+        assert_eq!(options.playlists, [path(b"\xe9.m3u")]);
+        assert_eq!(options.sub_files, [path(b"\xe9=.srt")]);
+        assert_eq!(options.audio_files, [path(b"\xe9.wav")]);
+        assert_eq!((options.log_file, options.ipc), (Some(path(b"\xe9.log")), Some(path(b"\xe9.sock"))));
+        assert!(!help_requested(&args));
+        let volume = OsStr::from_bytes(b"--volume=\xe9").to_owned();
+        assert_eq!(parse(&[volume]).unwrap_err(), "invalid --volume");
     }
 
     #[test]
@@ -711,6 +731,6 @@ mod hwdec_tests {
         for name in ["vaapi", "vaapi-copy"] {
             assert_eq!(hardware_request(name).unwrap(), player_media::HwRequest::VaApi);
         }
-        assert!(parse(&["--hwdec=imaginary-decoder".to_owned()]).is_err());
+        assert!(parse(&["--hwdec=imaginary-decoder".into()]).is_err());
     }
 }

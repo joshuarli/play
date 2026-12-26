@@ -3,6 +3,7 @@ use crate::sys::*;
 use std::ffi::{c_int, c_void};
 #[cfg(any(feature = "test-oracle", target_os = "linux", test))]
 use std::ffi::CString;
+use std::path::Path;
 use std::ptr;
 
 pub const AVCOL_SPC_UNSPECIFIED: c_int = 2;
@@ -880,7 +881,7 @@ fn rav1d_decoder() -> Result<rav1d::rust_api::Decoder, String> {
 }
 
 impl VideoSession {
-    pub fn open(path: &str, stream_index: usize, hw: HwRequest) -> Result<Self, String> {
+    pub fn open(path: impl AsRef<Path>, stream_index: usize, hw: HwRequest) -> Result<Self, String> {
         #[cfg(any(feature = "test-oracle", target_os = "linux"))]
         {
         // SAFETY: avcodec_version reads a constant and has no preconditions.

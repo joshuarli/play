@@ -11,6 +11,7 @@ use player_core::eprintln;
 use player_output::GpuApi;
 use player_media::{MediaError, MediaSession, Packet as MediaPacket, StreamInfo, StreamKind as MediaKind};
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -30,15 +31,15 @@ pub struct EngineDemux {
 }
 
 impl EngineDemux {
-    pub fn open(path: &str) -> Result<Self, String> {
-        Self::open_with_video(path, true)
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_with_video(path.as_ref(), true)
     }
 
-    pub fn open_audio_only(path: &str) -> Result<Self, String> {
-        Self::open_with_video(path, false)
+    pub fn open_audio_only(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_with_video(path.as_ref(), false)
     }
 
-    fn open_with_video(path: &str, include_video: bool) -> Result<Self, String> {
+    fn open_with_video(path: &Path, include_video: bool) -> Result<Self, String> {
         let session = MediaSession::open(path).map_err(|err| err.to_string())?;
         let mut audio = Vec::new();
         let mut selected_video = None;
@@ -57,17 +58,17 @@ impl EngineDemux {
         }
         let selected = audio.first().copied();
         if selected.is_none() && !include_video {
-            return Err(format!("{path} has no audio stream"));
+            return Err(format!("{} has no audio stream", path.display()));
         }
         if let Some(selected) = selected {
             let info = stream_info(&session, selected)
-                .ok_or_else(|| format!("{path} has no usable audio format"))?;
+                .ok_or_else(|| format!("{} has no usable audio format", path.display()))?;
             if info.sample_rate <= 0 || info.channels <= 0 {
-                return Err(format!("{path} has no usable audio format"));
+                return Err(format!("{} has no usable audio format", path.display()));
             }
         }
         if selected.is_none() && selected_video.is_none() {
-            return Err(format!("{path} has no playable streams"));
+            return Err(format!("{} has no playable streams", path.display()));
         }
         let duration = session.duration_seconds().unwrap_or(0.0).max(0.0);
         Ok(EngineDemux {
@@ -486,7 +487,7 @@ enum WorkerCommand {
     DisableAudio,
     Stop,
     SelectSub(Option<usize>),
-    AddSub(String, mpsc::Sender<Result<(), String>>),
+    AddSub(PathBuf, mpsc::Sender<Result<(), String>>),
     SetSubVisible(bool),
 }
 
@@ -521,20 +522,20 @@ impl Default for StartState {
 }
 
 impl SchedulerEngine {
-    pub fn load(path: &str, kind: SinkKind, start: StartState) -> Result<Self, String> {
-        Self::start(path, kind, start, true, true)
+    pub fn load(path: impl AsRef<Path>, kind: SinkKind, start: StartState) -> Result<Self, String> {
+        Self::start(path.as_ref(), kind, start, true, true)
     }
 
-    pub fn load_null_video(path: &str, kind: SinkKind, start: StartState) -> Result<Self, String> {
-        Self::start(path, kind, start, true, false)
+    pub fn load_null_video(path: impl AsRef<Path>, kind: SinkKind, start: StartState) -> Result<Self, String> {
+        Self::start(path.as_ref(), kind, start, true, false)
     }
 
-    pub fn load_audio_only(path: &str, kind: SinkKind, start: StartState) -> Result<Self, String> {
-        Self::start(path, kind, start, false, false)
+    pub fn load_audio_only(path: impl AsRef<Path>, kind: SinkKind, start: StartState) -> Result<Self, String> {
+        Self::start(path.as_ref(), kind, start, false, false)
     }
 
     fn start(
-        path: &str,
+        path: &Path,
         kind: SinkKind,
         start: StartState,
         include_video: bool,
@@ -624,9 +625,9 @@ impl SchedulerEngine {
         self.select_sub(Some(position));
     }
 
-    pub fn add_sub(&self, path: &str) -> Result<(), String> {
+    pub fn add_sub(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send(WorkerCommand::AddSub(path.to_owned(), reply_tx));
+        self.send(WorkerCommand::AddSub(path.as_ref().to_owned(), reply_tx));
         reply_rx
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| "subtitle load timed out".to_owned())?
@@ -692,7 +693,7 @@ type BuiltWorker = (
 );
 
 struct WorkerSetup {
-    path: String,
+    path: PathBuf,
     kind: SinkKind,
     start: StartState,
     include_video: bool,
@@ -723,7 +724,7 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
         let (sink, audio, audio_output): (Box<dyn AudioSink>, EngineAudio, Option<&'static str>) =
             if let Some(selected) = demux.selected_audio_stream() {
                 let info = demux.stream_info(selected).ok_or_else(|| {
-                    format!("{path} has no usable audio format")
+                    format!("{} has no usable audio format", path.display())
                 })?;
                 let layout = player_audio::decode::target_layout(&info)?;
                 let sink: Box<dyn AudioSink> = match &kind {

@@ -82,21 +82,23 @@ impl EngineSub {
         })
     }
 
-    pub fn open_external(path: &str) -> Result<Self, String> {
-        let extension = std::path::Path::new(path)
+    pub fn open_external(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let shown = path.display();
+        let extension = path
             .extension()
             .map(|extension| extension.to_string_lossy().to_lowercase());
         if extension.as_deref() != Some("srt") {
-            return Err(format!("unsupported subtitle file '{path}'; only SubRip (.srt) is supported"));
+            return Err(format!("unsupported subtitle file '{shown}'; only SubRip (.srt) is supported"));
         }
-        let content = read_bounded(Path::new(path), MAX_SUBTITLE_BYTES)
-            .map_err(|error| format!("cannot read subtitle file '{path}': {error}"))?;
-        let text = String::from_utf8(content).map_err(|_| format!("subtitle file '{path}' is not UTF-8"))?;
-        let cues = parse_srt(&text).map_err(|error| format!("subtitle file '{path}': {error}"))?;
-        let title = std::path::Path::new(path)
+        let content = read_bounded(path, MAX_SUBTITLE_BYTES)
+            .map_err(|error| format!("cannot read subtitle file '{shown}': {error}"))?;
+        let text = String::from_utf8(content).map_err(|_| format!("subtitle file '{shown}' is not UTF-8"))?;
+        let cues = parse_srt(&text).map_err(|error| format!("subtitle file '{shown}': {error}"))?;
+        let title = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_owned());
+            .unwrap_or_else(|| shown.to_string());
         Ok(EngineSub {
             source: SubTrack { stream: None, language: None, title: Some(title) },
             cues,
