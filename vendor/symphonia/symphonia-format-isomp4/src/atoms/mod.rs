@@ -595,6 +595,13 @@ pub trait Atom: Sized {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, header: &AtomHeader) -> Result<Self>;
 }
 
+/// A place among the atoms, from [`AtomIterator::place`].
+pub(crate) struct Place {
+    pending: Option<AtomHeader>,
+    pos: u64,
+    finished: bool,
+}
+
 /// An ISO Base Media File Format (ISOBMFF) Atom iterator supporting hierarchical traversal.
 pub struct AtomIterator<R: ReadAtom> {
     /// The inner reader.
@@ -795,6 +802,29 @@ impl<R: ReadAtom> AtomIterator<R> {
                 Err(AtomError::UnknownAtomSize)
             }
         }
+    }
+
+    /// Get the place of the iterator among the atoms, to go back to later. There must be no parent
+    /// atom.
+    pub(crate) fn place(&self) -> Place {
+        debug_assert!(self.stack.is_empty());
+        Place { pending: self.pending, pos: self.reader.pos(), finished: self.finished }
+    }
+
+    /// Go back to an earlier place.
+    pub(crate) fn go_back(&mut self, place: Place) -> Result<()>
+    where
+        R: MediaSource,
+    {
+        self.pending = place.pending;
+        self.finished = place.finished;
+
+        // Otherwise, raw data may be read next, and the caller resynchronizes the reader.
+        if self.pending.is_none() && !self.finished {
+            self.seek_reader(place.pos)?;
+        }
+
+        Ok(())
     }
 
     /// End iteration. No more atoms will be returned, but raw data can still be read from any
