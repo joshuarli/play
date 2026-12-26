@@ -2454,6 +2454,12 @@ def gate_release(results, args):
                   tail((proc.stdout + proc.stderr).splitlines(), 20))
 
 
+def check_cargo_test(results, name, proc):
+    """Print what the test binaries wrote, so the log names every test that ran and every one that failed."""
+    print(proc.stdout, flush=True)
+    results.check(name, proc.returncode == 0, tail(proc.stderr.splitlines(), 20))
+
+
 def gate_linux_rust_link(results, args):
     nm = subprocess.run(["nm", str(MPV)], capture_output=True, text=True,
                         timeout=30).stdout
@@ -2476,8 +2482,7 @@ def gate_linux_rust_link(results, args):
             "RUSTFLAGS": "-C target-feature=-crt-static",
         },
     )
-    results.check("linux-rust-link: cargo test", proc.returncode == 0,
-                  tail((proc.stdout + proc.stderr).splitlines(), 20))
+    check_cargo_test(results, "linux-rust-link: cargo test", proc)
     with Mpv(["--vo=null", "--ao=null", "--hwdec=no"]) as mpv:
         mpv.load(fixture_path(fixture_entry("h264")))
         mpv.wait_event("file-loaded", timeout=10)

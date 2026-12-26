@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -52,6 +53,16 @@ class ExitCodeTest(unittest.TestCase):
             failing.check("b", False, "why")
             self.assertEqual(passing.finish(), 0)
             self.assertEqual(failing.finish(), 1)
+
+    def test_a_failing_cargo_run_names_the_failed_test_and_the_reason(self):
+        results = harness.Results()
+        lines = [f"error: line {number}" for number in range(40)]
+        proc = subprocess.CompletedProcess([], 101, "test last_frame ... FAILED\n", "\n".join(lines))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            harness.check_cargo_test(results, "cargo test", proc)
+        self.assertIn("test last_frame ... FAILED", out.getvalue())
+        self.assertIn("FAIL cargo test: ", out.getvalue())
+        self.assertIn("error: line 39", out.getvalue())
 
     def test_no_gate_prints_usage_and_exits_two(self):
         code, _, err = run_main(["run.sh"])
