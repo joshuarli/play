@@ -144,15 +144,9 @@ pub struct Stats {
     pub last_presented_pts_ns: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct InFlightSeek {
-    generation: u64,
-    target: f64,
-}
-
 const PUMP_PACKETS_PER_STEP: usize = 8;
 const SEEK_PUMP_LIMIT: usize = 16384;
-const SEEK_FRAME_TOLERANCE: f64 = 0.04;
+const SEEK_TIME_ROUNDING: f64 = 0.001;
 const SEEK_AUDIO_PRIMING: f64 = 0.2;
 const SEEK_PREROLL_CHUNKS: u64 = 8;
 const SUBTITLE_PRIME_WINDOW: f64 = 30.0;
@@ -178,6 +172,8 @@ pub struct Scheduler<D, A, V, AO, VO> {
     output_cursor: f64,
     video_cursor: f64,
     eof_seen: bool,
+    /// The video decoder was told that no packets follow. A flush takes that back.
+    video_finished: bool,
     stats: Stats,
     failure: Option<String>,
     subs: Vec<EngineSub>,
@@ -185,7 +181,8 @@ pub struct Scheduler<D, A, V, AO, VO> {
     subs_visible: bool,
     audio_disabled: bool,
     sub_cursor: f64,
-    in_flight_seek: Option<InFlightSeek>,
+    /// The generation of a seek that has not shown its first frame yet.
+    in_flight_seek: Option<u64>,
 }
 
 impl<D, A, V, AO, VO> Scheduler<D, A, V, AO, VO>
@@ -219,6 +216,7 @@ where
             output_cursor: 0.0,
             video_cursor: 0.0,
             eof_seen: false,
+            video_finished: false,
             stats: Stats::default(),
             failure: None,
             subs: Vec::new(),
@@ -266,18 +264,13 @@ where
             PresentOutcome::Discarded => self.stats.discarded += 1,
         }
         self.stats.last_presented_pts_ns = Some((pts * 1e9).round() as i64);
-        if self
-            .in_flight_seek
-            .is_some_and(|seek| pts >= seek.target - SEEK_FRAME_TOLERANCE)
-        {
-            self.complete_seek();
-        }
+        self.complete_seek();
         Ok(())
     }
 
     fn complete_seek(&mut self) {
-        if let Some(seek) = self.in_flight_seek.take() {
-            self.stats.seek_completed_generation = seek.generation;
+        if let Some(generation) = self.in_flight_seek.take() {
+            self.stats.seek_completed_generation = generation;
         }
     }
 
@@ -299,7 +292,17 @@ where
         let outstanding = self.pending_frames.len() as u64 + self.video.undrained();
         self.stats.flushed += outstanding;
         self.video.flush();
+        self.video_finished = false;
         self.pending_frames.clear();
+    }
+
+    /// Frames the video decoder still holds when the demuxer ends. Playback can reach the end again after a seek
+    /// already did, so only the first call after a flush finishes the decoder.
+    fn finish_video(&mut self) -> Result<Vec<DecodedFrame>, String> {
+        if std::mem::replace(&mut self.video_finished, true) {
+            return self.video.drain();
+        }
+        self.video.finish()
     }
 
     pub fn speed(&self) -> f64 {
@@ -414,6 +417,7 @@ where
 
     pub fn step(&mut self, now: f64) {
         self.stats.steps += 1;
+        self.observe(now);
         self.run_commands(now);
         self.observe(now);
         match *self.machine.state() {
@@ -439,6 +443,13 @@ where
                     if self.machine.apply(event).is_ok() {
                         self.clock.set_paused(pause, now);
                         self.audio_out.set_paused(pause);
+                        if pause && self.in_flight_seek.is_some() {
+                            if let Err(message) = self.present_paused(now) {
+                                self.fail(message);
+                                return;
+                            }
+                            self.complete_seek();
+                        }
                     } else {
                         self.stats.commands_ignored += 1;
                     }
@@ -549,6 +560,7 @@ where
         }
         self.demux.seek(target);
         self.audio_out.flush();
+        self.observe(now);
         self.audio_backlog.clear();
         self.startup_audio.clear();
         self.prerolling_video = false;
@@ -593,6 +605,13 @@ where
                 }
                 DemuxEvent::Eof => {
                     self.eof_seen = true;
+                    match self.finish_video() {
+                        Ok(frames) => self.queue_from(target, frames),
+                        Err(message) => {
+                            self.fail(message);
+                            return;
+                        }
+                    };
                     break;
                 }
                 DemuxEvent::Error(message) => {
@@ -602,7 +621,7 @@ where
             }
         }
         self.stats.seeks_completed += 1;
-        self.in_flight_seek = Some(InFlightSeek { generation, target });
+        self.in_flight_seek = Some(generation);
         self.clock
             .seek_rebase(target, now + preroll_start.elapsed().as_secs_f64());
         let _ = self.machine.apply(Event::SeekDone);
@@ -613,7 +632,7 @@ where
             }
             self.complete_seek();
         }
-        if self.eof_seen {
+        if self.eof_seen && self.pending_frames.is_empty() {
             self.complete_seek();
         }
         if self.eof_seen && resume == SeekResume::Playing {
@@ -626,7 +645,7 @@ where
         let chosen = self
             .pending_frames
             .iter()
-            .position(|frame| frame.pts > position + 0.001)
+            .position(|frame| frame.pts > position + SEEK_TIME_ROUNDING)
             .map(|index| index.saturating_sub(1))
             .unwrap_or_else(|| self.pending_frames.len().saturating_sub(1));
         let stale: Vec<DecodedFrame> = self.pending_frames.drain(..chosen).collect();
@@ -718,19 +737,29 @@ where
                 let mut packet = packet;
                 packet.pts = Some(pts);
                 self.video.send(packet)?;
-                for frame in self.video.drain()? {
-                    self.video_cursor = self.video_cursor.max(frame.pts);
-                    if frame.pts < target - SEEK_FRAME_TOLERANCE {
-                        self.drop_late(frame);
-                        continue;
-                    }
-                    *have_video = true;
-                    self.pending_frames.push_back(frame);
-                }
+                let frames = self.video.drain()?;
+                *have_video |= self.queue_from(target, frames);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Queues the frame a seek to `target` lands on and those after it. Returns whether a frame at or after the target
+    /// has arrived, because only then is the newest frame at or before it known.
+    fn queue_from(&mut self, target: f64, frames: Vec<DecodedFrame>) -> bool {
+        let mut reached = false;
+        for frame in frames {
+            self.video_cursor = self.video_cursor.max(frame.pts);
+            reached |= frame.pts >= target - SEEK_TIME_ROUNDING;
+            if frame.pts <= target + SEEK_TIME_ROUNDING {
+                while let Some(earlier) = self.pending_frames.pop_front() {
+                    self.drop_late(earlier);
+                }
+            }
+            self.pending_frames.push_back(frame);
+        }
+        reached
     }
 
     fn feed_output(&mut self) -> bool {
@@ -816,6 +845,10 @@ where
             && self.audio_out.queued_seconds() < AUDIO_HIGH_WATER
     }
 
+    fn packets_wanted(&self, now: f64) -> bool {
+        self.backlog_seconds() < AUDIO_BACKLOG_LIMIT && (self.audio_wanted() || self.video_wanted(now))
+    }
+
     pub fn next_wakeup(&self, now: f64) -> Option<f64> {
         let state = *self.machine.state();
         if !matches!(state, State::Playing | State::Draining) {
@@ -835,10 +868,10 @@ where
         if self.prerolling_video {
             return Some(0.0);
         }
-        if state == State::Playing && (self.audio_wanted() || self.video_wanted(now)) {
+        if state == State::Playing && self.packets_wanted(now) {
             return Some(0.0);
         }
-        if self.has_active_audio() {
+        if self.has_active_audio() && self.clock.is_audio_driven() {
             let queued = self.audio_out.queued_seconds();
             wait = wait.min(if queued > AUDIO_LOW_WATER {
                 queued - AUDIO_LOW_WATER
@@ -853,9 +886,7 @@ where
         if self.feed_output() {
             return;
         }
-        let audio_wanted = self.audio_wanted();
-        let backlog_full = self.backlog_seconds() >= AUDIO_BACKLOG_LIMIT;
-        if !self.prerolling_video && (backlog_full || !(audio_wanted || self.video_wanted(now))) {
+        if !self.prerolling_video && !self.packets_wanted(now) {
             self.present_due(now);
             self.observe(now);
             return;
@@ -887,7 +918,7 @@ where
                             return;
                         }
                     }
-                    match self.video.finish() {
+                    match self.finish_video() {
                         Ok(frames) => {
                             for frame in frames {
                                 self.pending_frames.push_back(frame);
@@ -989,6 +1020,7 @@ where
     }
 
     fn present_due(&mut self, now: f64) {
+        let draining = *self.machine.state() == State::Draining;
         let position = self.clock.position(now);
         while let Some(frame) = self.pending_frames.pop_front() {
             match judge_frame(frame.pts, position) {
@@ -996,13 +1028,14 @@ where
                     self.pending_frames.push_front(frame);
                     break;
                 }
-                FrameVerdict::Present => {
+                // The last picture stays on screen after the end, so it shows even when it arrives late.
+                FrameVerdict::DropLate if !(draining && self.pending_frames.is_empty()) => self.drop_late(frame),
+                FrameVerdict::Present | FrameVerdict::DropLate => {
                     if let Err(message) = self.present_frame(frame) {
                         self.fail(message);
                         return;
                     }
                 }
-                FrameVerdict::DropLate => self.drop_late(frame),
             }
         }
     }

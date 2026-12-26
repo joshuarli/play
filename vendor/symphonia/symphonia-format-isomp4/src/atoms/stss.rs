@@ -5,14 +5,32 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use crate::atoms::limits::*;
 use crate::atoms::{Atom, AtomHeader, AtomIterator, ReadAtom, Result};
 
-#[allow(dead_code)]
+/// Sync sample atom.
 #[derive(Debug)]
-pub struct StssAtom {}
+pub struct StssAtom {
+    /// The sample numbers, counted from 0 and ascending, from which decoding can start.
+    pub sample_nums: Vec<u32>,
+}
 
 impl Atom for StssAtom {
-    fn read<R: ReadAtom>(_reader: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
-        todo!()
+    fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
+        let (_, _) = it.read_extended_header()?;
+
+        let entry_count = it.read_u32()?;
+
+        // Limit the maximum initial capacity to prevent malicious files from using all the
+        // available memory.
+        let mut sample_nums =
+            Vec::with_capacity(MAX_TABLE_INITIAL_CAPACITY.min(entry_count as usize));
+
+        for _ in 0..entry_count {
+            // The atom counts samples from 1.
+            sample_nums.push(it.read_u32()?.saturating_sub(1));
+        }
+
+        Ok(StssAtom { sample_nums })
     }
 }
