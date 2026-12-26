@@ -50,8 +50,6 @@ pub struct TrackState {
     next_sample_pos: u64,
     /// The base position of the last sample.
     base_pos: Option<u64>,
-    /// The next sample and all that follow are past the end of the file, which was cut short.
-    is_cut_off: bool,
 }
 
 fn gcd(mut a: u64, mut b: u64) -> u64 {
@@ -197,7 +195,6 @@ impl TrackState {
             next_sample: 0,
             next_sample_pos: 0,
             base_pos: None,
-            is_cut_off: false,
         };
 
         (state, track)
@@ -267,8 +264,8 @@ pub struct IsoMp4Reader<'s> {
     moov: Arc<MoovAtom>,
     /// The total length of the stream, if known. A file that is still being written gets longer.
     total_len: Option<u64>,
-    /// An error said that the file was cut short.
-    is_cut_reported: bool,
+    /// The segment that an error last said ends after the file does.
+    last_cut_seg: Option<usize>,
     /// Where the edit list of each track puts its media.
     placements: Arc<[Placement]>,
     /// The time of each track that the fragments state for the start of the stream.
@@ -541,7 +538,7 @@ impl<'s> IsoMp4Reader<'s> {
             segs,
             moov,
             total_len,
-            is_cut_reported: false,
+            last_cut_seg: None,
             placements,
             origins,
         })
@@ -556,10 +553,6 @@ impl<'s> IsoMp4Reader<'s> {
         // timestamp. This may be important if video tracks are ever decoded (i.e., DTS vs. PTS).
 
         for (state, track) in self.track_states.iter().zip(&self.tracks) {
-            if state.is_cut_off {
-                continue;
-            }
-
             // Get the timebase of the track used to calculate the presentation time.
             let tb = track.time_base.expect("track always created with a timebase");
 
@@ -659,7 +652,8 @@ impl<'s> IsoMp4Reader<'s> {
         Ok(Some(SampleDataInfo { pos, len: sample_data_desc.size }))
     }
 
-    /// Returns `true` if the sample is not in the file, and neither is the last one of its track.
+    /// Returns `true` if the sample is not in the file, and neither is the last one of its track in
+    /// that segment.
     fn is_cut_off(&mut self, next: &NextSampleInfo, sample: &SampleDataInfo) -> bool {
         let is_past_end = |pos: u64, len: Option<u64>| len.is_some_and(|len| pos > len);
         let sample_end = sample.pos.saturating_add(u64::from(sample.len));
@@ -937,7 +931,6 @@ impl<'s> IsoMp4Reader<'s> {
         track.next_sample = seek_loc.sample_num;
         track.next_sample_pos = sample_pos;
         track.base_pos = Some(data_desc.base_pos);
-        track.is_cut_off = false;
 
         debug!(
             "seeked track_num={} (track_id={}) to packet_ts={} (delta={})",
@@ -994,17 +987,10 @@ impl FormatReader for IsoMp4Reader<'_> {
                 // more segments coming. If the stream is seekable it might be fragmented and no
                 // segments are found in the moov atom. Iterate atoms until a new segment is found
                 // or the end-of-stream is reached
-                if self.try_read_more_segments()? {
-                    continue;
+                if !self.try_read_more_segments()? {
+                    return Ok(None);
                 }
-
-                // Say once that there should have been more.
-                if !self.is_cut_reported && self.track_states.iter().any(|track| track.is_cut_off) {
-                    self.is_cut_reported = true;
-                    return decode_error("isomp4: partial file, the rest is missing");
-                }
-
-                return Ok(None);
+                continue;
             };
 
             // Get the position and length information of the next sample.
@@ -1017,7 +1003,25 @@ impl FormatReader for IsoMp4Reader<'_> {
                 break (next, sample);
             }
 
-            self.track_states[next.track_num].is_cut_off = true;
+            // Leave out the rest of the segment. More may follow, if it is only its position that is
+            // damaged.
+            let track = &mut self.track_states[next.track_num];
+            track.next_sample = self.segs[next.seg_idx].track_sample_range(next.track_num).end;
+            track.base_pos = None;
+
+            // One error is enough for all tracks.
+            if self.last_cut_seg.replace(next.seg_idx) != Some(next.seg_idx) {
+                let atom_end = self.iter.pending().and_then(|atom| atom.end());
+
+                return if self.moov.is_fragmented()
+                    && atom_end.is_some_and(|end| Some(end) < self.total_len)
+                {
+                    decode_error("isomp4: fragment is not in the file")
+                }
+                else {
+                    decode_error("isomp4: partial file, the rest is missing")
+                };
+            }
         };
 
         let data =

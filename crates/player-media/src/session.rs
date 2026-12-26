@@ -2546,6 +2546,35 @@ mod tests {
     }
 
     #[test]
+    fn a_misplaced_part_of_an_mp4_does_not_end_the_track() {
+        let mut parts = std::fs::read(small("late-sound-parts.mp4")).expect("fixture reads");
+        // The pictures of the second part.
+        let word = |bytes: &[u8], name: &[u8], from: usize| {
+            from + bytes[from..].windows(4).position(|word| word == name).expect("an atom")
+        };
+        let second = word(&parts, b"moof", word(&parts, b"moof", 0) + 4);
+        let offset = word(&parts, b"trun", second) + 12;
+        parts[offset..offset + 4].copy_from_slice(&i32::MAX.to_be_bytes());
+        with_bytes("misplaced", &parts, |mut session| {
+            let (mut pictures, mut errors) = (Vec::new(), Vec::new());
+            loop {
+                match session.read_packet() {
+                    Ok(packet) if packet.stream_index == 0 => {
+                        pictures.push((packet.pts_seconds.expect("a time") * 10.0).round() as i64);
+                    }
+                    Ok(_) => {}
+                    Err(MediaError::Eof) => break,
+                    Err(err) => errors.push(err.to_string()),
+                }
+            }
+            pictures.sort_unstable();
+            assert_eq!(pictures, Vec::from_iter((0..10).chain(20..40)));
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("not in the file"), "{errors:?}");
+        });
+    }
+
+    #[test]
     fn a_missing_part_of_an_mp4_leaves_a_gap() {
         let parts = std::fs::read(small("late-sound-parts.mp4")).expect("fixture reads");
         let mut kept = atoms(&parts);

@@ -485,7 +485,7 @@ impl<'s> MkvReader<'s> {
                 while num_errors < 4 {
                     match self.next_packet() {
                         Ok(Some(packet)) => {
-                            let end = packet.pts.get().max(0) as u64 + packet.dur.get();
+                            let end = (packet.pts.get().max(0) as u64).saturating_add(packet.dur.get());
                             let last = ends.entry(packet.track_id).or_insert(0);
                             *last = end.max(*last);
                         }
