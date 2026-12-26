@@ -2,10 +2,9 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-FIXTURES="$ROOT/.work/fixtures"
-TMP="$ROOT/.work/tmp"
+ACTIVE_FIXTURES="$ROOT/.work/fixtures"
 TRACKED_MANIFEST="$ROOT/tests/fixtures/manifest.json"
-MANIFEST="$FIXTURES/manifest.json"
+STAGING="$ROOT/tests/fixtures/staging.py"
 FFMPEG=${FFMPEG:-ffmpeg}
 FFPROBE=${FFPROBE:-ffprobe}
 
@@ -23,9 +22,19 @@ esac
 
 python3 "$ROOT/tests/fixtures/check-capabilities.py" "$FFMPEG" "$FFPROBE"
 
-mkdir -p "$TMP"
-rm -rf "$FIXTURES"
-mkdir -p "$FIXTURES"
+STAGE=$(python3 "$STAGING" create "$ROOT")
+PUBLISHED=0
+cleanup_stage() {
+    local status=$?
+    if ! python3 "$STAGING" cleanup "$ROOT" "$STAGE" "$PUBLISHED"; then
+        printf 'warning: fixture staging cleanup failed; inspect %s\n' "$STAGE" >&2
+    fi
+    return "$status"
+}
+trap cleanup_stage EXIT
+FIXTURES="$STAGE/fixtures"
+TMP="$STAGE/tmp"
+MANIFEST="$FIXTURES/manifest.json"
 
 ff() {
     local output="${!#}"
@@ -263,7 +272,7 @@ data[:512] = b"\0" * 512
 target.write_bytes(bytes(data))
 PY
 
-python3 - "$FIXTURES" "$MANIFEST" "$FFPROBE" <<'PY'
+COUNT=$(python3 - "$FIXTURES" "$MANIFEST" "$FFPROBE" <<'PY'
 import hashlib, json, pathlib, subprocess, sys
 
 fixtures = pathlib.Path(sys.argv[1])
@@ -415,8 +424,15 @@ manifest = {
     "fixtures": entries,
 }
 manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-print(f"wrote {len(entries)} fixtures to {manifest_path}")
+print(len(entries))
 PY
+)
+
+python3 "$STAGING" publish "$ROOT" "$STAGE"
+PUBLISHED=1
+FIXTURES="$ACTIVE_FIXTURES"
+MANIFEST="$FIXTURES/manifest.json"
+printf 'wrote %s fixtures to %s\n' "$COUNT" "$MANIFEST"
 
 if [ "${1:-}" = "--write-manifest" ]; then
     cp "$MANIFEST" "$TRACKED_MANIFEST"
