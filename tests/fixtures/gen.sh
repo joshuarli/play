@@ -210,14 +210,19 @@ fast_h264=(-c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p
 ff "${fast3[@]}" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.5" \
     -map 0:v -map 1:a "${fast_h264[@]}" -c:a aac -b:a 64k -ac 2 \
     "$FIXTURES/short-audio.mkv"
-# PCM packets keep their own timestamps, so the gap stays where the filter cut it.
-ff "${fast3[@]}" "${audio3[@]}" -map 0:v -map 1:a \
-    -af "aselect='not(between(t,0.5,2))'" "${fast_h264[@]}" -c:a pcm_s16le -ac 2 \
-    "$FIXTURES/audio-gap.mkv"
+# The sound stops after 0.5 s and comes back at 2 s. PCM packets keep their own timestamps, so the gap stays.
+gap_start="$TMP/gap-start.wav"
+gap_end="$TMP/gap-end.wav"
+gap_concat="$TMP/gap-concat.txt"
+ff -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=0.5" -ac 2 -c:a pcm_s16le "$gap_start"
+ff -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -ac 2 -c:a pcm_s16le "$gap_end"
+printf "file '%s'\nduration 2\nfile '%s'\n" "$gap_start" "$gap_end" >"$gap_concat"
+ff "${fast3[@]}" -f concat -safe 0 -i "$gap_concat" -map 0:v -map 1:a \
+    "${fast_h264[@]}" -c:a copy "$FIXTURES/audio-gap.mkv"
 
 # The sound is the first track. The second file has no index, because a pipe can't seek back to write one.
 ff -i "$FIXTURES/h264-embedded-srt.mkv" -map 0:a -map 0:v -map 0:s -c copy "$FIXTURES/sound-first.mkv"
-ff -i "$FIXTURES/sound-first.mkv" -map 0 -c copy -f matroska - >"$FIXTURES/sound-first-no-index.mkv"
+ff -i "$FIXTURES/sound-first.mkv" -map 0 -c copy -f matroska /dev/stdout | cat >"$FIXTURES/sound-first-no-index.mkv"
 ff -i "$FIXTURES/mpeg4.avi" -map 0:a -map 0:v -c copy "$FIXTURES/sound-first.avi"
 
 cp "$FIXTURES/h264.mp4" "$FIXTURES/naïve 日本語.mp4"
