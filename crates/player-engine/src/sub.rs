@@ -1,4 +1,9 @@
 use std::collections::HashSet;
+use std::path::Path;
+
+use player_core::local_file::read_bounded;
+
+const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// FFmpeg's names for SubRip, the only subtitle format the player reads.
 pub fn is_subrip(codec_name: &str) -> bool {
@@ -87,7 +92,8 @@ impl EngineSub {
         if extension.as_deref() != Some("srt") {
             return Err(format!("unsupported subtitle file '{path}'; only SubRip (.srt) is supported"));
         }
-        let content = std::fs::read(path).map_err(|error| format!("cannot read subtitle file '{path}': {error}"))?;
+        let content = read_bounded(Path::new(path), MAX_SUBTITLE_BYTES)
+            .map_err(|error| format!("cannot read subtitle file '{path}': {error}"))?;
         let text = String::from_utf8(content).map_err(|_| format!("subtitle file '{path}' is not UTF-8"))?;
         let cues = parse_srt(&text).map_err(|error| format!("subtitle file '{path}': {error}"))?;
         let title = std::path::Path::new(path)
@@ -122,8 +128,11 @@ impl EngineSub {
         if text.trim().is_empty() {
             return;
         }
+        let Some(end_ms) = start_ms.checked_add(duration_ms) else {
+            return;
+        };
         let at = self.cues.partition_point(|cue| cue.start_ms <= start_ms);
-        self.cues.insert(at, Cue { start_ms, end_ms: start_ms + duration_ms, text });
+        self.cues.insert(at, Cue { start_ms, end_ms, text });
     }
 
     /// Every cue showing at `position_ms`, in start order, one per line.
@@ -157,7 +166,9 @@ fn parse_timestamp(text: &str) -> Option<i64> {
     if minutes >= 60 || seconds >= 60 {
         return None;
     }
-    Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + millis)
+    let minutes = hours.checked_mul(60)?.checked_add(minutes)?;
+    let seconds = minutes.checked_mul(60)?.checked_add(seconds)?;
+    seconds.checked_mul(1000)?.checked_add(millis)
 }
 
 fn parse_timing(line: &str) -> Option<(i64, i64)> {
@@ -206,31 +217,73 @@ pub fn parse_srt(content: &str) -> Result<Vec<Cue>, String> {
 /// `<font …>`, and their closers) and ASS-style `{\…}` override blocks,
 /// which the renderer does not style, keeping all other text.
 pub fn markup_free(text: &str) -> String {
+    let out = strip_tags(text, &mut NextClose::new('>'), &mut NextClose::new('}'));
+    out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim_matches('\n').to_owned()
+}
+
+fn strip_tags(text: &str, angle: &mut NextClose, brace: &mut NextClose) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find(['<', '{']) {
-        out.push_str(&rest[..index]);
-        let tail = &rest[index..];
-        let close = if tail.starts_with('<') { '>' } else { '}' };
-        let end = tail.find(close);
-        let tag = end.map(|end| &tail[1..end]);
-        let markup_end = match (close, tag, end) {
-            ('>', Some(tag), Some(end)) => {
-                let name = tag.trim_start_matches('/').split([' ', '\t']).next().unwrap_or("").to_ascii_lowercase();
-                matches!(name.as_str(), "i" | "b" | "u" | "s" | "font").then_some(end)
-            }
-            ('}', Some(tag), Some(end)) => tag.starts_with('\\').then_some(end),
-            _ => None,
-        };
-        if let Some(end) = markup_end {
-            rest = &tail[end + 1..];
+    let mut kept = 0;
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(['<', '{']) {
+        let open = from + offset;
+        from = open + 1;
+        let tag = if text[open..].starts_with('<') {
+            angle.after(text, from).filter(|close| is_format_tag(&text[from..*close]))
         } else {
-            out.push_str(&tail[..1]);
-            rest = &tail[1..];
+            brace.after(text, from).filter(|_| text[from..].starts_with('\\'))
+        };
+        if let Some(close) = tag {
+            out.push_str(&text[kept..open]);
+            from = close + 1;
+            kept = from;
         }
     }
-    out.push_str(rest);
-    out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim_matches('\n').to_owned()
+    out.push_str(&text[kept..]);
+    out
+}
+
+/// Whether the text between `<` and `>` is one of SubRip's tags. It reads only the name, because
+/// unmatched openers before one `>` all share its text.
+fn is_format_tag(tag: &str) -> bool {
+    let tag = tag.trim_start_matches('/').as_bytes();
+    ["i", "b", "u", "s", "font"].iter().any(|name| {
+        tag.get(..name.len()).is_some_and(|start| start.eq_ignore_ascii_case(name.as_bytes()))
+            && matches!(tag.get(name.len()), None | Some(b' ' | b'\t'))
+    })
+}
+
+/// Finds the next closing bracket for openers visited in order. The last result is kept while it is still
+/// ahead, so the text is searched once however many openers have no closer of their own.
+struct NextClose {
+    bracket: char,
+    /// The last result, `usize::MAX` when there is none, or 0 before the first search.
+    at: usize,
+    #[cfg(test)]
+    searched: usize,
+}
+
+impl NextClose {
+    fn new(bracket: char) -> Self {
+        NextClose {
+            bracket,
+            at: 0,
+            #[cfg(test)]
+            searched: 0,
+        }
+    }
+
+    /// The position of the first closing bracket at or after `from`, which must be past an opener.
+    fn after(&mut self, text: &str, from: usize) -> Option<usize> {
+        if self.at < from {
+            self.at = text[from..].find(self.bracket).map_or(usize::MAX, |offset| from + offset);
+            #[cfg(test)]
+            {
+                self.searched += self.at.min(text.len()) - from;
+            }
+        }
+        (self.at != usize::MAX).then_some(self.at)
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +316,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_and_unusual_tags_keep_their_text() {
+        for (text, expected) in [
+            ("<I>a</I> <FONT size=1>b</Font>", "a b"),
+            ("<i\tx>a<//b>", "a"),
+            ("<i\nx>a", "<i\nx>a"),
+            ("< i>a<>b<ib>c", "< i>a<>b<ib>c"),
+            ("<<i>a", "<a"),
+            ("<i", "<i"),
+            ("<b <i>a", "a"),
+            ("{\\an8}a{b}{\\c", "a{b}{\\c"),
+            ("{<i>\\}a", "{\\}a"),
+            ("<{\\an8}>a", "<>a"),
+            ("<é>a<fonté>b", "<é>a<fonté>b"),
+        ] {
+            assert_eq!(markup_free(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn closing_brackets_are_searched_for_once() {
+        let openers = 1000;
+        for text in ["<", "{", "<i", "{\\", "<{"].map(|opener| opener.repeat(openers)) {
+            for text in [text.clone(), format!("{text}>"), format!("{text}}}")] {
+                let (mut angle, mut brace) = (NextClose::new('>'), NextClose::new('}'));
+                strip_tags(&text, &mut angle, &mut brace);
+                assert!(angle.searched <= text.len() && brace.searched <= text.len(), "{:?}…", &text[..2]);
+            }
+        }
+    }
+
+    #[test]
     fn skips_broken_cues_and_rejects_files_without_any() {
         let srt = "1\n00:00:05,000 --> 00:00:04,000\nBackwards\n\n2\n00:00:06,000 --> 00:00:07,000\n\n3\n00:0x:08,000 --> 00:00:09,000\nBad time\n\n4\n00:00:10,000 --> 00:00:11,000\nGood\n";
         assert_eq!(parse_srt(srt).unwrap(), vec![cue(10_000, 11_000, "Good")]);
@@ -279,6 +363,18 @@ mod tests {
         assert_eq!(parse_timestamp("00:00:01"), None);
     }
 
+    #[test]
+    fn timestamps_too_large_for_milliseconds_are_malformed() {
+        assert_eq!(parse_timestamp("2562047788015:12:55,807"), Some(i64::MAX));
+        assert_eq!(parse_timestamp("2562047788015:12:55,808"), None);
+        assert_eq!(parse_timestamp("99999999999999:00:00,000"), None);
+        assert_eq!(parse_timestamp("9223372036854775807:00:00,000"), None);
+        let huge = "1\n99999999999999:00:00,000 --> 99999999999999:00:01,000\nboom\n";
+        assert!(parse_srt(huge).is_err());
+        let mixed = format!("{huge}\n2\n00:00:10,000 --> 00:00:11,000\nGood\n");
+        assert_eq!(parse_srt(&mixed).unwrap(), vec![cue(10_000, 11_000, "Good")]);
+    }
+
     fn embedded() -> EngineSub {
         EngineSub {
             source: SubTrack { stream: Some(2), language: None, title: None },
@@ -286,6 +382,55 @@ mod tests {
             fed: HashSet::new(),
             visible: true,
         }
+    }
+
+    #[test]
+    fn embedded_cues_that_end_out_of_range_are_skipped() {
+        let mut sub = embedded();
+        sub.feed(b"endless", 1.0, 1e300);
+        sub.feed(b"late", f64::MAX, 1.0);
+        sub.feed(b"good", 2.0, 1.0);
+        assert_eq!(sub.cues, vec![cue(2000, 3000, "good")]);
+    }
+
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.work/tmp")
+                .join(format!("sub-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().to_owned()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+    }
+
+    #[test]
+    fn external_files_past_the_size_limit_are_rejected() {
+        let scratch = Scratch::new("limit");
+        let path = scratch.path("large.srt");
+        let mut content = b"1\n00:00:10,000 --> 00:00:11,000\nGood\n".to_vec();
+        content.resize(4 * 1024 * 1024, b'\n');
+        std::fs::write(&path, &content).unwrap();
+        assert_eq!(EngineSub::open_external(&path).unwrap().cues, vec![cue(10_000, 11_000, "Good")]);
+        content.push(b'\n');
+        std::fs::write(&path, &content).unwrap();
+        let error = EngineSub::open_external(&path).err().unwrap();
+        assert!(error.starts_with("cannot read subtitle file") && error.ends_with("larger than 4194304 bytes"), "{error}");
+    }
+
+    #[test]
+    fn external_subtitles_must_be_regular_files() {
+        let scratch = Scratch::new("device");
+        let path = scratch.path("device.srt");
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        let error = EngineSub::open_external(&path).err().unwrap();
+        assert!(error.ends_with("not a regular file"), "{error}");
     }
 
     #[test]

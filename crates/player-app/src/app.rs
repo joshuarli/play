@@ -23,6 +23,7 @@ use crate::options::{self, Options, Start};
 use crate::osc::{Chapter, Osc, Playback, Response};
 use crate::playlist::{self, Playlist};
 use crate::properties::{self, Probe};
+use crate::terminal::printable;
 use crate::value::NativeValue;
 use crate::window::{HostEvent, HostWindow};
 
@@ -195,7 +196,7 @@ impl App {
         self.aid = Some(id);
         self.aid_disabled = false;
         if !self.options.quiet {
-            println!("Using Symphonia for {}", stream.codec_name);
+            println!("Using Symphonia for {}", printable(&stream.codec_name));
         }
         Ok(())
     }
@@ -217,7 +218,7 @@ impl App {
             && let Some(id) = self.aid
             && let Err(message) = backend.select_audio_id(id)
         {
-            eprintln!("player: {message}");
+            eprintln!("player: {}", printable(&message));
         }
     }
 
@@ -383,7 +384,7 @@ impl App {
             self.last_frame = match crate::art::gui_cover(&entry.path) {
                 Ok(frame) => frame,
                 Err(error) => {
-                    eprintln!("player: cannot display cover art: {error}");
+                    eprintln!("player: cannot display cover art: {}", printable(&error));
                     None
                 }
             };
@@ -434,7 +435,7 @@ impl App {
             osc.start_file(Instant::now());
         }
         if !self.options.quiet {
-            println!("Playing: {}", entry.path);
+            println!("Playing: {}", printable(&entry.path));
         }
         if self.paused {
             self.set_paused(true)?;
@@ -445,7 +446,7 @@ impl App {
         if let Some(backend) = &self.backend {
             for file in &self.options.sub_files {
                 if let Err(message) = backend.add_sub(file) {
-                    eprintln!("player: cannot load subtitle {file}: {message}");
+                    eprintln!("player: cannot load subtitle {}: {}", printable(file), printable(&message));
                 }
             }
         }
@@ -530,7 +531,7 @@ impl App {
             {
                 println!("[ao/alsa] opening device '{device}'");
             }
-            println!("Using Symphonia for {}", audio.codec_name);
+            println!("Using Symphonia for {}", printable(&audio.codec_name));
         }
     }
 
@@ -762,7 +763,7 @@ impl App {
         }
         self.playlist.set_current(Some(0));
         if let Err(error) = self.load_current() {
-            eprintln!("player: {error}");
+            eprintln!("player: {}", printable(&error));
             self.unload();
         }
         Ok(())
@@ -998,7 +999,7 @@ impl App {
     pub fn tick(&mut self) -> Result<(), String> {
         self.flush_deferred();
         if let Some(message) = self.pending_failure.take() {
-            eprintln!("player: {message}");
+            eprintln!("player: {}", printable(&message));
             self.defer_event(ipc::event(
                 "end-file",
                 vec![
@@ -1061,7 +1062,7 @@ impl App {
                 ],
             ));
             if let Some(error) = status.error.as_deref() {
-                eprintln!("player: {error}");
+                eprintln!("player: {}", printable(error));
             }
             let action = end_action(
                 self.options.tui,
@@ -1761,7 +1762,7 @@ impl App {
             self.deliver_observers();
         }
         if let Err(error) = self.tick() {
-            eprintln!("player: {error}");
+            eprintln!("player: {}", printable(&error));
             self.quit = true;
         }
     }
@@ -1870,6 +1871,8 @@ impl TuiPlayer for App {
     }
 }
 
+/// Fills in the `${property}` parts of `template`. The user wrote the template, so its own control characters are
+/// kept; the values can come from a file, so theirs are not.
 fn expand_message(app: &App, template: &str) -> String {
     let mut out = String::new();
     let mut rest = template;
@@ -1882,7 +1885,7 @@ fn expand_message(app: &App, template: &str) -> String {
         };
         let name = &after[..end];
         match properties::get(app, name) {
-            Ok(NativeValue::String(value)) => out.push_str(&value),
+            Ok(NativeValue::String(value)) => out.push_str(&printable(&value)),
             Ok(NativeValue::Int(value)) => out.push_str(&value.to_string()),
             Ok(NativeValue::Double(value)) => out.push_str(&value.to_string()),
             Ok(NativeValue::Bool(value)) => out.push_str(if value { "yes" } else { "no" }),
@@ -2082,6 +2085,14 @@ mod tests {
         app.unload();
         assert!(app.last_frame.is_none());
         assert!(app.write_screenshot(None).is_err());
+    }
+
+    #[test]
+    fn messages_escape_control_characters_from_the_file_but_not_from_the_template() {
+        let mut app = App::new(Options::default());
+        app.playlist.push(playlist::Entry { path: "/m/x\x1b[2J\u{9b}.flac".to_owned(), title: Some("t\x07".to_owned()) });
+        app.playlist.set_current(Some(0));
+        assert_eq!(expand_message(&app, "\x1b[1m${filename}\x1b[0m\n${media-title}"), "\x1b[1mx\\u{1b}[2J\\u{9b}.flac\x1b[0m\nt\\u{7}");
     }
 
     #[test]

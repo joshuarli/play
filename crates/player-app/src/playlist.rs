@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use player_core::input::{classify_input, InputPath};
+use player_core::local_file::read_bounded;
+
+const MAX_PLAYLIST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -172,7 +175,7 @@ pub fn read_playlist(path: &str) -> Result<Vec<Entry>, String> {
         Ok(InputPath::Local(path)) => path,
         _ => return Err("Refusing non-local playlist".to_owned()),
     };
-    let bytes = std::fs::read(&source)
+    let bytes = read_bounded(&source, MAX_PLAYLIST_BYTES)
         .map_err(|error| format!("cannot read playlist {}: {error}", source.display()))?;
     let text = decode_playlist(&bytes);
     let base = source.parent().unwrap_or_else(|| Path::new("."));
@@ -450,6 +453,23 @@ mod read_tests {
         assert!(entries_for_path("https://example.com/list.m3u").is_err());
         assert_eq!(read_playlist("https://example.com/list.m3u").unwrap_err(), "Refusing non-local playlist");
         assert!(read_playlist(scratch.0.join("missing.m3u").to_str().unwrap()).unwrap_err().starts_with("cannot read playlist"));
+    }
+
+    #[test]
+    fn playlists_past_the_size_limit_are_rejected() {
+        let scratch = Scratch::new();
+        let mut contents = b"a.wav\n".to_vec();
+        contents.resize(16 * 1024 * 1024, b'\n');
+        assert_eq!(paths(&scratch.read("large.m3u", &contents).unwrap()), scratch.paths(&["a.wav"]));
+        contents.push(b'\n');
+        let error = scratch.read("large.m3u", &contents).unwrap_err();
+        assert!(error.starts_with("cannot read playlist") && error.ends_with("larger than 16777216 bytes"), "{error}");
+    }
+
+    #[test]
+    fn a_playlist_must_be_a_regular_file() {
+        let error = read_playlist("/dev/null").unwrap_err();
+        assert!(error.ends_with("not a regular file"), "{error}");
     }
 
     #[test]
