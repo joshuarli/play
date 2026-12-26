@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,12 +41,18 @@ exit 2
             docker.chmod(0o755)
             built = "sha256:" + "a" * 64
             other = "sha256:" + "b" * 64
-            environment = dict(os.environ, PATH=str(root / "tools") + os.pathsep + os.environ["PATH"],
-                               BUILT_IMAGE=built, OTHER_IMAGE=other, TAG_FILE=str(root / "tag"))
+            outer_cache = root / "outer-cache"
+            with patch.dict(os.environ, PLAYER_LINUX_IMAGE="outer-image", RUSTC_WRAPPER="kache",
+                            KACHE_CACHE_DIR=str(outer_cache)):
+                environment = dict(os.environ, PATH=str(root / "tools") + os.pathsep + os.environ["PATH"],
+                                   BUILT_IMAGE=built, OTHER_IMAGE=other, TAG_FILE=str(root / "tag"))
+                for name in ("PLAYER_LINUX_IMAGE", "RUSTC_WRAPPER", "KACHE_CACHE_DIR"):
+                    environment.pop(name, None)
             result = subprocess.run([str(root / "scripts/linux-container.sh"), "echo", "hello"],
                                     env=environment, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), built)
+            self.assertFalse(outer_cache.exists())
             environment["BUILT_IMAGE"] = "player-linux"
             result = subprocess.run([str(root / "scripts/linux-container.sh"), "echo", "hello"],
                                     env=environment, capture_output=True, text=True)

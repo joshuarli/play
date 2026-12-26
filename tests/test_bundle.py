@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import plistlib
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -30,17 +31,21 @@ case "$1:$2" in
     printf '\\t@rpath/libavutil.61.dylib (compatibility version 61.0.0, current version 61.0.0)\\n'
 esac
 ''')
-            self.executable(tools / "strip", '''#!/usr/bin/python3
+            self.executable(tools / "strip", '''#!/bin/sh
+exec "$FIXTURE_PYTHON" - "$@" <<'PY'
 import os, stat, sys
 path = sys.argv[-1]
 if not os.stat(path).st_mode & stat.S_IWUSR:
     sys.exit('strip: output is not writable')
 with open(path, 'ab') as output:
     output.write(b'stripped')
+PY
 ''')
-            self.executable(tools / "lipo", '''#!/usr/bin/python3
+            self.executable(tools / "lipo", '''#!/bin/sh
+exec "$FIXTURE_PYTHON" - "$@" <<'PY'
 import shutil, sys
 shutil.copyfile(sys.argv[3], sys.argv[5])
+PY
 ''')
             for name in ("install_name_tool", "codesign"):
                 self.executable(tools / name, "#!/bin/sh\nexit 0\n")
@@ -86,7 +91,8 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             linux_lib.mkdir(parents=True)
             for source in (linux_runtime / "libavcodec.so.63", linux_fontconfig / "librust_fontconfig.so.5.0.2"):
                 (linux_lib / source.name).symlink_to(os.path.relpath(source, linux_lib))
-            environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"])
+            environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                               FIXTURE_PYTHON=sys.executable)
             environment.pop("FFMPEG_PREFIX", None)
             result = subprocess.run(["python3", str(ROOT / "scripts/bundle.py"), str(root)],
                                     env=environment, capture_output=True, text=True)
@@ -206,9 +212,11 @@ esac
             for name in ("install_name_tool", "codesign"):
                 self.executable(tools / name, f'#!/bin/sh\nprintf "%s %s\\n" {name} "$*" >> "{log}"\n')
             self.executable(tools / "strip", "#!/bin/sh\nexit 0\n")
-            self.executable(tools / "lipo", '''#!/usr/bin/python3
+            self.executable(tools / "lipo", '''#!/bin/sh
+exec "$FIXTURE_PYTHON" - "$@" <<'PY'
 import shutil, sys
 shutil.copyfile(sys.argv[3], sys.argv[5])
+PY
 ''')
             self.executable(tools / "git", "#!/bin/sh\nprintf 'fixture\\n'\n")
             app = root / "crates/player-app"
@@ -240,7 +248,8 @@ shutil.copyfile(sys.argv[3], sys.argv[5])
             runtime_lib.mkdir(parents=True)
             for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib"):
                 (runtime_lib / name).write_bytes(name.encode())
-            environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], FAKE_PREFIX_LIB=str(lib))
+            environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], FAKE_PREFIX_LIB=str(lib),
+                               FIXTURE_PYTHON=sys.executable)
             environment.pop("FFMPEG_PREFIX", None)
             environment.pop("FAKE_EXTRA_DEP", None)
             yield root, environment, log
