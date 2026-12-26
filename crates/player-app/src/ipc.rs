@@ -4,6 +4,9 @@ use std::path::Path;
 
 use crate::value::{format_json, parse_json, NativeValue};
 
+/// The longest command line a client can send, without its newline.
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
 pub struct IpcServer {
     listener: UnixListener,
     client: Option<Client>,
@@ -11,7 +14,10 @@ pub struct IpcServer {
 
 struct Client {
     stream: UnixStream,
+    /// The start of a line whose newline has not arrived.
     buffer: Vec<u8>,
+    /// The current line passed the limit; its bytes are dropped until its newline.
+    discarding: bool,
     outbound: Vec<u8>,
 }
 
@@ -32,6 +38,7 @@ impl IpcServer {
             return messages;
         };
         let mut chunk = [0u8; 8192];
+        let mut oversized = 0;
         let mut disconnected = false;
         loop {
             match client.stream.read(&mut chunk) {
@@ -39,7 +46,7 @@ impl IpcServer {
                     disconnected = true;
                     break;
                 }
-                Ok(count) => client.buffer.extend_from_slice(&chunk[..count]),
+                Ok(count) => oversized += client.receive(&chunk[..count], &mut messages),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => {
                     disconnected = true;
@@ -52,21 +59,8 @@ impl IpcServer {
             return messages;
         }
         client.flush();
-        while let Some(newline) = client.buffer.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = client.buffer.drain(..=newline).collect();
-            let Ok(text) = std::str::from_utf8(&line[..line.len() - 1]) else {
-                continue;
-            };
-            if text.trim().is_empty() {
-                continue;
-            }
-            match parse_json(text) {
-                Ok(value) => messages.push(value),
-                Err(_) => messages.push(NativeValue::Map(vec![(
-                    "invalid".to_owned(),
-                    NativeValue::String(text.to_owned()),
-                )])),
-            }
+        for _ in 0..oversized {
+            self.send(&reply(0, Err("command line too long".to_owned())));
         }
         messages
     }
@@ -81,6 +75,7 @@ impl IpcServer {
                 self.client = Some(Client {
                     stream,
                     buffer: Vec::new(),
+                    discarding: false,
                     outbound: Vec::new(),
                 });
             }
@@ -110,6 +105,31 @@ impl IpcServer {
 }
 
 impl Client {
+    /// Adds the message of every line that `bytes` completes, and returns how many lines passed the limit.
+    fn receive(&mut self, bytes: &[u8], messages: &mut Vec<NativeValue>) -> usize {
+        let mut oversized = 0;
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let text = part.strip_suffix(b"\n").unwrap_or(part);
+            if !self.discarding {
+                if self.buffer.len() + text.len() > MAX_LINE_BYTES {
+                    self.discarding = true;
+                    self.buffer = Vec::new();
+                    oversized += 1;
+                } else {
+                    self.buffer.extend_from_slice(text);
+                }
+            }
+            if text.len() < part.len() {
+                if !self.discarding {
+                    messages.extend(parse_line(&self.buffer));
+                }
+                self.discarding = false;
+                self.buffer.clear();
+            }
+        }
+        oversized
+    }
+
     fn flush(&mut self) {
         while !self.outbound.is_empty() {
             match self.stream.write(&self.outbound) {
@@ -128,6 +148,16 @@ impl Client {
             }
         }
     }
+}
+
+fn parse_line(line: &[u8]) -> Option<NativeValue> {
+    let text = std::str::from_utf8(line).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(parse_json(text).unwrap_or_else(|_| {
+        NativeValue::Map(vec![("invalid".to_owned(), NativeValue::String(text.to_owned()))])
+    }))
 }
 
 pub fn reply(request_id: i64, result: Result<NativeValue, String>) -> NativeValue {
@@ -273,6 +303,65 @@ mod tests {
         assert!(server.poll().is_empty());
         client.write_all(b"\"]}\n").unwrap();
         assert_eq!(poll_until(&mut server, 1), vec![command("a")]);
+    }
+
+    /// Writes from another thread, since a large message fills the socket until the server reads it.
+    fn write_in_background(client: &UnixStream, bytes: Vec<u8>) -> std::thread::JoinHandle<()> {
+        let mut client = client.try_clone().unwrap();
+        std::thread::spawn(move || client.write_all(&bytes).unwrap())
+    }
+
+    #[test]
+    fn an_oversized_line_is_discarded_with_an_error_and_later_lines_are_answered() {
+        let dir = Directory::new();
+        let mut server = IpcServer::bind(&dir.socket()).unwrap();
+        let mut client = UnixStream::connect(dir.socket()).unwrap();
+        let mut bytes = vec![b'x'; 3 * 1024 * 1024];
+        bytes.extend_from_slice(b"\n{\"command\":[\"b\"]}\n");
+        let writer = write_in_background(&client, bytes);
+        assert_eq!(poll_until(&mut server, 1), vec![command("b")]);
+        writer.join().unwrap();
+        server.send(&reply(7, Ok(NativeValue::None)));
+        assert_eq!(read_line(&mut client), "{\"error\":\"command line too long\",\"request_id\":0}\n");
+        assert_eq!(read_line(&mut client), "{\"error\":\"success\",\"request_id\":7}\n");
+    }
+
+    #[test]
+    fn an_unterminated_line_is_answered_and_not_kept() {
+        let dir = Directory::new();
+        let mut server = IpcServer::bind(&dir.socket()).unwrap();
+        let mut client = UnixStream::connect(dir.socket()).unwrap();
+        let writer = write_in_background(&client, vec![b'x'; 8 * 1024 * 1024]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !writer.is_finished() && std::time::Instant::now() < deadline {
+            assert!(server.poll().is_empty());
+            let held = server.client.as_ref().unwrap().buffer.capacity();
+            assert!(held <= 2 * 1024 * 1024, "the server holds {held} bytes of an unterminated line");
+        }
+        writer.join().unwrap();
+        assert_eq!(read_line(&mut client), "{\"error\":\"command line too long\",\"request_id\":0}\n");
+    }
+
+    #[test]
+    fn a_line_at_the_limit_is_accepted() {
+        let dir = Directory::new();
+        let mut server = IpcServer::bind(&dir.socket()).unwrap();
+        let client = UnixStream::connect(dir.socket()).unwrap();
+        let name = "a".repeat(1024 * 1024 - "{\"command\":[\"\"]}".len());
+        let writer = write_in_background(&client, format!("{{\"command\":[\"{name}\"]}}\n").into_bytes());
+        assert_eq!(poll_until(&mut server, 1), vec![command(&name)]);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn complete_lines_from_a_client_that_already_closed_are_delivered() {
+        let dir = Directory::new();
+        let mut server = IpcServer::bind(&dir.socket()).unwrap();
+        let mut client = UnixStream::connect(dir.socket()).unwrap();
+        client.write_all(b"{\"command\":[\"a\"]}\n{\"command\":[\"b").unwrap();
+        drop(client);
+        assert_eq!(server.poll(), vec![command("a")]);
+        assert!(server.client.is_none());
     }
 
     #[test]
