@@ -242,7 +242,8 @@ impl SharedVideo {
 
     /// Takes the pictures from before a failure out of the decoder, and makes it ready to start again.
     fn give_up_picture(&mut self) {
-        let _ = self.session.drain().and_then(|()| harvest(self, 0.0));
+        let _ = self.session.drain();
+        let _ = harvest(self, 0.0);
         let _ = self.session.reset();
         self.is_lost = true;
     }

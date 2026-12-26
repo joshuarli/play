@@ -575,6 +575,11 @@ impl VtDecoder {
         // SAFETY: sample_buffer came from the create call above.
         unsafe { CFRelease(sample_buffer as CFTypeRef) };
         if status != NO_ERROR {
+            // The callback can have reported this too, before the call returned. It must not be taken for an error of
+            // the next picture.
+            if let Ok(mut queue) = self.inner.queue.lock() {
+                queue.retain(Result::is_ok);
+            }
             return Err(format!("VTDecompressionSessionDecodeFrame failed: {status}"));
         }
         Ok(())

@@ -2383,6 +2383,26 @@ def gate_failures(results, args):
         results.check("failures unsupported", False, str(exc))
 
 
+def gate_damage(results, args):
+    # On a Mac this is the only check of VideoToolbox after an error, and it runs in CI there.
+    path = ROOT / "crates/player-media/tests/fixtures/damaged-picture.mp4"
+    decoder = "videotoolbox" if sys.platform == "darwin" else "no"
+    with Mpv(["--vo=null", "--ao=null", f"--hwdec={decoder}"]) as mpv:
+        mpv.load(path)
+        mpv.wait_property("time-pos", lambda value: isinstance(value, (int, float)) and value > 0, timeout=10)
+        current = mpv.get_property("hwdec-current")
+        results.check("damage: decoder", current == decoder, f"hwdec-current {current!r}; log:\n{tail(mpv.lines)}")
+        mpv.wait_property("time-pos", lambda value: isinstance(value, (int, float)) and value > 3.5, timeout=15)
+        results.check("damage: plays on after it", True)
+        current = mpv.get_property("hwdec-current")
+        results.check("damage: same decoder", current == decoder, f"hwdec-current {current!r}; log:\n{tail(mpv.lines)}")
+        event = mpv.wait_event("end-file", timeout=10)
+        results.check("damage: plays to the end", event.get("reason") == "eof", str(event.get("reason")))
+        said = mpv.log_matches(r"left out a damaged part of damaged-picture\.mp4")
+        results.check("damage: says so once", len(said) == 1, tail(mpv.lines))
+    results.check("damage: exit", mpv.returncode == 0, f"exit {mpv.returncode}")
+
+
 def gate_release(results, args):
     app = ROOT / "dist/Player.app"
     binary = app / "Contents/MacOS/player"
@@ -2692,12 +2712,13 @@ GATES = {
     "meta": gate_meta,
     "release": gate_release,
     "failures": gate_failures,
+    "damage": gate_damage,
     "unit": gate_unit,
 }
 
 SUITE = [
     "fixtures", "corpus", "audio", "cover-art", "hwdec", "seek", "local-paths",
-    "local-only", "osc", "osc-input", "input", "playlist", "cli", "state", "failures",
+    "local-only", "osc", "osc-input", "input", "playlist", "cli", "state", "failures", "damage",
     "rust-link", "tui", "release", "traces", "dispatch", "gpu-api", "unit", "meta",
 ]
 
@@ -2705,7 +2726,7 @@ SUITE = [
 LINUX_SUITE = [
     "fixtures", "linux-corpus", "linux-audio", "cover-art", "linux-gpu-next", "linux-local-only", "linux-osc",
     "linux-mostly-static", "linux-hwdec-default", "local-paths", "seek", "input", "playlist", "cli", "state",
-    "failures", "tui", "linux-rust-link", "traces", "dispatch", "unit", "meta",
+    "failures", "damage", "tui", "linux-rust-link", "traces", "dispatch", "unit", "meta",
 ]
 
 

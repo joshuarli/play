@@ -752,6 +752,23 @@ struct VtState {
     seq: u64,
 }
 
+#[cfg(target_os = "macos")]
+impl VtState {
+    /// Lets go of the pictures that wait for their turn.
+    fn drop_waiting(&mut self) {
+        for output in std::mem::take(&mut self.reorder).into_values() {
+            crate::vt::release_buffer(output.buffer);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for VtState {
+    fn drop(&mut self) {
+        self.drop_waiting();
+    }
+}
+
 enum Decoder {
     None,
     #[cfg(any(feature = "test-oracle", target_os = "linux"))]
@@ -1023,35 +1040,39 @@ impl VideoSession {
         }
         #[cfg(target_os = "macos")]
         let vt_created = if hw == HwRequest::VideoToolbox && !info.attached {
-            match info.codec_name.as_str() {
-                "h264" => crate::vt::parse_avcc_extradata(&info.extradata).and_then(|(_, _, _, profile)| {
-                    let candidates: &[bool] = if profile == 110 || profile == 244 {
-                        &[true, false]
-                    } else {
-                        &[false]
-                    };
-                    candidates.iter().find_map(|&ten_bit| {
-                        crate::vt::VtDecoder::new(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, false))
-                    })
-                }),
-                "hevc" => crate::vt::parse_hvcc_extradata(&info.extradata).and_then(|(_, _, profile)| {
-                    let candidates: &[bool] = if profile == 1 { &[false, true] } else { &[true, false] };
-                    candidates.iter().find_map(|&ten_bit| {
-                        crate::vt::VtDecoder::new_hevc(&info.extradata, ten_bit).ok().map(|decoder| (decoder, ten_bit, true))
-                    })
-                }),
-                _ => None,
+            let (candidates, is_hevc): (&[bool], bool) = match info.codec_name.as_str() {
+                "h264" => match crate::vt::parse_avcc_extradata(&info.extradata) {
+                    Some((_, _, _, 110 | 244)) => (&[true, false], false),
+                    Some(_) => (&[false], false),
+                    None => return Err("the h264 track has no parameter sets".to_owned()),
+                },
+                "hevc" => match crate::vt::parse_hvcc_extradata(&info.extradata) {
+                    Some((_, _, 1)) => (&[false, true], true),
+                    Some(_) => (&[true, false], true),
+                    None => return Err("the hevc track has no parameter sets".to_owned()),
+                },
+                _ => (&[], false),
+            };
+            let mut created = None;
+            for &ten_bit in candidates {
+                let decoder = if is_hevc {
+                    crate::vt::VtDecoder::new_hevc(&info.extradata, ten_bit)
+                } else {
+                    crate::vt::VtDecoder::new(&info.extradata, ten_bit)
+                };
+                created = Some(decoder.map(|decoder| (decoder, ten_bit, is_hevc)));
+                if matches!(created, Some(Ok(_))) {
+                    break;
+                }
             }
+            // The caller says why, and then opens the software decoder.
+            created.transpose()?
         } else {
             None
         };
-        #[cfg(target_os = "macos")]
-        let vt_failed = hw == HwRequest::VideoToolbox && vt_created.is_none();
-        #[cfg(not(target_os = "macos"))]
-        let vt_failed = false;
         // Says more than the error of the decoder that is tried last.
         let mut first_error = None;
-        if allow_rav1d && (hw == HwRequest::None || vt_failed) && info.codec_name == "hevc" {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "hevc" {
             match hevc_decoder(&info.extradata) {
                 Ok(state) => {
                     return Ok(VideoSession {
@@ -1067,7 +1088,7 @@ impl VideoSession {
                 Err(error) => first_error = Some(error),
             }
         }
-        if allow_rav1d && (hw == HwRequest::None || vt_failed) && info.codec_name == "h264" {
+        if allow_rav1d && hw == HwRequest::None && info.codec_name == "h264" {
             match h264_decoder(&info.extradata) {
                 Ok(decoder) => {
                     return Ok(VideoSession {
@@ -1825,7 +1846,6 @@ impl VideoSession {
     }
 
     #[cfg(target_os = "macos")]
-    #[cfg(target_os = "macos")]
     fn vt_pull(&mut self) -> Result<(), String> {
         let time_base = self.time_base;
         loop {
@@ -2060,9 +2080,10 @@ impl VideoSession {
                 decoder.drain()?;
                 state.drained = true;
             }
-            self.vt_pull()?;
+            // A picture that failed doesn't take those from before it along.
+            let pulled = self.vt_pull();
             self.vt_emit_ready(true)?;
-            return Ok(());
+            return pulled;
         }
         if matches!(self.decoder, Decoder::Hevc(_)) {
             let taken = {
@@ -2157,7 +2178,7 @@ impl VideoSession {
                 Ok(fresh) => {
                     if let Decoder::Vt(state) = &mut self.decoder {
                         state.decoder = Some(fresh);
-                        state.reorder.clear();
+                        state.drop_waiting();
                         state.ready.clear();
                         state.drained = false;
                         state.seq = 0;
