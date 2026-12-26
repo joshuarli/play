@@ -2001,7 +2001,7 @@ def unprintable_playlist(results, tone):
 
 
 def undecodable_playlist(results, tone):
-    """Plays a name that is not UTF-8, given as a file and as its folder. macOS has no such names."""
+    """Plays a name that is not UTF-8, given as a file, its folder and a playlist. macOS has no such names."""
     if sys.platform == "darwin":
         return
     folder = TMP / "playlist-bytes"
@@ -2009,7 +2009,9 @@ def undecodable_playlist(results, tone):
     folder.mkdir(parents=True)
     file = folder / os.fsdecode(b"caf\xe9.wav")
     shutil.copy(tone, file)
-    for label, given in (("file", file), ("folder", folder)):
+    playlist = folder / "list.m3u"
+    playlist.write_bytes(b"caf\xe9.wav\n")
+    for label, given in (("file", file), ("folder", folder), ("playlist entry", playlist)):
         with Mpv(["--vo=null", "--ao=null", "--pause=yes", given]) as mpv:
             mpv.wait_property("duration", lambda value: isinstance(value, (int, float)) and value > 0, timeout=10)
             shown = mpv.get_property("filename")

@@ -222,16 +222,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** S
 
-### PLAY-114 · P3 · A file whose name is not UTF-8 can't be played on Linux
-
-- **Area:** Application
-- **Where:** `crates/player-app/src/main.rs` and `crates/player-gui/src/main.rs` (`std::env::args`); `crates/player-app/src/playlist.rs` (`directory_entries`, `Entry::path`); `crates/player-core/src/input.rs` (`classify_input`).
-- **Problem:** Linux allows any bytes in a file name, and old collections have names in Latin-1. Given on the command line, such a name ends the player with a panic, because `std::env::args` takes only UTF-8. In a folder it is passed over with "No such file or directory", because the path is kept as text and the bytes that are not UTF-8 are replaced. Latin-1 lines in a playlist are read, but name a file in UTF-8. Shown with `caf\xe9.wav`.
-- **Recommendation:** Read the arguments with `args_os` and keep paths as `PathBuf` up to the open. Turn them into text only for display and JSON. As a first step, report the argument instead of ending with a panic.
-- **Acceptance:** A sound file named `caf\xe9.wav` plays when it is named on the command line and when its folder is.
-- **Fix with:** none
-- **Effort:** M
-
 ## P4
 
 ### PLAY-67 · P4 · Small dead-code and safety leftovers from the application and harness pass

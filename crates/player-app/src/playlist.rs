@@ -1,4 +1,6 @@
 use std::cmp::Ordering;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use player_core::input::{classify_input, InputPath};
@@ -210,7 +212,7 @@ pub fn read_playlist(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {
     };
     let bytes = read_bounded(&source, MAX_PLAYLIST_BYTES)
         .map_err(|error| format!("cannot read playlist {}: {error}", source.display()))?;
-    let text = decode_playlist(&bytes);
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     let base = source.parent().unwrap_or_else(|| Path::new("."));
     let extension = source
         .extension()
@@ -218,8 +220,8 @@ pub fn read_playlist(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     let entries = match extension.as_str() {
-        "pls" => parse_pls(&text, base),
-        _ => parse_m3u(&text, base),
+        "pls" => parse_pls(bytes, base),
+        _ => parse_m3u(bytes, base),
     };
     if entries.is_empty() {
         return Err(format!("playlist {} has no entries", source.display()));
@@ -230,8 +232,7 @@ pub fn read_playlist(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {
 /// Classic m3u and pls files are Latin-1 or a system code page and often carry
 /// a UTF-8 byte order mark. Valid UTF-8 is kept as written; each byte that is
 /// not part of a valid sequence is read as the Latin-1 character with that value.
-fn decode_playlist(bytes: &[u8]) -> String {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+fn decode_line(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
@@ -240,10 +241,11 @@ fn decode_playlist(bytes: &[u8]) -> String {
     text
 }
 
-fn parse_m3u(text: &str, base: &Path) -> Vec<Entry> {
+fn parse_m3u(bytes: &[u8], base: &Path) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut title = None;
-    for line in text.lines() {
+    for bytes in bytes.split(|byte| *byte == b'\n') {
+        let line = decode_line(bytes);
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -258,16 +260,17 @@ fn parse_m3u(text: &str, base: &Path) -> Vec<Entry> {
         if line.starts_with('#') {
             continue;
         }
-        if let Some(entry) = resolve_entry(line, base, title.take()) {
+        if let Some(entry) = resolve_entry(line, bytes, base, title.take()) {
             entries.push(entry);
         }
     }
     entries
 }
 
-fn parse_pls(text: &str, base: &Path) -> Vec<Entry> {
+fn parse_pls(bytes: &[u8], base: &Path) -> Vec<Entry> {
     let mut entries = Vec::new();
-    for line in text.lines() {
+    for bytes in bytes.split(|byte| *byte == b'\n') {
+        let line = decode_line(bytes);
         let line = line.trim();
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -275,24 +278,23 @@ fn parse_pls(text: &str, base: &Path) -> Vec<Entry> {
         if !key.to_ascii_lowercase().starts_with("file") {
             continue;
         }
-        if let Some(entry) = resolve_entry(value.trim(), base, None) {
+        let bytes = bytes.splitn(2, |byte| *byte == b'=').last().unwrap_or_default();
+        if let Some(entry) = resolve_entry(value.trim(), bytes, base, None) {
             entries.push(entry);
         }
     }
     entries
 }
 
-fn resolve_entry(value: &str, base: &Path, title: Option<String>) -> Option<Entry> {
+/// `bytes` is `value` as the playlist has it. If it is not UTF-8 and names a file, that is the file meant. Otherwise
+/// the file has been renamed to UTF-8 since the playlist was written.
+fn resolve_entry(value: &str, bytes: &[u8], base: &Path, title: Option<String>) -> Option<Entry> {
     if let Err(error) = classify_input(value, false) {
         eprintln!("Refusing non-local playlist entry: {error}");
         return None;
     }
-    let path = PathBuf::from(value);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    };
+    let written = base.join(OsStr::from_bytes(bytes.trim_ascii()));
+    let path = if std::str::from_utf8(bytes).is_err() && written.exists() { written } else { base.join(value) };
     local_entry(&path).ok().map(|entry| Entry { title, ..entry })
 }
 
@@ -484,8 +486,6 @@ mod read_tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_name_that_is_not_utf8_keeps_its_bytes() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         let scratch = Scratch::new();
         let folder = scratch.0.join(OsStr::from_bytes(b"\xfcber"));
         let file = folder.join(OsStr::from_bytes(b"caf\xe9.wav"));
@@ -495,6 +495,22 @@ mod read_tests {
         for (given, expected) in [(&folder, &file), (&file, &file), (&folder.join("list.m3u"), &folder.join("a.wav"))] {
             let entries = entries_for_path(given).unwrap();
             assert_eq!(entries.iter().map(|entry| &entry.path).collect::<Vec<_>>(), [expected]);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_latin1_entry_is_the_file_with_those_bytes_if_there_is_one() {
+        let scratch = Scratch::new();
+        let bytes = scratch.0.join(OsStr::from_bytes(b"caf\xe9.wav"));
+        let text = scratch.0.join("caf\u{e9}.wav");
+        for (exists, expected) in [(&text, &text), (&bytes, &bytes)] {
+            std::fs::write(exists, b"").unwrap();
+            for (name, contents) in [("l.m3u", &b"#EXTINF:1,Caf\xe9\n caf\xe9.wav \r\n"[..]), ("l.pls", b"File1 = caf\xe9.wav\r\n")] {
+                let entries = scratch.read(name, contents).unwrap();
+                assert_eq!(entries.iter().map(|entry| &entry.path).collect::<Vec<_>>(), [expected], "{name}");
+                assert_eq!(entries[0].title.as_deref(), name.ends_with("m3u").then_some("Caf\u{e9}"));
+            }
         }
     }
 
