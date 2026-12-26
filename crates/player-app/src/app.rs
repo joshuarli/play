@@ -379,7 +379,7 @@ impl App {
         let start = StartState {
             volume: (self.volume / 100.0) as f32,
             muted: self.muted,
-            paused: self.options.pause,
+            paused: self.paused,
             gpu_api: self.options.gpu_api,
             hwdec: options::hardware_request(&self.options.hwdec).map_err(LoadError::Player)?,
         };
@@ -421,7 +421,6 @@ impl App {
             }
         }
         self.probe = Some(probe);
-        self.paused = self.options.pause;
         self.eof_reached = false;
         self.end_sent = false;
         self.leaving_end = false;
@@ -1413,7 +1412,7 @@ impl App {
                     .ok_or_else(|| "playlist-remove needs an index".to_owned())?
                     .parse()
                     .map_err(|_| "invalid index".to_owned())?;
-                self.playlist.remove(index);
+                self.playlist_remove(index)?;
                 Ok(NativeValue::None)
             }
             "playlist-move" => {
@@ -1431,7 +1430,11 @@ impl App {
                 Ok(NativeValue::None)
             }
             "playlist-clear" => {
-                self.playlist.clear();
+                if self.backend.is_some() {
+                    self.playlist.keep_current();
+                } else {
+                    self.playlist.clear();
+                }
                 Ok(NativeValue::None)
             }
             "playlist-play-index" => {
@@ -1794,6 +1797,17 @@ impl App {
         }
     }
 
+    /// Without the entry that plays, playback goes on with the one after it.
+    fn playlist_remove(&mut self, index: usize) -> Result<(), String> {
+        let is_playing = self.backend.is_some() && self.playlist.current() == Some(index);
+        self.playlist.remove(index);
+        if !is_playing {
+            return Ok(());
+        }
+        self.unload();
+        self.play_first(index..self.playlist.count())
+    }
+
     fn playlist_previous(&mut self) -> Result<(), String> {
         match self.playlist.previous_index() {
             // With nothing to open further back, play on from here.
@@ -1984,10 +1998,10 @@ enum LoadError {
 }
 
 fn end_action(tui: bool, keep_open: bool, has_next: bool, failed: bool, duration: f64) -> EndAction {
-    if keep_open {
-        EndAction::Pause
-    } else if has_next {
+    if has_next {
         EndAction::Next
+    } else if keep_open {
+        EndAction::Pause
     } else if tui && !failed && duration > 0.0 {
         EndAction::Replay
     } else {
@@ -2115,7 +2129,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_and_mute_stay_for_the_next_file() {
+    fn volume_mute_and_pause_stay_for_the_next_file() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures");
         let mut app = App::new(Options { null_audio: true, quiet: true, ..Options::default() });
         for name in ["audio-wav.wav", "audio-mono.wav"] {
@@ -2125,11 +2139,57 @@ mod tests {
         app.load_current().unwrap();
         app.set_volume(30.0);
         app.set_muted(true);
+        app.set_paused(true).unwrap();
         app.playlist.set_current(Some(1));
         app.load_current().unwrap();
-        assert_eq!((app.volume, app.muted), (30.0, true));
+        assert_eq!((app.volume, app.muted, app.paused), (30.0, true, true));
         let status = app.status();
         assert!((status.volume - 0.3).abs() < 1e-6 && status.muted, "{status:?}");
+    }
+
+    #[test]
+    fn a_resumed_player_plays_the_next_file_in_spite_of_the_pause_option() {
+        let sound = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures/audio-wav.wav");
+        let mut app = App::new(Options { null_audio: true, quiet: true, pause: true, ..Options::default() });
+        app.open_files(vec![sound.to_str().unwrap().to_owned(); 2], false).unwrap();
+        assert!(app.paused);
+        app.set_paused(false).unwrap();
+        app.playlist_next().unwrap();
+        assert_eq!((app.paused, app.playlist.current()), (false, Some(1)));
+    }
+
+    #[test]
+    fn removing_the_playing_entry_plays_the_next_one() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures");
+        let path = |name: &str| fixtures.join(name).to_str().unwrap().to_owned();
+        let command = |app: &mut App, words: &[&str]| {
+            app.command(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>()).unwrap();
+        };
+        let mut app = App::new(Options { null_audio: true, quiet: true, ..Options::default() });
+        app.open_files(vec![path("audio-wav.wav"), "/no/such/1.wav".to_owned(), path("audio-mono.wav")], false).unwrap();
+        command(&mut app, &["playlist-remove", "0"]);
+        let playing = |app: &App| app.backend.is_some().then(|| app.playlist.current_entry().unwrap().path.clone());
+        assert_eq!((playing(&app), app.playlist.current(), app.unopened), (Some(path("audio-mono.wav")), Some(1), 1));
+        command(&mut app, &["playlist-remove", "0"]);
+        assert_eq!((playing(&app), app.playlist.current()), (Some(path("audio-mono.wav")), Some(0)));
+        command(&mut app, &["playlist-remove", "0"]);
+        assert_eq!((playing(&app), app.playlist.count()), (None, 0));
+    }
+
+    #[test]
+    fn clearing_the_playlist_keeps_the_playing_entry() {
+        let sound = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures/audio-wav.wav");
+        let sound = sound.to_str().unwrap();
+        let mut app = App::new(Options { null_audio: true, quiet: true, ..Options::default() });
+        app.open_files(vec![sound.to_owned(); 3], false).unwrap();
+        app.playlist_next().unwrap();
+        app.command(&["playlist-clear".to_owned()]).unwrap();
+        assert_eq!((app.backend.is_some(), app.playlist.count(), app.playlist.current()), (true, 1, Some(0)));
+        app.loadfile(sound, "append").unwrap();
+        assert_eq!(app.playlist.next_index(), Some(1));
+        app.unload();
+        app.command(&["playlist-clear".to_owned()]).unwrap();
+        assert_eq!(app.playlist.count(), 0);
     }
 
     #[test]
@@ -2256,6 +2316,11 @@ mod tests {
         );
         assert_eq!(
             end_action(true, false, true, false, 180.0),
+            EndAction::Next
+        );
+        // Only the last file is kept open.
+        assert_eq!(
+            end_action(false, true, true, false, 180.0),
             EndAction::Next
         );
         assert_eq!(

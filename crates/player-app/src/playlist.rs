@@ -80,6 +80,12 @@ impl Playlist {
         self.current = None;
     }
 
+    /// Clears all but the current entry.
+    pub fn keep_current(&mut self) {
+        self.entries = self.current_entry().cloned().into_iter().collect();
+        self.set_current(Some(0));
+    }
+
     pub fn move_entry(&mut self, from: usize, to: usize) -> bool {
         if from >= self.entries.len() || to >= self.entries.len() {
             return false;
@@ -310,8 +316,14 @@ mod insertion_tests {
         let mut list = abcd(2);
         assert!(list.remove(4).is_none());
         assert_eq!((list.count(), list.current()), (4, Some(2)));
+        list.keep_current();
+        assert_eq!((names(&list), list.current(), list.next_index()), (vec!["C"], Some(0), None));
+        list.push(entry("X"));
+        assert_eq!(list.next_index(), Some(1));
         list.clear();
         assert_eq!((list.count(), list.current(), list.next_index()), (0, None, None));
+        list.keep_current();
+        assert_eq!((list.count(), list.current()), (0, None));
     }
 
     #[test]
