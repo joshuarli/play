@@ -7,6 +7,7 @@ pub mod osc;
 pub mod playlist;
 pub mod png;
 pub mod properties;
+pub mod terminal;
 pub mod value;
 pub mod window;
 
