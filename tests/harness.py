@@ -2029,13 +2029,15 @@ def gate_playlist(results, args):
     (folder / "nested").mkdir(parents=True)
     shutil.copy(fixture_path(fixture_entry("audio-mp3")), folder / "b.MP3")
     shutil.copy(first_path, folder / "a.mp4")
+    shutil.copy(first_path, folder / "c 10.mp4")
+    shutil.copy(first_path, folder / "C 9.mp4")
     shutil.copy(first_path, folder / "nested" / "c.mp4")
     (folder / "notes.txt").write_text("not media\n")
     with Mpv(["--vo=null", "--ao=null", str(folder)]) as mpv:
-        mpv.wait_property("playlist-count", lambda value: value == 2, timeout=10)
+        mpv.wait_property("playlist-count", lambda value: value == 4, timeout=10)
         names = [Path(item["filename"]).name for item in mpv.get_property("playlist")]
         results.check("playlist: directory expands to sorted media files",
-                      names == ["a.mp4", "b.MP3"], str(names))
+                      names == ["a.mp4", "b.MP3", "C 9.mp4", "c 10.mp4"], str(names))
     results.check("playlist: directory exit", mpv.returncode == 0, f"exit {mpv.returncode}")
     shutil.rmtree(folder, ignore_errors=True)
 

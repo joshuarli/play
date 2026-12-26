@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use player_core::input::{classify_input, InputPath};
@@ -167,7 +168,10 @@ fn directory_entries(directory: &Path) -> Result<Vec<Entry>, String> {
     if files.is_empty() {
         return Err(format!("directory {} has no playable files", directory.display()));
     }
-    files.sort();
+    fn name(file: &Path) -> &[u8] {
+        file.file_name().unwrap_or_default().as_encoded_bytes()
+    }
+    files.sort_by(|one, other| natural_order(name(one), name(other)));
     Ok(files
         .into_iter()
         .map(|file| Entry {
@@ -175,6 +179,33 @@ fn directory_entries(directory: &Path) -> Result<Vec<Entry>, String> {
             title: None,
         })
         .collect())
+}
+
+/// The order in which mpv plays a directory: numbers by value, however they are padded, and letters without regard to
+/// case. Names that are equal in that order, such as `a1` and `A01`, are sorted by their bytes.
+fn natural_order(one: &[u8], other: &[u8]) -> Ordering {
+    /// Takes a number off the front, without its leading zeros. It is compared as text, so its length has no limit.
+    fn number<'a>(name: &mut &'a [u8]) -> &'a [u8] {
+        let digits = name.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let (number, rest) = name.split_at(digits);
+        *name = rest;
+        &number[number.iter().take_while(|byte| **byte == b'0').count()..]
+    }
+    let (mut left, mut right) = (one, other);
+    while let (Some(a), Some(b)) = (left.first(), right.first()) {
+        let order = if a.is_ascii_digit() && b.is_ascii_digit() {
+            let (a, b) = (number(&mut left), number(&mut right));
+            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+        } else {
+            let order = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+            (left, right) = (&left[1..], &right[1..]);
+            order
+        };
+        if order.is_ne() {
+            return order;
+        }
+    }
+    left.len().cmp(&right.len()).then_with(|| one.cmp(other))
 }
 
 pub fn read_playlist(path: &str) -> Result<Vec<Entry>, String> {
@@ -366,7 +397,7 @@ mod insertion_tests {
 #[cfg(test)]
 mod read_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{self, AtomicUsize};
 
     struct Scratch(PathBuf);
     impl Scratch {
@@ -374,7 +405,7 @@ mod read_tests {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../.work/tmp")
-                .join(format!("playlist-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+                .join(format!("playlist-{}-{}", std::process::id(), NEXT.fetch_add(1, atomic::Ordering::Relaxed)));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -453,6 +484,43 @@ mod read_tests {
         let empty = Scratch::new();
         std::fs::write(empty.0.join("notes.txt"), b"").unwrap();
         assert!(entries_for_path(empty.0.to_str().unwrap()).unwrap_err().ends_with("has no playable files"));
+    }
+
+    #[test]
+    fn a_directory_plays_numbered_files_by_number() {
+        let scratch = Scratch::new();
+        let order = ["Episode 1.mkv", "episode 2.mkv", "Episode 09.mkv", "Episode 10.mkv", "Episode 11 b.mkv", "extra.mkv"];
+        for name in order.iter().rev() {
+            std::fs::write(scratch.0.join(name), b"").unwrap();
+        }
+        assert_eq!(paths(&entries_for_path(scratch.0.to_str().unwrap()).unwrap()), scratch.paths(&order));
+    }
+
+    #[test]
+    fn the_natural_order_is_mpvs_and_total() {
+        let long = |digit: &str| format!("a{}", digit.repeat(200));
+        for (before, after) in [
+            ("a2", "a10"), ("a02", "a10"), ("a2", "a010"), ("a2b", "a2c"), ("a2x1", "a02x2"), ("B", "c"), ("b", "C"), ("a", "a1"),
+            ("a9", "aa"), ("a-1", "a1"), ("z", "\u{e9}"), ("a0", "a1"), (&long("8"), &long("9")), (&long("9"), &format!("{}0", long("1"))),
+            // Equal by value or but for the case, so the bytes decide.
+            ("a01", "a1"), ("A1", "a1"), ("A1", "a01"), ("a0", "a00"),
+        ] {
+            let (before, after) = (before.as_bytes(), after.as_bytes());
+            assert_eq!(natural_order(before, after), Ordering::Less, "{before:?} {after:?}");
+            assert_eq!(natural_order(after, before), Ordering::Greater, "{before:?} {after:?}");
+        }
+        // Every name of up to four characters: equal only to itself, and sorted into one chain.
+        let mut names = vec![Vec::new()];
+        for start in 0..4 {
+            let longest: Vec<Vec<u8>> = names.iter().filter(|name: &&Vec<u8>| name.len() == start).cloned().collect();
+            names.extend(longest.iter().flat_map(|name| b"01aA-".iter().map(|byte| [name.as_slice(), &[*byte]].concat())));
+        }
+        names.sort_by(|one, other| natural_order(one, other));
+        for (at, one) in names.iter().enumerate() {
+            for (other_at, other) in names.iter().enumerate() {
+                assert_eq!(natural_order(one, other), at.cmp(&other_at), "{one:?} {other:?}");
+            }
+        }
     }
 
     #[test]
