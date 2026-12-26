@@ -50,6 +50,8 @@ class GateRegistryTest(unittest.TestCase):
             "unit: tests/test_build_deps.py",
             "unit: tests/test_bundle.py",
             "unit: tests/test_linux_container.py",
+            "unit: tests/test_install_layout.py",
+            "unit: tests/test_fixture_capabilities.py",
         }
         for platform, expected in (
             ("darwin", common),
@@ -63,7 +65,12 @@ class GateRegistryTest(unittest.TestCase):
                 self.assertEqual(len(run.call_args_list), len(expected))
                 self.assertEqual(commands["unit: tests/test_build_deps.py"][-2:],
                                  ["-k", "MacosBuildDepsTest"])
-                self.assertNotIn("ProcessCpuTests", commands["unit: scripts/test_perfstat.py"])
+                self.assertEqual(commands["unit: scripts/test_perfstat.py"][8:], [
+                    "-k", "ComparePairedTests", "-k", "MetricFloorTests", "-k", "CpuSecondsTests",
+                    "-k", "ResultWritingTests", "-k", "RangeStatsTests", "-k", "ProcessCpuTests",
+                ])
+                for name in ("unit: tests/test_install_layout.py", "unit: tests/test_fixture_capabilities.py"):
+                    self.assertNotIn("-k", commands[name])
 
     def test_every_fixture_the_gates_name_is_in_the_manifest(self):
         manifest = json.loads(harness.MANIFEST_PATH.read_text())["fixtures"]

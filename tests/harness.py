@@ -2505,12 +2505,14 @@ def run_script_gate(results, name, command):
 
 UNIT_TESTS = (
     ("scripts", "test_perfstat.py", ("ComparePairedTests", "MetricFloorTests", "CpuSecondsTests",
-                                     "ResultWritingTests", "RangeStatsTests")),
+                                     "ResultWritingTests", "RangeStatsTests", "ProcessCpuTests")),
     ("scripts", "test_ctrs_engine.py", ()),
     ("tests", "test_harness.py", ()),
     ("tests", "test_build_deps.py", ("MacosBuildDepsTest",)),
     ("tests", "test_bundle.py", ()),
     ("tests", "test_linux_container.py", ()),
+    ("tests", "test_install_layout.py", ()),
+    ("tests", "test_fixture_capabilities.py", ()),
 )
 
 LINUX_UNIT_TESTS = (

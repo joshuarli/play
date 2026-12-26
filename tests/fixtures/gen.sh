@@ -9,7 +9,10 @@ MANIFEST="$FIXTURES/manifest.json"
 FFMPEG=${FFMPEG:-ffmpeg}
 FFPROBE=${FFPROBE:-ffprobe}
 
-version=$("$FFMPEG" -version | sed -n 1p)
+if ! version=$("$FFMPEG" -version | sed -n 1p); then
+    printf 'error: cannot query fixture ffmpeg version: %s\n' "$FFMPEG" >&2
+    exit 1
+fi
 case "$version" in
     "ffmpeg version 9.0.2"*) ;;
     *)
@@ -17,6 +20,8 @@ case "$version" in
         exit 1
         ;;
 esac
+
+python3 "$ROOT/tests/fixtures/check-capabilities.py" "$FFMPEG" "$FFPROBE"
 
 mkdir -p "$TMP"
 rm -rf "$FIXTURES"
@@ -252,11 +257,12 @@ data[:512] = b"\0" * 512
 target.write_bytes(bytes(data))
 PY
 
-python3 - "$FIXTURES" "$MANIFEST" <<'PY'
+python3 - "$FIXTURES" "$MANIFEST" "$FFPROBE" <<'PY'
 import hashlib, json, pathlib, subprocess, sys
 
 fixtures = pathlib.Path(sys.argv[1])
 manifest_path = pathlib.Path(sys.argv[2])
+ffprobe = sys.argv[3]
 
 entries = {
     "h264": {"path": "h264.mp4", "role": "corpus", "duration": 3,
@@ -360,7 +366,7 @@ entries = {
 
 def probe(path):
     out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json",
+        [ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json",
          str(path)], text=True)
     return json.loads(out)["streams"]
 
