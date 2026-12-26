@@ -258,15 +258,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** M
 
-### PLAY-92 · P3 · A seek with embedded subtitles reads far past its target
-
-- **Area:** Subtitles
-- **Where:** `crates/player-engine/src/sched.rs` (`prime_subtitles`).
-- **Problem:** A seek reads the 30 s before its target for cues, and stops only at a cue after the target or after 8,192 packets. Where the next cue is far away, it reads on for minutes of the file before it shows a frame. Found by a random search over the scheduler simulation.
-- **Recommendation:** Stop once frames or sound are clearly past the target.
-- **Fix with:** none
-- **Effort:** S
-
 ## P4
 
 ### PLAY-67 · P4 · Small dead-code and safety leftovers from the application and harness pass

@@ -151,6 +151,8 @@ const SEEK_AUDIO_PRIMING: f64 = 0.2;
 const SEEK_PREROLL_CHUNKS: u64 = 8;
 const SUBTITLE_PRIME_WINDOW: f64 = 30.0;
 const SUBTITLE_PRIME_PACKETS: usize = 8192;
+/// Frames are stored out of order, so subtitles before the target can follow a frame slightly after it.
+const SUBTITLE_PRIME_MARGIN: f64 = 1.0;
 const AUDIO_LOW_WATER: f64 = AUDIO_HIGH_WATER * 0.5;
 const PREROLL_AUDIO_LIMIT: f64 = 3.0;
 const AUDIO_BACKLOG_LIMIT: f64 = 1.0;
@@ -724,7 +726,11 @@ where
                     }
                     self.feed_sub(packet);
                 }
-                DemuxEvent::Packet(_) => {}
+                DemuxEvent::Packet(packet) => {
+                    if packet.pts.is_some_and(|pts| pts > target + SUBTITLE_PRIME_MARGIN) {
+                        break;
+                    }
+                }
                 DemuxEvent::Eof | DemuxEvent::Error(_) => break,
             }
         }

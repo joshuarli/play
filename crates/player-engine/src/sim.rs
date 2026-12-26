@@ -1886,4 +1886,18 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_seek_stops_looking_for_cues_soon_after_its_target() {
+        let demux = with_subtitles(FakeDemux::av(100.0, 25.0, 0.04), &[(7, 0.5, "S1"), (7, 99.0, "S2")]);
+        let mut h = Harness::new(demux, false);
+        h.sim.set_subs(vec![embedded_sub(7)]);
+        h.sim.select_sub(Some(0));
+        h.sim.open();
+        h.sim.send(Command::Seek(10.0, SeekPrecision::Exact, 1));
+        h.sim.step(h.now);
+        // 50 packets a second: the 10 s before the target, and little more than a second after it.
+        let reads = h.sim.demux().reads;
+        assert!((500..700).contains(&reads), "the seek read {reads} packets");
+    }
 }
