@@ -59,3 +59,11 @@ common=(-c:v libx264 -g 5 -pix_fmt yuv420p -x264-params no-scenecut=1:info=0 -fl
 ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${common[@]}" -c:a aac -b:a 16k -timecode 01:00:00:00 time-code.mov
 ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${sound[@]}" -map 0 -map 1 -map 2 "${common[@]}" -c:a:0 ac3 -b:a:0 32k -c:a:1 aac -b:a:1 16k two-sounds.mkv
 ```
+
+Two have an AC-3 track that is three times as long as the rest, which Play leaves out:
+
+```sh
+long=(-fflags +bitexact -f lavfi -i testsrc2=s=32x32:r=10:d=2 -f lavfi -i sine=r=8000:d=2 -f lavfi -i sine=f=300:r=32000:d=6 -map 2 -map 0 -map 1 -c:a:0 ac3 -b:a:0 32k -b:a:1 8k -g 10 -flags:v +bitexact -flags:a +bitexact)
+ffmpeg "${long[@]}" -c:v libx264 -bf 0 -c:a:1 aac long-ac3.mp4
+ffmpeg "${long[@]}" -c:v mpeg4 -q:v 20 -c:a:1 libmp3lame long-ac3.avi
+```

@@ -44,8 +44,8 @@ fn is_cover_art(stream: &StreamInfo) -> bool {
 }
 
 pub fn probe(path: impl AsRef<Path>) -> Result<Probe, String> {
-    let session = player_media::MediaSession::open(&path).map_err(|error| error.to_string())?;
-    let player_engine::tracks::Tracks { streams, left_out } = player_engine::tracks::readable(&session)?;
+    let mut session = player_media::MediaSession::open(&path).map_err(|error| error.to_string())?;
+    let player_engine::tracks::Tracks { streams, left_out } = player_engine::tracks::readable(&mut session)?;
     let duration = streams
         .iter()
         .filter(|stream| {

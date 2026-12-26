@@ -874,6 +874,14 @@ fn vp9_decoder() -> oxideav_vp9::Vp9Decoder {
     decoder
 }
 
+fn hevc_decoder(extradata: &[u8]) -> Result<HevcState, String> {
+    let (params, nal_len) = hevc_hvcc_params(extradata).ok_or("hevc open failed: no valid settings")?;
+    let mut decoder = oxideav_h265::sequence::SequenceDecoder::new();
+    decoder.set_threads(thread_count() as usize);
+    decoder.push_annexb(&params).map_err(|error| format!("hevc open failed: {error}"))?;
+    Ok(HevcState { decoder, params, nal_len, buffer: std::collections::BTreeMap::new(), ready: std::collections::VecDeque::new() })
+}
+
 fn rav1d_decoder() -> Result<rav1d::rust_api::Decoder, String> {
     let mut settings = rav1d::rust_api::Settings::new();
     settings.set_n_threads(u32::try_from(thread_count()).unwrap_or(1));
@@ -1040,35 +1048,39 @@ impl VideoSession {
         let vt_failed = hw == HwRequest::VideoToolbox && vt_created.is_none();
         #[cfg(not(target_os = "macos"))]
         let vt_failed = false;
-        if allow_rav1d && (hw == HwRequest::None || vt_failed) && info.codec_name == "hevc"
-            && let Some((params, nal_len)) = hevc_hvcc_params(&info.extradata)
-        {
-            let mut decoder = oxideav_h265::sequence::SequenceDecoder::new();
-            decoder.set_threads(thread_count() as usize);
-            if decoder.push_annexb(&params).is_ok() {
-                return Ok(VideoSession {
-                    session,
-                    stream_index,
-                    decoder: Decoder::Hevc(Box::new(HevcState { decoder, params, nal_len, buffer: std::collections::BTreeMap::new(), ready: std::collections::VecDeque::new() })),
-                    native_colorspace: info.color_space,
-                    native_color_range: info.color_range,
-                    time_base: info.time_base,
-                geometry,
-                });
+        // Says more than the error of the decoder that is tried last.
+        let mut first_error = None;
+        if allow_rav1d && (hw == HwRequest::None || vt_failed) && info.codec_name == "hevc" {
+            match hevc_decoder(&info.extradata) {
+                Ok(state) => {
+                    return Ok(VideoSession {
+                        session,
+                        stream_index,
+                        decoder: Decoder::Hevc(Box::new(state)),
+                        native_colorspace: info.color_space,
+                        native_color_range: info.color_range,
+                        time_base: info.time_base,
+                        geometry,
+                    });
+                }
+                Err(error) => first_error = Some(error),
             }
         }
-        if allow_rav1d && (hw == HwRequest::None || vt_failed) && info.codec_name == "h264"
-            && let Ok(decoder) = h264_decoder(&info.extradata)
-        {
-            return Ok(VideoSession {
-                session,
-                stream_index,
-                decoder: Decoder::H264(Box::new(H264State { decoder, extradata: info.extradata.clone() })),
-                native_colorspace: info.color_space,
-                native_color_range: info.color_range,
-                time_base: info.time_base,
-                geometry,
-            });
+        if allow_rav1d && (hw == HwRequest::None || vt_failed) && info.codec_name == "h264" {
+            match h264_decoder(&info.extradata) {
+                Ok(decoder) => {
+                    return Ok(VideoSession {
+                        session,
+                        stream_index,
+                        decoder: Decoder::H264(Box::new(H264State { decoder, extradata: info.extradata.clone() })),
+                        native_colorspace: info.color_space,
+                        native_color_range: info.color_range,
+                        time_base: info.time_base,
+                        geometry,
+                    });
+                }
+                Err(error) => first_error = Some(error),
+            }
         }
         if allow_rav1d && hw == HwRequest::None && info.codec_name == "vp9" {
             return Ok(VideoSession {
@@ -1126,7 +1138,7 @@ impl VideoSession {
         // SAFETY: codec_id names a decoder in the pinned closure.
         let codec = unsafe { avcodec_find_decoder(codec_id) };
         if codec.is_null() {
-            return Err(format!("no decoder for '{}'", info.codec_name));
+            return Err(first_error.unwrap_or_else(|| format!("no decoder for '{}'", info.codec_name)));
         }
         let mut parameters = Self::owned_parameters(info, codec_id)?;
         // SAFETY: the codec pointer is valid.
@@ -1149,7 +1161,7 @@ impl VideoSession {
                 let mut context = context;
                 avcodec_free_context(&mut context);
             }
-            return Err(message);
+            return Err(first_error.unwrap_or(message));
         }
         Ok(VideoSession {
             session,
@@ -1162,7 +1174,7 @@ impl VideoSession {
         })
         }
         #[cfg(not(any(feature = "test-oracle", target_os = "linux")))]
-        Err(format!("unsupported video codec '{}'", info.codec_name))
+        Err(first_error.unwrap_or_else(|| format!("unsupported video codec '{}'", info.codec_name)))
     }
 
     #[cfg(any(feature = "test-oracle", target_os = "linux"))]

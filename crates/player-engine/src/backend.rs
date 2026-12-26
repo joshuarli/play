@@ -40,11 +40,11 @@ impl EngineDemux {
     }
 
     fn open_with_video(path: &Path, include_video: bool) -> Result<Self, String> {
-        let session = MediaSession::open(path).map_err(|err| err.to_string())?;
+        let mut session = MediaSession::open(path).map_err(|err| err.to_string())?;
         let mut audio = Vec::new();
         let mut selected_video = None;
         let mut subs = Vec::new();
-        for stream in crate::tracks::readable(&session)?.streams {
+        for stream in crate::tracks::readable(&mut session)?.streams {
             match stream.kind {
                 MediaKind::Video
                     if include_video && !stream.attached && selected_video.is_none() =>
