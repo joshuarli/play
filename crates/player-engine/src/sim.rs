@@ -1456,6 +1456,29 @@ mod tests {
         assert_eq!(h.stats().seek_completed_generation, 1);
     }
 
+    /// The demuxer has read past the target by then and can't go back, so a second is missing.
+    #[test]
+    fn a_seek_that_only_reaches_the_cues_goes_on_with_what_comes() {
+        for paused in [false, true] {
+            let demux = with_subtitles(FakeDemux::av(9.0, 25.0, 0.04), &[(200, 0.8, "cue")]);
+            let mut h = Harness::new(demux.with_failing_seeks(&[false, true, true]), false);
+            h.sim.set_subs(vec![embedded_sub(200)]);
+            h.sim.select_sub(Some(0));
+            h.run(600, DT, &[(580, Command::Pause(paused))]);
+            h.sim.send(Command::Seek(1.0, SeekPrecision::Exact, 1));
+            let (frames, _) = played(&mut h, 0.02);
+            assert_eq!((h.stats().seeks_failed, h.sim.subtitle_text(h.now).as_str()), (0, "cue"));
+            assert!((h.sim.clock_position(h.now) - 1.0).abs() < 0.03, "paused {paused}");
+            assert_eq!((frames.len(), h.stats().seek_completed_generation), if paused { (1, 1) } else { (0, 0) });
+            h.sim.send(Command::Pause(false));
+            let (frames, _) = played(&mut h, 2.0);
+            assert_steady(&frames, 0.04);
+            assert!((1.9..2.2).contains(&frames[0]), "{}", frames[0]);
+            assert!((h.sim.clock_position(h.now) - 3.0).abs() < 0.05);
+            assert_eq!(h.stats().seek_completed_generation, 1);
+        }
+    }
+
     #[test]
     fn seek_while_paused_stays_paused() {
         let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);

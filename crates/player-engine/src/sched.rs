@@ -758,7 +758,8 @@ where
         Ok(())
     }
 
-    /// Moves the demuxer to `target`, and collects the cues before it if an embedded track is selected.
+    /// Moves the demuxer to `target`, and collects the cues before it if an embedded track is selected. If this
+    /// fails, reading goes on where it was.
     fn seek_demux(&mut self, target: f64) -> Result<(), String> {
         if self.selected_sub_stream().is_none() {
             return self.demux.seek(target);
@@ -782,8 +783,10 @@ where
                 DemuxEvent::Eof | DemuxEvent::Error(_) => break,
             }
         }
-        // From the start again if need be, because the reading above may have gone past the target.
-        self.demux.seek(target).or_else(|_| self.demux.seek(start))
+        // From the start again if need be, because the reading above may have gone past the target. If that fails
+        // too, what comes next is still close to it.
+        let _ = self.demux.seek(target).or_else(|_| self.demux.seek(start));
+        Ok(())
     }
 
     fn route(
