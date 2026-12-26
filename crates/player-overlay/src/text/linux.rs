@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use unicode_bidi::BidiInfo;
 use unicode_linebreak::linebreaks;
 
-use super::{GlyphRun, Line, Rendered, TextBlock, Weight};
+use super::{GlyphRun, Line, Rendered, TextBlock, Weight, line_offset, stack_lines};
 use crate::compose::Canvas;
 use crate::display::Color;
 
@@ -1009,16 +1009,18 @@ impl Backend {
         };
         let wrap = block.max_width.unwrap_or(f64::MAX / 4.0).max(size);
         let mut lines = Vec::new();
+        let mut paragraphs = Vec::new();
         let mut placed: Vec<Vec<Placed>> = Vec::new();
         let mut missing = 0;
-        let mut max_ascent = primary_ascent;
-        let mut max_descent = primary_descent;
+        let mut reach = Vec::new();
         let mut base = 0;
         for paragraph in block.text.split('\n') {
             let origin = base;
             base += paragraph.len() + 1;
             if paragraph.is_empty() {
-                lines.push(Line { range: origin..origin, width: 0.0, runs: Vec::new() });
+                lines.push(Line { range: origin..origin, width: 0.0, baseline: 0.0, runs: Vec::new() });
+                reach.push((primary_ascent, primary_descent));
+                paragraphs.push(paragraph);
                 placed.push(Vec::new());
                 continue;
             }
@@ -1033,6 +1035,7 @@ impl Backend {
                 let mut runs: Vec<(usize, GlyphRun)> = Vec::new();
                 let mut draws = Vec::new();
                 let mut pen = 0.0;
+                let (mut above, mut below) = (primary_ascent, primary_descent);
                 for piece in visual_pieces(&units[span.start..kept]) {
                     let rtl = piece.level % 2 == 1;
                     for glyph in piece.glyphs {
@@ -1040,8 +1043,8 @@ impl Backend {
                             missing += 1;
                         }
                         let face = &self.faces[glyph.face];
-                        max_ascent = max_ascent.max(face.ascent);
-                        max_descent = max_descent.max(face.descent);
+                        above = above.max(face.ascent);
+                        below = below.max(face.descent);
                         let continues = runs.last().is_some_and(|(id, run)| *id == glyph.face && run.right_to_left == rtl);
                         if !continues {
                             runs.push((
@@ -1059,22 +1062,24 @@ impl Backend {
                 lines.push(Line {
                     range: origin + from..origin + to,
                     width: pen,
+                    baseline: 0.0,
                     runs: runs.into_iter().map(|(_, run)| run).collect(),
                 });
+                reach.push((above, below));
+                paragraphs.push(paragraph);
                 placed.push(draws);
             }
         }
-        let line_height = (max_ascent + max_descent + primary_leading).ceil().max((primary_ascent + primary_descent).ceil());
-        let ascent = max_ascent.ceil();
+        let text_height = stack_lines(&mut lines, &reach, primary_leading);
         let inset = margin as f64 + (size * 0.25).ceil();
         let text_width = lines.iter().map(|line| line.width).fold(0.0, f64::max);
         let width = (text_width.ceil() + 2.0 * inset) as usize;
-        let height = (line_height * lines.len() as f64 + 2.0 * inset) as usize;
+        let height = (text_height + 2.0 * inset) as usize;
         let mut surface = Surface { width, height, premultiplied: vec![0.0; width * height * 4] };
         let color = block.style.color;
-        for (index, (line, draws)) in lines.iter_mut().zip(&placed).enumerate() {
-            let shift = -block.align.offset(text_width - line.width);
-            let baseline = inset + ascent + line_height * index as f64;
+        for ((line, draws), paragraph) in lines.iter_mut().zip(&placed).zip(paragraphs) {
+            let shift = line_offset(paragraph, block.align, text_width - line.width);
+            let baseline = inset + line.baseline;
             for run in &mut line.runs {
                 for x in &mut run.x {
                     *x += shift;
@@ -1087,9 +1092,8 @@ impl Backend {
         Ok(Rendered {
             canvas: Canvas { width: width as u32, height: height as u32, rgba: surface.straight() },
             inset,
-            ascent,
             text_width,
-            line_height,
+            text_height,
             lines,
             missing_glyphs: missing,
         })

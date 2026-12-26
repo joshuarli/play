@@ -36,25 +36,7 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Area:** Types
 - **Where:** `crates/player-engine/src/sub.rs:208`, `crates/player-overlay/src/text.rs:36`.
 - **Problem:** markup_free strips SubRip italic, bold, underline, strike, and font-color tags. TextBlock carries one style for the whole block, so the native text backends cannot preserve per-span formatting. The current limitation is deliberate in the parser but loses presentation information from supported subtitle files.
-- **Recommendation:** Parse the supported SubRip tags into typed text spans and carry attributes through Core Text ranges and HarfBuzz runs, retaining plain-text fallback for malformed markup. Verify mixed styles and color within one line without broadening the SubRip-only format boundary.
-- **Fix with:** `typing-audit`
-- **Effort:** M
-
-### PLAY-27 · P3 · Start alignment does not follow a paragraph's base direction
-
-- **Area:** Types
-- **Where:** `crates/player-overlay/src/display.rs:74`, `crates/player-overlay/src/text/mac.rs:328`, `crates/player-overlay/src/text/linux.rs:1076`.
-- **Problem:** Align::Start always resolves to zero offset and both backends position lines with that result, so an RTL paragraph starts at the left edge. Centered subtitles avoid the issue, but start-aligned OSD messages and OSC titles do not.
-- **Recommendation:** Resolve logical Start/End against each paragraph's base direction before placing its lines, consistently on both text backends. Verify mixed LTR/RTL paragraphs, wrapped lines, and the unchanged centered-subtitle path.
-- **Fix with:** `make-invalid-states-unrepresentable`
-- **Effort:** M
-
-### PLAY-28 · P3 · One tall fallback glyph changes spacing throughout a text block
-
-- **Area:** Types
-- **Where:** `crates/player-overlay/src/text/mac.rs:235`, `crates/player-overlay/src/text/mac.rs:286`, `crates/player-overlay/src/text/linux.rs:1014`, `crates/player-overlay/src/text/linux.rs:1067`.
-- **Problem:** Both text backends compute one block-wide maximum ascent/descent across fallback fonts, then use it as every line's spacing. One tall CJK or Thai fallback glyph therefore spreads otherwise unchanged lines apart; the size depends on the system fallback fonts.
-- **Recommendation:** Base line spacing on the primary font's metrics while allocating enough ink bounds/inset for tall fallback glyphs, so layout stays stable without clipping. Verify a multi-line block with a single tall fallback glyph on each backend and preserve wrapping and outline bounds.
+- **Recommendation:** Parse the supported SubRip tags into typed text spans and carry attributes through Core Text ranges and HarfBuzz runs, retaining plain-text fallback for malformed markup. Verify mixed styles and color within one line without broadening the SubRip-only format boundary. This needs someone with a Mac: no hosted job runs the Core Text half, so its drawing has to be checked there.
 - **Fix with:** `typing-audit`
 - **Effort:** M
 
