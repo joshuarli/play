@@ -414,11 +414,23 @@ fn pilot_track_supported(params: &Option<symphonia::core::codecs::CodecParameter
     )
 }
 
+fn is_avi(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 12];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).is_ok()
+        && &head[..4] == b"RIFF" && &head[8..] == b"AVI "
+}
+
+/// The probe looks for a stream in the first megabyte, and the pictures of an AVI often hold what looks like the start
+/// of one, so an AVI is never given to it.
 fn symphonia_pilot_open(path: &std::path::Path) -> Option<Box<dyn symphonia::core::formats::FormatReader>> {
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::FormatOptions;
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
+    if is_avi(path) {
+        return None;
+    }
     let source = LocalSource::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let hint = Hint::new();
@@ -784,11 +796,7 @@ fn avi_channel_mask(params: &oxideav_core::CodecParameters) -> u64 {
 
 fn avi_pilot_open(path: &std::path::Path) -> Option<oxideav_avi::demuxer::AviDemuxer> {
     use oxideav_core::{Demuxer as _, MediaType};
-    use std::io::Read;
-    let mut magic = [0u8; 12];
-    let mut probe = std::fs::File::open(path).ok()?;
-    probe.read_exact(&mut magic).ok()?;
-    if &magic[0..4] != b"RIFF" || &magic[8..12] != b"AVI " {
+    if !is_avi(path) {
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
@@ -2393,6 +2401,24 @@ mod tests {
 
     fn open_small(name: &str) -> MediaSession {
         MediaSession::open(&small(name)).expect("fixture opens")
+    }
+
+    /// The sound of `audio-mp3.mp3` lies in a chunk that readers skip.
+    #[test]
+    fn an_avi_is_not_taken_for_the_sound_inside_it() {
+        let film = std::fs::read(fixture("mpeg4.avi")).expect("fixture reads");
+        let sound = std::fs::read(fixture("audio-mp3.mp3")).expect("fixture reads");
+        let sound = &sound[..sound.len() & !1];
+        let at = film.windows(4).position(|word| word == b"movi").expect("has frames") - 8;
+        let length = |bytes: usize| u32::try_from(bytes).unwrap().to_le_bytes();
+        let riff = length(film.len() + sound.len());
+        let mixed = [b"RIFF", &riff[..], &film[8..at], b"JUNK", &length(sound.len()), sound, &film[at..]].concat();
+        let path = std::env::temp_dir().join(format!("play-avi-{}.avi", std::process::id()));
+        std::fs::write(&path, mixed).expect("writes");
+        let session = MediaSession::open(&path);
+        std::fs::remove_file(&path).expect("cleans up");
+        let kinds: Vec<_> = session.expect("opens").streams().iter().map(|stream| stream.kind).collect();
+        assert_eq!(kinds, [StreamKind::Video, StreamKind::Audio]);
     }
 
     /// Each of these files once ended the player.
