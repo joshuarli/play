@@ -7,33 +7,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 
 ## P2
 
-### PLAY-75 · P2 · Symphonia mkv track names do not surface as stream titles
-
-- **Area:** Playback
-- **Where:** `vendor/symphonia/symphonia-format-mkv/src/segment.rs` (TrackElement parse), `crates/player-media/src/session.rs` (`stream_metadata`, `pilot_streams`).
-- **Problem:** matroska track `Name` elements (0x536e) are not parsed, so per-stream titles never reach the track list — `multiaudio.tracks` in the traces gate expects `title: English`/`title: Japanese` on the audio tracks. symphonia's metadata model is container-level only (no per-track metadata revisions), so the chain needs either a `title` addition to the vendored `Track` struct or per-track metadata support; both diverge the vendored fork further from upstream and should be designed against what upstream would accept.
-- **Recommendation:** Parse `MkvElement::Name` in TrackElement, plumb it to `StreamInfo.title` through whichever symphonia mechanism upstream would adopt, and verify `multiaudio.tracks` matches the oracle in the traces gate.
-- **Effort:** S
-
-### PLAY-79 · P3 · Unsupported-codec streams emit no video-reconfig — design decision needed
-
-- **Area:** Playback
-- **Where:** `crates/player-media/src/session.rs` (`pilot_track_supported` rejects unsupported tracks), golden `tests/traces/unsupported.json`.
-- **Problem:** the last remaining trace diff (33/34 pass). The ffv1-in-mkv fixture's avformat-era golden expects `video-reconfig` twice because the ffmpeg runtime decoded ffv1; the Rust-native pipeline does not support ffv1 — the stream is rejected at probe, nothing is configured, and no reconfig is emitted (also the whole file is rejected when ANY track is unsupported, so even the supported FLAC audio does not play). The golden encodes ffmpeg-codec-era behavior, not mpv semantics (nothing is unsupported in mpv), so this is a product decision, not a conformance repair: (a) reject unsupported streams silently as now and re-record the golden, (b) surface the stream but emit reconfig only on first decoded frame (never — same observable), or (c) play the supported sibling tracks and only skip the unsupported one (mpv-like partial playback — larger scope).
-- **Recommendation:** owner picks the contract; option (a) matches the current architecture, option (c) is a per-track rejection rework of the pilot. CI-health update (2026-12-16): the golden was re-recorded for current behavior — it could never encode the ffmpeg-era reconfigs again under ANY option since no ffv1 decoder will exist in scope, so the re-record preempts nothing; the gate is green at 34/34 locally with the design question still open here. What the choice actually decides: whether an unsupported video track kills the whole file (a, current) or the supported sibling tracks play (c).
-- **Effort:** S for (a), M for (c)
-
-### PLAY-77 · P2 · H.264 interpolation narrowing: per-position range analysis and i16 slice
-
-- **Area:** Playback
-- **Where:** `vendor/oxideav-h264/src/mc.rs` (`luma`, `chroma`, `tap6`).
-- **Problem:** interpolation is the next kernel family by measured share (15.0% of sintel serial decode). First-pass tap6 intermediates on raw 8-bit samples fit i16 ([-2550, 10710], 3x headroom), but the j-position cascades apply tap6 to unclipped first-pass outputs and reach ±428400 — they cannot narrow without the bias/separation tricks ffmpeg's NEON uses. The simple positions (a/b/c/d/h/n and the e/g/p/r diagonal averages) can narrow because they only ever filter raw samples.
-- **Prevalence measured** (sintel-trailer-1080p): integer copy positions cover 95.3% of luma pixels; of the fractional remainder, simple positions (horizontal-only 1.6%, vertical-only 1.6%, diagonal e/g/p/r averages 0.4%) cover 3.6% of all pixels vs 1.0% for the j/i/k/q cascade family — simple positions are ~78% of fractional pixel work. Chroma is bilinear-only (no cascade) with products c*sample <= 16320 fitting i16 but sums requiring widening multiply-add — the first genuine fearless_simd widening-op use case.
-- **First slice shipped (2026-12-16):** simple luma positions run on explicit fearless_simd i16x16 kernels — the key insight being that vertical positions (the cost center at ~550ns per 16x16 scalar-shaped) only vectorize in explicit rowwise form (24.5ns witness), which autovectorization cannot derive at any width. Integrated serial sintel decode improved ~5% (18.325s to 17.42s median, 4 interleaved rounds zero overlap), byte-exact across the conformance sweep. See docs/metrics.md.
-- **Post-slice profile (2026-12-16, serial sintel bench):** interpolation no longer registers in the decode profile at all (0.00% of samples; mc::gather 0.3%). The remaining chroma/cascade narrowing slices are therefore deprioritized — they chase cost that does not measure. If a future profile contradicts this, the slice order is: (1) chroma bilinear narrowing — for 8-bit the full bilinear sum is bounded by 255*64+32 = 16352 so plain i16 lanes suffice, no widening ops needed (widening only matters for 10-bit); (2) the j/i/k/q cascade positions, requiring ffmpeg-style per-position signedness tricks since intermediates reach ±428400; (3) direct gather16 eliminating the per-invocation i32→i16 window narrowing copy; (4) x86-64 qualification of any further kernels on instabox (the composition rule from the PLAY-78 verdict addendum applies: body textual inside kernel!, helpers small). Deblocking is again the top kernel cost (deblock_luma_mb 5.5% of serial samples) with entropy spread broad beneath it — kernel-level attention belongs there next, not here.
-- **Effort:** M remaining
-
-
 ### PLAY-21 · P2 · Terminal-launched macOS keyboard focus still needs owner verification
 
 - **Area:** Operability
@@ -42,6 +15,30 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** On an Apple Silicon Mac, launch `build/mpv FILE` from Terminal and verify immediate keyboard control under both Metal and Vulkan without clicking the window. Record the result and trace activation and focus at launch if it fails.
 - **Fix with:** `os-boundaries`
 - **Effort:** S
+
+### PLAY-75 · P2 · Symphonia mkv track names do not surface as stream titles
+
+- **Area:** Playback
+- **Where:** `vendor/symphonia/symphonia-format-mkv/src/segment.rs` (TrackElement parse), `crates/player-media/src/session.rs` (`stream_metadata`, `pilot_streams`).
+- **Problem:** matroska track `Name` elements (0x536e) are not parsed, so per-stream titles never reach the track list — `multiaudio.tracks` in the traces gate expects `title: English`/`title: Japanese` on the audio tracks. symphonia's metadata model is container-level only (no per-track metadata revisions), so the chain needs either a `title` addition to the vendored `Track` struct or per-track metadata support; both diverge the vendored fork further from upstream and should be designed against what upstream would accept.
+- **Recommendation:** Parse `MkvElement::Name` in TrackElement, plumb it to `StreamInfo.title` through whichever symphonia mechanism upstream would adopt, and verify `multiaudio.tracks` matches the oracle in the traces gate.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-77 · P2 · H.264 interpolation narrowing: per-position range analysis and i16 slice
+
+- **Area:** Playback
+- **Where:** `vendor/oxideav-h264/src/mc.rs` (`luma`, `chroma`, `tap6`).
+- **Problem:** interpolation is the next kernel family by measured share (15.0% of sintel serial decode). First-pass tap6 intermediates on raw 8-bit samples fit i16 ([-2550, 10710], 3x headroom), but the j-position cascades apply tap6 to unclipped first-pass outputs and reach ±428400 — they cannot narrow without the bias/separation tricks ffmpeg's NEON uses. The simple positions (a/b/c/d/h/n and the e/g/p/r diagonal averages) can narrow because they only ever filter raw samples.
+- **Recommendation:** Defer further narrowing unless a new profile shows measurable interpolation cost. Follow the order below if that changes.
+- **Fix with:** make-it-fast
+- **Effort:** M
+
+- **Prevalence measured** (sintel-trailer-1080p): integer copy positions cover 95.3% of luma pixels; of the fractional remainder, simple positions (horizontal-only 1.6%, vertical-only 1.6%, diagonal e/g/p/r averages 0.4%) cover 3.6% of all pixels vs 1.0% for the j/i/k/q cascade family — simple positions are ~78% of fractional pixel work. Chroma is bilinear-only (no cascade) with products c*sample <= 16320 fitting i16 but sums requiring widening multiply-add — the first genuine fearless_simd widening-op use case.
+- **First slice shipped (2026-12-16):** simple luma positions run on explicit fearless_simd i16x16 kernels — the key insight being that vertical positions (the cost center at ~550ns per 16x16 scalar-shaped) only vectorize in explicit rowwise form (24.5ns witness), which autovectorization cannot derive at any width. Integrated serial sintel decode improved ~5% (18.325s to 17.42s median, 4 interleaved rounds zero overlap), byte-exact across the conformance sweep. See docs/metrics.md.
+- **Post-slice profile (2026-12-16, serial sintel bench):** interpolation no longer registers in the decode profile at all (0.00% of samples; mc::gather 0.3%). The remaining chroma/cascade narrowing slices are therefore deprioritized — they chase cost that does not measure. If a future profile contradicts this, the slice order is: (1) chroma bilinear narrowing — for 8-bit the full bilinear sum is bounded by 255*64+32 = 16352 so plain i16 lanes suffice, no widening ops needed (widening only matters for 10-bit); (2) the j/i/k/q cascade positions, requiring ffmpeg-style per-position signedness tricks since intermediates reach ±428400; (3) direct gather16 eliminating the per-invocation i32→i16 window narrowing copy; (4) x86-64 qualification of any further kernels on instabox (the composition rule from the PLAY-78 verdict addendum applies: body textual inside kernel!, helpers small). Deblocking is again the top kernel cost (deblock_luma_mb 5.5% of serial samples) with entropy spread broad beneath it — kernel-level attention belongs there next, not here.
+
+## P3
 
 ### PLAY-26 · P3 · SubRip formatting is discarded instead of rendered
 
@@ -268,6 +265,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** On a Linux host with a VA-API driver and render node, validate hwdec end to end (frame counts and hashes against software decode, seek, fallback with the node hidden). Then present VA-API surfaces without the host transfer where the Vulkan output allows it (dmabuf import through libplacebo), keeping the transfer as fallback. Record native Linux checkasm counts and `scripts/bench.py` / `scripts/measure.sh final` numbers in `docs/metrics.md`.
 - **Fix with:** `os-boundaries`
 - **Effort:** L
+
+### PLAY-79 · P3 · Unsupported-codec streams emit no video-reconfig — design decision needed
+
+- **Area:** Playback
+- **Where:** `crates/player-media/src/session.rs` (`pilot_track_supported` rejects unsupported tracks), golden `tests/traces/unsupported.json`.
+- **Problem:** the last remaining trace diff (33/34 pass). The ffv1-in-mkv fixture's avformat-era golden expects `video-reconfig` twice because the ffmpeg runtime decoded ffv1; the Rust-native pipeline does not support ffv1 — the stream is rejected at probe, nothing is configured, and no reconfig is emitted (also the whole file is rejected when ANY track is unsupported, so even the supported FLAC audio does not play). The golden encodes ffmpeg-codec-era behavior, not mpv semantics (nothing is unsupported in mpv), so this is a product decision, not a conformance repair: (a) reject unsupported streams silently as now and re-record the golden, (b) surface the stream but emit reconfig only on first decoded frame (never — same observable), or (c) play the supported sibling tracks and only skip the unsupported one (mpv-like partial playback — larger scope).
+- **Recommendation:** owner picks the contract; option (a) matches the current architecture, option (c) is a per-track rejection rework of the pilot. CI-health update (2026-12-16): the golden was re-recorded for current behavior — it could never encode the ffmpeg-era reconfigs again under ANY option since no ffv1 decoder will exist in scope, so the re-record preempts nothing; the gate is green at 34/34 locally with the design question still open here. What the choice actually decides: whether an unsupported video track kills the whole file (a, current) or the supported sibling tracks play (c). Effort is S for (a) and M for (c).
+- **Fix with:** none
+- **Effort:** M
 
 ### PLAY-80 · P3 · Terminal version output omits the maintainer footer
 
