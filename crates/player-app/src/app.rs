@@ -349,8 +349,8 @@ impl App {
             SinkKind::Default
         };
         let start = StartState {
-            volume: (self.options.volume / 100.0) as f32,
-            muted: self.options.muted,
+            volume: (self.volume / 100.0) as f32,
+            muted: self.muted,
             paused: self.options.pause,
             gpu_api: self.options.gpu_api,
             hwdec: options::hardware_request(&self.options.hwdec)?,
@@ -394,8 +394,6 @@ impl App {
         }
         self.probe = Some(probe);
         self.paused = self.options.pause;
-        self.volume = self.options.volume;
-        self.muted = self.options.muted;
         self.eof_reached = false;
         self.end_sent = false;
         self.idle_sent = false;
@@ -2085,6 +2083,24 @@ mod tests {
         app.unload();
         assert!(app.last_frame.is_none());
         assert!(app.write_screenshot(None).is_err());
+    }
+
+    #[test]
+    fn volume_and_mute_stay_for_the_next_file() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures");
+        let mut app = App::new(Options { null_audio: true, quiet: true, ..Options::default() });
+        for name in ["audio-wav.wav", "audio-mono.wav"] {
+            app.playlist.push(playlist::Entry { path: root.join(name).to_str().unwrap().to_owned(), title: None });
+        }
+        app.playlist.set_current(Some(0));
+        app.load_current().unwrap();
+        app.set_volume(30.0);
+        app.set_muted(true);
+        app.playlist.set_current(Some(1));
+        app.load_current().unwrap();
+        assert_eq!((app.volume, app.muted), (30.0, true));
+        let status = app.status();
+        assert!((status.volume - 0.3).abs() < 1e-6 && status.muted, "{status:?}");
     }
 
     #[test]

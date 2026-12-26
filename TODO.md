@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 93
+Next: 95
 
 # Backlog
 
@@ -257,6 +257,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Recommendation:** Let the demuxer report the end of each track, or its last timestamp, and finish the video decoder there.
 - **Fix with:** none
 - **Effort:** M
+
+### PLAY-94 · P3 · Removing the playing entry stops the playlist after it
+
+- **Area:** Playlist
+- **Where:** `crates/player-app/src/playlist.rs` (`remove`, `clear`), `crates/player-app/src/app.rs` (`playlist-remove`, `playlist-clear`).
+- **Problem:** When the playing entry is removed, or the list is cleared, the player forgets its place in the list. The file plays on, but next and previous do nothing, and at its end playback stops although entries are left or were added since.
+- **Recommendation:** Decide the behavior against mpv 0.41 first. As far as known, mpv plays the next entry when the playing one is removed, and keeps the playing entry when the list is cleared.
+- **Fix with:** none
+- **Effort:** S
 
 ## P4
 
