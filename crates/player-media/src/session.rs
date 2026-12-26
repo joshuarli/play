@@ -2197,6 +2197,25 @@ mod tests {
         assert_eq!(packet_times(&mut session, 2), [232, 256]);
     }
 
+    /// The index of these files points at keyframes inside clusters, after some of the sound.
+    #[test]
+    fn mkv_packets_keep_their_times_after_a_seek() {
+        for name in ["hevc.mkv", "vp9.webm"] {
+            let read_all = |session: &mut MediaSession| -> Vec<(usize, Option<i64>, Vec<u8>)> {
+                let packets = std::iter::from_fn(|| session.read_packet().ok());
+                packets.map(|packet| (packet.stream_index, packet.pts_ticks, packet.data)).collect()
+            };
+            let straight = read_all(&mut open(name));
+            for target in [0.5, 1.5, 1.9] {
+                let mut session = open(name);
+                session.seek_seconds(target).expect("seeks");
+                let after = read_all(&mut session);
+                let wrong = after.iter().filter(|packet| !straight.contains(packet)).count();
+                assert_eq!((wrong, after.is_empty()), (0, false), "{name}: of {} packets after {target} s", after.len());
+            }
+        }
+    }
+
     /// Each of these files once ended the player.
     #[test]
     fn damaged_mp4_numbers_are_an_error_not_a_stop() {

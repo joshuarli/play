@@ -409,6 +409,50 @@ impl<'s> MkvReader<'s> {
         }
     }
 
+    /// Go to the cluster at `pos`, relative to the segment's data. The next element is the one at
+    /// `rel_pos`, relative to the cluster's data, or else the cluster's first.
+    fn enter_cluster(&mut self, pos: u64, rel_pos: Option<u64>) -> Result<()> {
+        // Ascend back to the segment element.
+        self.iter.pop_elements_upto(MkvElement::Segment)?;
+
+        // Seek to the specific cluster element.
+        self.iter.seek_to_child(pos)?;
+
+        // Resume iteration.
+        let start = match self.iter.next_header()? {
+            // The seeked element is a cluster.
+            Some(header) if header.element_type() == MkvElement::Cluster => header.pos(),
+            // The seeked element is not a cluster or there were no more elements at the position.
+            _ => return seek_error(SeekErrorKind::Unseekable),
+        };
+
+        // Descend into the cluster element.
+        self.iter.push_element()?;
+
+        let mut timestamp = None;
+
+        if let Some(rel_pos) = rel_pos {
+            // Block times are relative to the cluster's own timestamp, which comes before the
+            // blocks and would be passed over. A cue time is that of a block, so it can't stand in.
+            while timestamp.is_none() {
+                match self.iter.next_header()? {
+                    Some(child) if child.element_type() == MkvElement::Timestamp => {
+                        timestamp = self.iter.read_u64()?.map(SegmentTicks::from);
+                    }
+                    Some(_) => (),
+                    None => return seek_error(SeekErrorKind::Unseekable),
+                }
+            }
+
+            // Seek to the exact simple block or block group element.
+            self.iter.seek_to_child(rel_pos)?;
+        }
+
+        self.current_cluster = Some(ClusterState { timestamp, start });
+
+        Ok(())
+    }
+
     fn seek_track_by_ts(&mut self, mode: SeekMode, id: u32, tb: TimeBase, ts: Timestamp) -> Result<SeekedTo> {
         log::debug!("seeking track_id={id} to ts={ts}");
         let mut cue_time: u64 = 0;
@@ -444,42 +488,11 @@ impl<'s> MkvReader<'s> {
                 target_cue_point.positions.cluster_pos
             );
 
-            // Ascend back to the segment element.
-            self.iter.pop_elements_upto(MkvElement::Segment)?;
-
-            // Seek to the specific cluster element.
-            self.iter.seek_to_child(target_cue_point.positions.cluster_pos)?;
-
-            // Resume iteration.
-            let cluster = match self.iter.next_header()? {
-                // The seeked element is a cluster.
-                Some(header) if header.element_type() == MkvElement::Cluster => header,
-                // The seeked element is not a cluster or there were no more elements at the cue
-                // position. The cue point was malformed.
-                _ => return seek_error(SeekErrorKind::Unseekable),
-            };
-
-            // Cue point times are already Segment ticks (scaled by the
-            // segment's TimestampScale), not nanoseconds — the type they are
-            // stored in is misdocumented. Converting them again through
-            // `into_segment_ticks` would divide by the nanosecond factor a
-            // second time and collapse the cluster timestamp to ~0, shifting
-            // every post-seek packet a full seek-target early.
-            let timestamp = SegmentTicks::from(target_cue_point.time.get());
-
-            // Update the current cluster metadata.
-            self.current_cluster =
-                Some(ClusterState { timestamp: Some(timestamp), start: cluster.pos() });
-
-            // Descend into the cluster element.
-            self.iter.push_element()?;
-
-            // If a cluster relative position is available, seek to the exact simple block or
-            // block group element.
-            if let Some(cluster_rel_pos) = target_cue_point.positions.cluster_rel_pos {
-                self.iter.seek_to_child(cluster_rel_pos)?;
-            }
             cue_time = target_cue_point.time.get();
+            let positions = &target_cue_point.positions;
+            let (cluster_pos, cluster_rel_pos) = (positions.cluster_pos, positions.cluster_rel_pos);
+
+            self.enter_cluster(cluster_pos, cluster_rel_pos)?;
         }
 
         if mode == SeekMode::Coarse {
