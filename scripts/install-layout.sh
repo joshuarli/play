@@ -16,6 +16,12 @@ binary=$1
 prefix=$2
 name=$3
 
+if [[ -z "$prefix" || "$prefix" -ef / ]] ||
+    ! python3 -c 'import os, sys; sys.exit(os.path.realpath(sys.argv[1]) == os.path.sep)' "$prefix"; then
+    printf 'error: install prefix must be nonempty and resolve to a non-root path\n' >&2
+    exit 2
+fi
+
 case "$(uname -s)" in
     Linux) target=x86_64-unknown-linux-musl ;;
     *) printf 'error: the bin/lib layout is the Linux player layout\n' >&2; exit 2 ;;

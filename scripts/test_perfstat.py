@@ -1,4 +1,6 @@
+import contextlib
 import json
+import select
 import subprocess
 import sys
 import tempfile
@@ -11,17 +13,47 @@ import perfstat  # noqa: E402
 
 
 class ProcessCpuTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def cpu_child(self):
+        script = """
+import sys
+import time
+
+def ready():
+    sys.stdout.buffer.write(b"R")
+    sys.stdout.buffer.flush()
+
+ready()
+while sys.stdin.buffer.read(1):
+    deadline = time.process_time() + 0.12
+    while time.process_time() < deadline:
+        pass
+    ready()
+"""
+        with subprocess.Popen(
+            [sys.executable, "-I", "-c", script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, bufsize=0,
+        ) as child:
+            try:
+                self.wait_ready(child)
+                yield child
+            finally:
+                child.kill()
+
+    def wait_ready(self, child):
+        readable, _, _ = select.select([child.stdout], [], [], 10)
+        self.assertTrue(readable, "CPU fixture timed out")
+        self.assertEqual(child.stdout.read(1), b"R")
+
+    def work_and_sample(self, child):
+        child.stdin.write(b"W")
+        self.wait_ready(child)
+        return perfstat.process_cpu_seconds(child.pid)
+
     def test_busy_child_reports_cpu(self):
-        child = subprocess.Popen(
-            [sys.executable, "-I", "-c", "while True: pass"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        try:
-            time.sleep(0.1)
-            used = perfstat.process_cpu_seconds(child.pid)
-        finally:
-            child.kill()
-            child.wait()
+        with self.cpu_child() as child:
+            used = self.work_and_sample(child)
         self.assertGreater(used, 0.05)
 
     def test_sleeping_child_reports_nothing(self):
@@ -35,18 +67,9 @@ class ProcessCpuTests(unittest.TestCase):
         self.assertLess(used, 0.02)
 
     def test_sampling_resolves_below_ten_milliseconds(self):
-        child = subprocess.Popen(
-            [sys.executable, "-I", "-c",
-             "import time\nt=time.monotonic()\nwhile time.monotonic()-t<1.0: pass"],
-        )
-        try:
-            time.sleep(0.2)
+        with self.cpu_child() as child:
             first = perfstat.process_cpu_seconds(child.pid)
-            time.sleep(0.12)
-            second = perfstat.process_cpu_seconds(child.pid)
-        finally:
-            child.kill()
-            child.wait()
+            second = self.work_and_sample(child)
         self.assertGreater(second - first, 0.05)
         self.assertLess(second - first, 0.3)
 
