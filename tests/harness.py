@@ -844,7 +844,7 @@ def gate_tui(results, args):
     try:
         proc, master, buf = pty_session(
             ["--no-config", "--tui", "--ao=null", "--volume=0", "--pause=yes", str(path)],
-            env_extra={"PLAYER_TUI_ART": "kitty", "TMUX": "/tmp/placeholder-test,1,0"},
+            env_extra={"PLAYER_TUI_ART": "kitty", "TMUX": f"{TMP / 'placeholder-test'},1,0"},
             wait_for=b"Paper Satellites",
         )
         deadline = time.monotonic() + 3
@@ -2232,9 +2232,12 @@ def gate_meta(results, args):
     results.check("meta: .gitignore entries", not ignore_missing,
                   f"missing: {', '.join(ignore_missing)}")
 
-    exclude_path = ROOT / ".git" / "info" / "exclude"
-    exclude = read_text(exclude_path) if exclude_path.exists() else ""
-    results.check("meta: .git/info/exclude", ".work/" in exclude, exclude.strip())
+    ignored = subprocess.run(
+        ["git", "check-ignore", "-q", "--", ".work/"], cwd=str(ROOT),
+        capture_output=True, text=True, timeout=30,
+    )
+    results.check("meta: .work ignored", ignored.returncode == 0,
+                  ignored.stderr.strip() or ".work/ is not ignored")
 
     tracked_work = subprocess.run(
         ["git", "ls-files", ".work"], cwd=str(ROOT),
@@ -2454,6 +2457,12 @@ def gate_release(results, args):
                   tail((proc.stdout + proc.stderr).splitlines(), 20))
 
 
+def check_cargo_test(results, name, proc):
+    """Print what the test binaries wrote, so the log names every test that ran and every one that failed."""
+    print(proc.stdout, flush=True)
+    results.check(name, proc.returncode == 0, tail(proc.stderr.splitlines(), 20))
+
+
 def gate_linux_rust_link(results, args):
     nm = subprocess.run(["nm", str(MPV)], capture_output=True, text=True,
                         timeout=30).stdout
@@ -2476,8 +2485,7 @@ def gate_linux_rust_link(results, args):
             "RUSTFLAGS": "-C target-feature=-crt-static",
         },
     )
-    results.check("linux-rust-link: cargo test", proc.returncode == 0,
-                  tail((proc.stdout + proc.stderr).splitlines(), 20))
+    check_cargo_test(results, "linux-rust-link: cargo test", proc)
     with Mpv(["--vo=null", "--ao=null", "--hwdec=no"]) as mpv:
         mpv.load(fixture_path(fixture_entry("h264")))
         mpv.wait_event("file-loaded", timeout=10)
@@ -2500,11 +2508,19 @@ UNIT_TESTS = (
                                      "ResultWritingTests", "RangeStatsTests")),
     ("scripts", "test_ctrs_engine.py", ()),
     ("tests", "test_harness.py", ()),
+    ("tests", "test_build_deps.py", ("MacosBuildDepsTest",)),
+    ("tests", "test_bundle.py", ()),
+    ("tests", "test_linux_container.py", ()),
+)
+
+LINUX_UNIT_TESTS = (
+    ("tests", "test_linux_audit.py", ()),
 )
 
 
 def gate_unit(results, args):
-    for directory, pattern, classes in UNIT_TESTS:
+    selected_tests = UNIT_TESTS + (LINUX_UNIT_TESTS if sys.platform.startswith("linux") else ())
+    for directory, pattern, classes in selected_tests:
         selected = [flag for name in classes for flag in ("-k", name)]
         run_script_gate(results, f"unit: {directory}/{pattern}",
                         [sys.executable, "-m", "unittest", "discover", "-s", directory,
@@ -2610,14 +2626,14 @@ GATES = {
 SUITE = [
     "fixtures", "corpus", "audio", "cover-art", "hwdec", "seek", "local-paths",
     "local-only", "osc", "osc-input", "input", "playlist", "cli", "state", "failures",
-    "rust-link", "tui", "release", "traces", "dispatch", "gpu-api", "unit",
+    "rust-link", "tui", "release", "traces", "dispatch", "gpu-api", "unit", "meta",
 ]
 
 
 LINUX_SUITE = [
     "fixtures", "linux-corpus", "linux-audio", "cover-art", "linux-gpu-next", "linux-local-only", "linux-osc",
     "linux-mostly-static", "linux-hwdec-default", "local-paths", "seek", "input", "playlist", "cli", "state",
-    "failures", "tui", "linux-rust-link", "traces", "dispatch", "unit",
+    "failures", "tui", "linux-rust-link", "traces", "dispatch", "unit", "meta",
 ]
 
 

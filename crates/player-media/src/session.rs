@@ -1722,8 +1722,8 @@ impl MediaSession {
             return Err(MediaError::Seek("invalid seek target".to_owned()));
         }
         if self.symphonia_eof && let Some(symphonia) = &self.symphonia {
-            // The fork's isomp4 reader does not re-prime its atom iterator
-            // when seeking out of EOF; reopening is the pilot workaround.
+            // The fork's mkv reader cannot seek once it has read to the end,
+            // so reopen the file.
             let Some(path) = self.symphonia_path.clone() else {
                 unreachable!("a symphonia session always carries its path")
             };
@@ -2170,6 +2170,29 @@ mod tests {
         }
     }
 
+    /// Each of these files once ended the player.
+    #[test]
+    fn damaged_mp4_numbers_are_an_error_not_a_stop() {
+        let path = |name: &str| format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let read_all = |name: &str| -> Result<usize, MediaError> {
+            let mut session = MediaSession::open(&path(name))?;
+            let mut packets = 0;
+            loop {
+                match session.read_packet() {
+                    Ok(_) => packets += 1,
+                    Err(MediaError::Eof) => return Ok(packets),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let offset = read_all("damaged-run-offset.mp4");
+        assert!(matches!(offset, Err(MediaError::Format(_))), "{offset:?}");
+        let entry = read_all("damaged-lpcm-entry.mov");
+        assert!(entry.is_err(), "{entry:?}");
+        // The flags in this file are unusual, but its frames are sound.
+        assert_eq!(read_all("odd-sample-flags.mp4").expect("reads to the end"), 3);
+    }
+
     #[test]
     fn exposes_track_metadata() {
         let session = open("audio-cover.flac");
@@ -2467,6 +2490,27 @@ mod tests {
             }
         }
         assert!(count > 0, "packets flow after seek");
+    }
+
+    /// A decoder shows nothing until it has read a keyframe. These files have one each second.
+    /// The sound of the last two ends after one second, which must not stop a later seek.
+    #[test]
+    fn mp4_seeks_start_at_the_keyframe_before_the_target() {
+        for name in ["h264.mp4", "short-audio.mp4", "short-audio-fragments.mp4"] {
+            for (target, keyframe) in [(0.5, 0.0), (1.1, 1.0), (1.5, 1.0), (2.97, 2.0), (3.5, 2.0)] {
+                let mut session = open(name);
+                let mut streams = session.streams().into_iter();
+                let video = streams.find(|stream| stream.kind == StreamKind::Video).expect("a video stream").index;
+                session.seek_seconds(target).expect("seeks");
+                let first = loop {
+                    let packet = session.read_packet().expect("a video packet follows the seek");
+                    if packet.stream_index == video {
+                        break packet.pts_seconds.expect("the packet has a time");
+                    }
+                };
+                assert!((first - keyframe).abs() < 0.03, "{name}: a seek to {target} s starts at {first} s");
+            }
+        }
     }
 
     #[test]
