@@ -1,5 +1,5 @@
 Prefix: PLAY
-Next: 95
+Next: 96
 
 # Backlog
 
@@ -264,6 +264,15 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Where:** `crates/player-app/src/playlist.rs` (`remove`, `clear`), `crates/player-app/src/app.rs` (`playlist-remove`, `playlist-clear`).
 - **Problem:** When the playing entry is removed, or the list is cleared, the player forgets its place in the list. The file plays on, but next and previous do nothing, and at its end playback stops although entries are left or were added since.
 - **Recommendation:** Decide the behavior against mpv 0.41 first. As far as known, mpv plays the next entry when the playing one is removed, and keeps the playing entry when the list is cleared.
+- **Fix with:** none
+- **Effort:** S
+
+### PLAY-95 · P3 · Each new file starts with the pause setting of the command line
+
+- **Area:** Playlist
+- **Where:** `crates/player-app/src/app.rs` (`load_current`).
+- **Problem:** `load_current` sets `paused` back to `--pause`, so a paused player starts to play when the next file is loaded. The [mpv manual](https://mpv.io/manual/stable/) says under `--reset-on-next-file` that mpv keeps settings changed during playback for the next file, resets nothing by default, and resets pause only with `--reset-on-next-file=pause`.
+- **Recommendation:** Keep the current pause state, as volume, mute and speed are kept. First settle the pause that `--keep-open` sets at the end of a file, so that a file loaded after it does not wait paused by surprise.
 - **Fix with:** none
 - **Effort:** S
 
