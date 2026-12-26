@@ -54,6 +54,7 @@ pub(crate) mod stsd;
 pub(crate) mod stss;
 pub(crate) mod stsz;
 pub(crate) mod stts;
+pub(crate) mod tfdt;
 pub(crate) mod tfhd;
 pub(crate) mod tkhd;
 pub(crate) mod traf;
@@ -102,6 +103,7 @@ pub use stsd::StsdAtom;
 pub use stss::StssAtom;
 pub use stsz::StszAtom;
 pub use stts::SttsAtom;
+pub use tfdt::TfdtAtom;
 pub use tfhd::TfhdAtom;
 pub use tkhd::TkhdAtom;
 pub use traf::TrafAtom;
@@ -245,6 +247,7 @@ pub enum AtomType {
     TrackArtistUrl,
     TrackExtends,
     TrackFragment,
+    TrackFragmentDecodeTime,
     TrackFragmentHeader,
     TrackFragmentRun,
     TrackHeader,
@@ -344,6 +347,7 @@ impl From<[u8; 4]> for AtomType {
             b"stss" => AtomType::SyncSample,
             b"stsz" => AtomType::SampleSize,
             b"stts" => AtomType::TimeToSample,
+            b"tfdt" => AtomType::TrackFragmentDecodeTime,
             b"tfhd" => AtomType::TrackFragmentHeader,
             b"tkhd" => AtomType::TrackHeader,
             b"traf" => AtomType::TrackFragment,
@@ -642,6 +646,14 @@ impl<R: ReadAtom> AtomIterator<R> {
         self.pending.as_ref()
     }
 
+    /// The length of the stream now, if known.
+    pub(crate) fn stream_len(&self) -> Option<u64>
+    where
+        R: MediaSource,
+    {
+        self.reader.byte_len()
+    }
+
     /// Read the header of the next atom.
     ///
     /// Once an atom header is read its body must be read with `read_atom`, discarded with
@@ -678,7 +690,7 @@ impl<R: ReadAtom> AtomIterator<R> {
             }
         }
 
-        let atom = AtomHeader::read(&mut self.reader)?;
+        let mut atom = AtomHeader::read(&mut self.reader)?;
 
         // let indent = 2 * self.stack.len();
         // log::trace!(
@@ -711,7 +723,14 @@ impl<R: ReadAtom> AtomIterator<R> {
             }
 
             if let Some(child_end) = atom.end() {
-                if child_end > parent_end {
+                if child_end > parent_end
+                    && self.stack.is_empty()
+                    && atom.atom_type() == AtomType::MediaData
+                {
+                    // The file was cut short. What is there can be played.
+                    atom.atom_len = NonZeroU64::new(parent_end - atom.atom_pos);
+                }
+                else if child_end > parent_end {
                     log::debug!("atom end position exceeds parent's end position, skipping atom");
                     self.reader.ignore_bytes(parent_end - pos)?;
                     return Ok(None);

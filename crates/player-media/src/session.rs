@@ -2431,6 +2431,57 @@ mod tests {
         format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
+    /// Reads a file to its end. Returns what it says its length is, when the last packet ends, and the errors.
+    fn stated_and_real_length(path: &str) -> (Option<f64>, f64, Vec<String>) {
+        let mut session = MediaSession::open(path).unwrap_or_else(|err| panic!("{path}: {err}"));
+        let (mut end, mut errors) = (0.0f64, Vec::new());
+        loop {
+            match session.read_packet() {
+                Ok(packet) => {
+                    end = end.max(packet.pts_seconds.unwrap_or(0.0) + packet.duration_seconds.unwrap_or(0.0));
+                }
+                Err(MediaError::Eof) => return (session.duration_seconds(), end, errors),
+                Err(err) => errors.push(err.to_string()),
+            }
+            assert!(errors.len() < 3, "{path}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_length_that_is_not_stated_is_found_at_the_end() {
+        for name in ["no-length.mp4", "no-length.mkv"] {
+            let (length, end, errors) = stated_and_real_length(&small(name));
+            let length = length.expect("a length");
+            assert!((2.99..3.25).contains(&end) && errors.is_empty(), "{name} ends at {end}: {errors:?}");
+            assert!((length - end).abs() < 0.11, "{name} says {length} and ends at {end}");
+        }
+
+        let mut flac = std::fs::read(fixture("audio-flac.flac")).expect("fixture reads");
+        let expected = MediaSession::open(fixture("audio-flac.flac")).expect("opens").duration_seconds().expect("a length");
+        // The number of samples, in the lower 36 bits of these.
+        flac[21] &= 0xf0;
+        flac[22..26].fill(0);
+        let copy = std::env::temp_dir().join(format!("no-length-{}.flac", std::process::id()));
+        std::fs::write(&copy, &flac).expect("copy writes");
+        let (length, end, errors) = stated_and_real_length(copy.to_str().expect("a UTF-8 path"));
+        std::fs::remove_file(&copy).expect("copy removes");
+        assert_eq!((length, errors.len()), (Some(expected), 0));
+        assert!((end - expected).abs() < 0.001, "ends at {end}");
+    }
+
+    #[test]
+    fn a_file_that_was_cut_short_plays_up_to_there() {
+        for name in ["moov-first.mp4", "no-length.mp4", "no-length.mkv"] {
+            let whole = std::fs::read(small(name)).expect("fixture reads");
+            let copy = std::env::temp_dir().join(format!("cut-short-{}-{name}", std::process::id()));
+            std::fs::write(&copy, &whole[..whole.len() * 7 / 10]).expect("copy writes");
+            let (_, end, errors) = stated_and_real_length(copy.to_str().expect("a UTF-8 path"));
+            std::fs::remove_file(&copy).expect("copy removes");
+            assert!((1.7..2.5).contains(&end), "{name} ends at {end}");
+            assert!(errors.len() <= 1, "{name}: {errors:?}");
+        }
+    }
+
     fn open_small(name: &str) -> MediaSession {
         MediaSession::open(&small(name)).expect("fixture opens")
     }

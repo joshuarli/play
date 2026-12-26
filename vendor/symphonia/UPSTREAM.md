@@ -25,5 +25,8 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-bundle-flac`: a comment, picture, cue sheet, seek table or application block that can't be read is passed over, and an ID3v1 or APE tag after the last frame isn't part of that frame, which was lost (2026-12-26).
 - `symphonia-core`: when a tag in front states a length past the end, the probe searches again from the tag's start. It passes over up to 16 MB of zeros in front of a file (2026-12-26).
 - `symphonia-core`, `symphonia-format-riff`: `Position::usual_for_count` gives 4, 5, 7 and 8 channels without a speaker list the places they usually have. A WAV file took them for the first ones of the mask, which has the LFE in fourth place and no surround channels after the sixth (2026-12-26).
+- `symphonia-format-isomp4`, `symphonia-format-mkv`, `symphonia-bundle-flac`: a file that doesn't state its length gets it from its last fragments, blocks or frames. At most the last 16 MB are read, or 1 MB of a FLAC. A segment index that ends before the file does no longer gives the length (2026-12-26).
+- `symphonia-format-isomp4`: a file that was cut short plays up to there. Its media data atom is taken to end with the file, a track whose samples are past the end is over, and after the last packet an error says once that there should be more. Before, a file with its `moov` in front gave no packet at all, and a fragmented one lost its last fragment (2026-12-26).
+- `symphonia-format-mkv`: a segment or cluster of unknown size ends with the file. Before, each such recording ended with an error (2026-12-26).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

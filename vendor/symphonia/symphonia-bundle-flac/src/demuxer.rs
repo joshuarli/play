@@ -5,6 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::collections::HashSet;
 use std::io::{Seek, SeekFrom};
 
 use symphonia_core::support_format;
@@ -174,7 +175,7 @@ impl<'s> FlacReader<'s> {
 
         // A single stream information block is mandatory. So it is an error for track to be `None`
         // after iterating over all metadata blocks.
-        let Some(track) = track
+        let Some(mut track) = track
         else {
             return decode_error("flac: missing stream info block");
         };
@@ -189,6 +190,17 @@ impl<'s> FlacReader<'s> {
         // The first frame offset is the byte offset from the beginning of the stream after all the
         // metadata blocks have been read.
         let first_frame_offset = reader.pos();
+
+        // An encoder that writes to a pipe can't go back and state the length.
+        if track.num_frames.is_none() && reader.is_seekable() {
+            if let Some(num_frames) = find_length(&mut reader, &mut parser)? {
+                track.with_num_frames(num_frames);
+                track.with_duration(Duration::from(num_frames));
+            }
+
+            reader.seek(SeekFrom::Start(first_frame_offset))?;
+            let _ = parser.resync(&mut reader)?;
+        }
 
         Ok(FlacReader {
             reader,
@@ -404,6 +416,54 @@ impl FormatReader for FlacReader<'_> {
     {
         self.reader
     }
+}
+
+/// How much of the end of the file is searched for the last frame: more each time, but never so much
+/// that a large file takes longer to open.
+const TAIL_LENS: [u64; 3] = [1 << 16, 1 << 18, 1 << 20];
+
+/// Finds the number of audio frames from where the last FLAC frame ends. The first one starts at the
+/// stream's position.
+fn find_length(
+    reader: &mut MediaSourceStream<'_>,
+    parser: &mut PacketParser,
+) -> Result<Option<u64>> {
+    let (Some(len), start) = (reader.byte_len(), reader.pos())
+    else {
+        return Ok(None);
+    };
+
+    for tail_len in TAIL_LENS {
+        let from = len.saturating_sub(tail_len).max(start);
+        reader.seek(SeekFrom::Start(from))?;
+
+        // Any bytes can look like a frame, so a frame only counts if it starts where one before it
+        // ends, or if it is the first.
+        let mut ends = HashSet::from([0]);
+        let mut last = None;
+
+        if from != start {
+            ends.clear();
+        }
+
+        while let Ok(frame) = parser.resync(reader) {
+            let end = frame.next_ts().get();
+            let starts_at_end = ends.contains(&frame.ts.get());
+            ends.insert(end);
+
+            if starts_at_end {
+                last = Some(end as u64);
+            }
+
+            reader.read_byte()?;
+        }
+
+        if last.is_some() || from == start {
+            return Ok(last);
+        }
+    }
+
+    Ok(None)
 }
 
 /// Turns the error of a block that isn't needed to play the sound into `None`.

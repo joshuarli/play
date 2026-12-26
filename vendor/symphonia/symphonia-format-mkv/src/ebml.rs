@@ -541,6 +541,10 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
                 return Ok(None);
             }
         }
+        else if self.len.is_some_and(|len| self.reader.pos() >= len) {
+            // An element of unknown size ends with the document at the latest.
+            return Ok(None);
+        }
 
         // Get the current depth in the EBML document.
         let depth = self.depth();

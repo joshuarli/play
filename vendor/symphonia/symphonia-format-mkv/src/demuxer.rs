@@ -105,6 +105,10 @@ struct ClusterState {
     start: u64,
 }
 
+/// How much of the end of the file is searched for the last cluster: more each time, but never so
+/// much that a large file takes longer to open.
+const TAIL_LENS: [u64; 4] = [1 << 18, 1 << 20, 1 << 22, 1 << 24];
+
 impl<'s> MkvReader<'s> {
     pub fn try_new(mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
         // Get the total length of the stream, if possible.
@@ -450,7 +454,64 @@ impl<'s> MkvReader<'s> {
             reader.go_past_damaged_start(pos)?;
         }
 
+        // A recorder can't know the length when it writes the info element.
+        if let (true, true, Some(len)) = (is_seekable, info.duration.is_none(), total_len) {
+            reader.find_length(len)?;
+        }
+
         Ok(reader)
+    }
+
+    /// Takes the length of each track from its last blocks, for a file of `total_len` bytes that
+    /// doesn't state it.
+    fn find_length(&mut self, total_len: u64) -> Result<()> {
+        if self.current_cluster.is_none() {
+            return Ok(());
+        }
+
+        let start = (self.current_cluster, self.damaged_at, self.damaged_start.take());
+        let mut ends: HashMap<u32, u64> = HashMap::new();
+
+        for tail_len in TAIL_LENS {
+            let from = total_len.saturating_sub(tail_len);
+
+            // The end of the file takes the segment off the stack.
+            let state = self.iter.save_state();
+            self.damaged_at = None;
+
+            if self.find_cluster(from).unwrap_or(false) {
+                let mut num_errors = 0;
+
+                while num_errors < 4 {
+                    match self.next_packet() {
+                        Ok(Some(packet)) => {
+                            let end = packet.pts.get().max(0) as u64 + packet.dur.get();
+                            let last = ends.entry(packet.track_id).or_insert(0);
+                            *last = end.max(*last);
+                        }
+                        Ok(None) => break,
+                        // The last block can be cut short.
+                        Err(_) => num_errors += 1,
+                    }
+                }
+            }
+
+            self.frames.clear();
+            self.iter.restore_state(state)?;
+
+            if from == 0 || !ends.is_empty() {
+                break;
+            }
+        }
+
+        for track in self.tracks.iter_mut() {
+            if let Some(end) = ends.get(&track.id) {
+                track.with_duration(Duration::new(*end));
+            }
+        }
+
+        (self.current_cluster, self.damaged_at, self.damaged_start) = start;
+        Ok(())
     }
 
     /// Look for a cluster that comes before the one that was found first, because the damage at
