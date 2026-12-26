@@ -102,9 +102,10 @@ impl Atom for StsdAtom {
                 let entry = it.read_atom::<SubtitleSampleEntry>()?;
                 SampleEntry::Subtitle(entry)
             }
+            AtomType::Other(tag) => SampleEntry::Other(Some(tag)),
             _ => {
                 // Potentially subtitles, metadata, hints, etc.
-                SampleEntry::Other
+                SampleEntry::Other(None)
             }
         };
 
@@ -113,6 +114,14 @@ impl Atom for StsdAtom {
 }
 
 impl StsdAtom {
+    /// The type of a sample entry that is not known.
+    pub fn codec_tag(&self) -> Option<String> {
+        match self.sample_entry {
+            SampleEntry::Other(tag) => tag.map(|tag| tag.escape_ascii().to_string()),
+            _ => None,
+        }
+    }
+
     /// Fill the provided `CodecParameters` using the sample entry.
     pub fn make_codec_params(&self) -> Option<CodecParameters> {
         // Audio sample entry.
@@ -134,7 +143,7 @@ pub enum SampleEntry {
     Visual(VisualSampleEntry),
     Subtitle(SubtitleSampleEntry),
     // Metadata,
-    Other,
+    Other(Option<[u8; 4]>),
 }
 
 /// Audio sample entry.

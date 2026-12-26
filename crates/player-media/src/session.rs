@@ -440,12 +440,23 @@ fn symphonia_pilot_open(path: &std::path::Path) -> Option<Box<dyn symphonia::cor
     if !matches!(reader.format_info().short_name, "wave" | "flac" | "mp1" | "mp2" | "mp3" | "ogg" | "isomp4" | "matroska") {
         return None;
     }
-    if reader.tracks().is_empty()
-        || reader.tracks().iter().any(|track| !pilot_track_supported(&track.codec_params))
-    {
-        return None;
-    }
-    Some(reader)
+    (!reader.tracks().is_empty()).then_some(reader)
+}
+
+/// Names the tracks that no reader here knows, by their place in the file and the container's name of their codec.
+fn unreadable_tracks(reader: &dyn symphonia::core::formats::FormatReader) -> Option<String> {
+    let tracks: Vec<String> = reader
+        .tracks()
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| !pilot_track_supported(&track.codec_params))
+        .map(|(index, track)| {
+            // The name comes from the file, which may hold anything.
+            let codec = track.codec_tag.as_deref().map(|tag| tag.escape_debug().take(40).collect::<String>());
+            format!("track {} ({})", index + 1, codec.as_deref().unwrap_or("unknown codec"))
+        })
+        .collect();
+    (!tracks.is_empty()).then(|| tracks.join(", "))
 }
 
 fn visual_dimensions(data: &[u8], declared: Option<(u32, u32)>) -> (i32, i32) {
@@ -905,6 +916,9 @@ impl MediaSession {
             Err(error) => return Err(MediaError::Rejected(error.to_string())),
         };
         if pilot_enabled && let Some(pilot) = symphonia_pilot_open(&local) {
+            if let Some(tracks) = unreadable_tracks(&*pilot) {
+                return Err(MediaError::Unsupported(format!("cannot read {tracks}")));
+            }
             let time_bases = pilot.tracks().iter().map(track_time_base).collect();
             return Ok(Self {
                 context: ptr::null_mut(),
@@ -2451,6 +2465,13 @@ mod tests {
         assert!(entry.is_err(), "{entry:?}");
         // The flags in this file are unusual, but its frames are sound.
         assert_eq!(read_all("odd-sample-flags.mp4").expect("reads to the end"), 3);
+    }
+
+    #[test]
+    fn a_file_with_an_unknown_codec_names_the_track() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.work/fixtures/unsupported-ffv1.mkv");
+        let error = MediaSession::open(path).err().map(|error| error.to_string());
+        assert!(error.as_deref().is_some_and(|error| error.contains("cannot read track 1 (") && error.contains("FFV1")), "{error:?}");
     }
 
     #[test]

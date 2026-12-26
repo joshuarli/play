@@ -243,6 +243,9 @@ pub struct Track {
     /// If `None`, the format reader was unable to determine the codec parameters and the track will
     /// be unplayable.
     pub codec_params: Option<CodecParameters>,
+    /// The codec as the container names it, such as a Matroska codec ID or the type of an ISO-BMFF
+    /// sample entry. It tells what a track without codec parameters is.
+    pub codec_tag: Option<String>,
     /// The language of the track. May be unknown or not set.
     pub language: Option<String>,
     /// The title (name) of the track. May be unknown or not set.
@@ -289,6 +292,7 @@ impl Track {
         Track {
             id,
             codec_params: None,
+            codec_tag: None,
             language: None,
             title: None,
             handler_name: None,
@@ -318,6 +322,12 @@ impl Track {
         }
 
         self.codec_params = Some(codec_params);
+        self
+    }
+
+    /// Provide the container's name of the codec.
+    pub fn with_codec_tag(&mut self, codec_tag: &str) -> &mut Self {
+        self.codec_tag = Some(codec_tag.to_string());
         self
     }
 
