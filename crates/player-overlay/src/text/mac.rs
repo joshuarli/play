@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 
-use super::{GlyphRun, Line, Rendered, TextBlock, Weight};
+use super::{GlyphRun, Line, Rendered, TextBlock, Weight, line_offset, stack_lines};
 use crate::compose::Canvas;
 
 type CFTypeRef = *const c_void;
@@ -229,16 +229,18 @@ impl Backend {
         )?;
         let wrap = block.max_width.unwrap_or(f64::MAX / 4.0).max(size);
         let mut lines = Vec::new();
+        let mut paragraphs = Vec::new();
         let mut ct_lines = Vec::new();
         let mut missing = 0;
         let mut paragraph_start = 0;
-        let mut max_ascent = font_ascent;
-        let mut max_descent = font_descent;
+        let mut reach = Vec::new();
         for paragraph in block.text.split('\n') {
             let base = paragraph_start;
             paragraph_start += paragraph.len() + 1;
             if paragraph.is_empty() {
-                lines.push(Line { range: base..base, width: 0.0, runs: Vec::new() });
+                lines.push(Line { range: base..base, width: 0.0, baseline: 0.0, runs: Vec::new() });
+                reach.push((font_ascent, font_descent));
+                paragraphs.push(paragraph);
                 ct_lines.push(None);
                 continue;
             }
@@ -270,26 +272,24 @@ impl Backend {
                     CTLineGetTypographicBounds(line.0, &mut ascent, &mut descent, &mut leading)
                         - CTLineGetTrailingWhitespaceWidth(line.0)
                 };
-                max_ascent = max_ascent.max(ascent);
-                max_descent = max_descent.max(descent);
+                reach.push((font_ascent.max(ascent), font_descent.max(descent)));
                 // SAFETY: `line` is live.
                 let range = unsafe { CTLineGetStringRange(line.0) };
                 let from = offsets[range.location as usize];
                 let to = offsets[(range.location + range.length) as usize];
                 let (runs, line_missing) = glyph_runs(line.0);
                 missing += line_missing;
-                lines.push(Line { range: base + from..base + to, width: width.max(0.0), runs });
+                lines.push(Line { range: base + from..base + to, width: width.max(0.0), baseline: 0.0, runs });
+                paragraphs.push(paragraph);
                 ct_lines.push(Some(line));
                 start += count;
             }
         }
-        let line_height = (max_ascent + max_descent + font_leading).ceil().max((font_ascent + font_descent).ceil());
-        let ascent = max_ascent.ceil();
-        let overhang = (size * 0.25).ceil();
-        let inset = margin as f64 + overhang;
+        let text_height = stack_lines(&mut lines, &reach, font_leading);
+        let inset = margin as f64 + (size * 0.25).ceil();
         let text_width = lines.iter().map(|line| line.width).fold(0.0, f64::max);
         let width = (text_width.ceil() + 2.0 * inset) as usize;
-        let height = (line_height * lines.len() as f64 + 2.0 * inset) as usize;
+        let height = (text_height + 2.0 * inset) as usize;
         let mut pixels = vec![0u8; width * height * 4];
         // SAFETY: `pixels` holds exactly `height` rows of `width * 4` bytes
         // and outlives the context, which is released before it is read.
@@ -321,12 +321,17 @@ impl Backend {
                 color.a as f64 / 255.0,
             );
         }
-        for (index, (line, ct_line)) in lines.iter().zip(&ct_lines).enumerate() {
+        let shifts: Vec<f64> = lines
+            .iter()
+            .zip(paragraphs)
+            .map(|(line, paragraph)| line_offset(paragraph, block.align, text_width - line.width))
+            .collect();
+        for ((line, shift), ct_line) in lines.iter().zip(&shifts).zip(&ct_lines) {
             let Some(ct_line) = ct_line else {
                 continue;
             };
-            let x = inset - block.align.offset(text_width - line.width);
-            let baseline_from_top = inset + ascent + line_height * index as f64;
+            let x = inset + shift;
+            let baseline_from_top = inset + line.baseline;
             // SAFETY: both references are live; drawing writes into `pixels`
             // through the context.
             unsafe {
@@ -344,8 +349,7 @@ impl Backend {
                 *channel = ((*channel as u32 * 255 + alpha / 2) / alpha).min(255) as u8;
             }
         }
-        for line in &mut lines {
-            let shift = -block.align.offset(text_width - line.width);
+        for (line, shift) in lines.iter_mut().zip(shifts) {
             for run in &mut line.runs {
                 for x in &mut run.x {
                     *x += shift;
@@ -355,9 +359,8 @@ impl Backend {
         Ok(Rendered {
             canvas: Canvas { width: width as u32, height: height as u32, rgba: pixels },
             inset,
-            ascent,
             text_width,
-            line_height,
+            text_height,
             lines,
             missing_glyphs: missing,
         })

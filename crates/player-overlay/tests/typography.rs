@@ -1,12 +1,16 @@
-use player_overlay::{Align, Color, TextBlock, TextEngine, TextLayout, TextStyle, Weight};
+use player_overlay::{Align, Color, Outline, TextBlock, TextEngine, TextLayout, TextStyle, Weight};
 
 fn layout(text: &str, max_width: Option<f64>) -> std::sync::Arc<TextLayout> {
+    aligned(text, max_width, Align::Center)
+}
+
+fn aligned(text: &str, max_width: Option<f64>, align: Align) -> std::sync::Arc<TextLayout> {
     let mut engine = TextEngine::new().expect("text engine starts");
     let block = TextBlock {
         text: text.to_owned(),
         style: TextStyle { size: 32.0, weight: Weight::Regular, color: Color::WHITE, outline: None },
         max_width,
-        align: Align::Center,
+        align,
     };
     engine.layout(&block).expect("text lays out")
 }
@@ -118,7 +122,78 @@ fn hard_breaks_start_new_lines() {
     let layout = layout("first\nsecond", None);
     assert_eq!(layout.lines.len(), 2);
     assert_eq!(layout.lines[1].range, 6..12);
-    assert!(layout.height() >= 2.0 * layout.line_height);
+    assert!(layout.lines[1].baseline > layout.lines[0].baseline);
+    assert!(layout.height() >= layout.text_height);
+}
+
+/// The left edge of each line's first run.
+fn line_starts(layout: &TextLayout) -> Vec<f64> {
+    layout.lines.iter().map(|line| line.runs[0].x[0]).collect()
+}
+
+#[test]
+fn each_line_starts_where_its_paragraph_is_read_from() {
+    let text = "a line that is long enough to be the widest\nabc שלום\nשלום abc";
+    let [start, center, end] = [Align::Start, Align::Center, Align::End].map(|align| aligned(text, None, align));
+    let room: Vec<f64> = start.lines.iter().map(|line| start.text_width - line.width).collect();
+    assert!(room[1] > 50.0 && room[2] > 50.0, "{room:?}");
+    let near = |a: Vec<f64>, b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2.0);
+    assert!(near(line_starts(&start), [0.0, 0.0, room[2]]), "{:?} {room:?}", line_starts(&start));
+    assert!(near(line_starts(&center), [0.0, room[1] / 2.0, room[2] / 2.0]), "{:?} {room:?}", line_starts(&center));
+    assert!(near(line_starts(&end), [0.0, room[1], 0.0]), "{:?} {room:?}", line_starts(&end));
+}
+
+#[test]
+fn wrapped_right_to_left_lines_all_end_at_the_right_edge() {
+    let layout = aligned("שלום עולם שלום עולם שלום עולם שלום", Some(200.0), Align::Start);
+    assert!(layout.lines.len() >= 2, "{:?}", layout.lines);
+    for (line, start) in layout.lines.iter().zip(line_starts(&layout)) {
+        assert!((start + line.width - layout.text_width).abs() < 2.0, "{line:?}");
+    }
+}
+
+/// The rows of ink above and below the first baseline.
+fn ink_reach(layout: &TextLayout) -> (f64, f64) {
+    let width = layout.canvas.width as usize;
+    let is_inked = |row: &[[u8; 4]]| row.iter().any(|pixel| pixel[3] > 32);
+    let rows: Vec<bool> = layout.canvas.rgba.as_chunks::<4>().0.chunks(width).map(is_inked).collect();
+    let baseline = layout.inset + layout.lines[0].baseline;
+    let first = rows.iter().position(|inked| *inked).expect("the text paints");
+    let last = rows.iter().rposition(|inked| *inked).expect("the text paints");
+    (baseline - first as f64, last as f64 + 1.0 - baseline)
+}
+
+#[test]
+fn a_tall_font_moves_only_its_own_line() {
+    let steps = |text: &str| -> Vec<f64> {
+        let layout = layout(text, None);
+        let mut edges: Vec<f64> = layout.lines.iter().map(|line| line.baseline).collect();
+        edges.push(layout.text_height);
+        edges.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    };
+    let plain = steps("one\ntwo\nthree\nfour\nfive");
+    let mixed = steps("one\ntwo\nที่ปู่\nfour\nfive");
+    // The line above ends where the tall one starts, and the line below starts where it ends.
+    assert_eq!((mixed[0], mixed[3], mixed[4]), (plain[0], plain[3], plain[4]), "{mixed:?} {plain:?}");
+    assert!(mixed[1] >= plain[1] && mixed[2] >= plain[2] - 1.0, "{mixed:?} {plain:?}");
+}
+
+#[test]
+fn lines_with_stacked_marks_do_not_touch() {
+    for text in ["ที่ปู่ผู้ใหญ่", "हिन्दी में कृपौं", "میں ٹھیک ہوں", "你好，世界", "안녕하세요"] {
+        let mut engine = TextEngine::new().expect("text engine starts");
+        let mut lay = |text: String| {
+            let outline = Some(Outline { width: 1.65, color: Color::BLACK });
+            let style = TextStyle { size: 32.0, weight: Weight::Regular, color: Color::WHITE, outline };
+            engine.layout(&TextBlock { text, style, max_width: None, align: Align::Center }).expect("text lays out")
+        };
+        let (above, below) = ink_reach(&lay(text.to_owned()));
+        let lines = lay(format!("{text}\n{text}\n{text}")).lines.clone();
+        for pair in lines.windows(2) {
+            let step = pair[1].baseline - pair[0].baseline;
+            assert!(above + below <= step, "{text}: {above} above and {below} below in lines {step} apart");
+        }
+    }
 }
 
 #[test]
