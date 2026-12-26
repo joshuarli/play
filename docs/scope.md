@@ -13,6 +13,8 @@ Player opens local filesystem paths and local playlist files. It does not implem
 
 A path keeps the bytes it came with, so a name that isn't UTF-8 plays. JSON is text: each part of such a name that isn't UTF-8 reads as U+FFFD there, and `loadfile` can't open the file by that text. `playlist-play-index` can.
 
+A file plays when Play can read at least one of its sound or picture tracks. The tracks it can't read, such as a camera's time code or sound in AC-3, are left out: they are named on standard error and for four seconds on the screen, and are not in `track-list`. A file with no track to play ends with an error that names them all.
+
 The local-only gate creates a hostile temporary `HOME` with `mpv.conf`, `input.conf`, and a nonexistent script. Playback succeeds without loading them, and a positive control asserts that the config's `volume=42` did not take effect.
 
 ## Retained modules

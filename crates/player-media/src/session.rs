@@ -440,12 +440,7 @@ fn symphonia_pilot_open(path: &std::path::Path) -> Option<Box<dyn symphonia::cor
     if !matches!(reader.format_info().short_name, "wave" | "flac" | "mp1" | "mp2" | "mp3" | "ogg" | "isomp4" | "matroska") {
         return None;
     }
-    if reader.tracks().is_empty()
-        || reader.tracks().iter().any(|track| !pilot_track_supported(&track.codec_params))
-    {
-        return None;
-    }
-    Some(reader)
+    (!reader.tracks().is_empty()).then_some(reader)
 }
 
 fn visual_dimensions(data: &[u8], declared: Option<(u32, u32)>) -> (i32, i32) {
@@ -581,7 +576,7 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
             _ => {}
         }
     }
-    let audio_count = out.len();
+    let track_count = reader.tracks().len();
     for (offset, visual) in visuals.iter().enumerate() {
         let (width, height) = visual_dimensions(&visual.data, visual.dimensions.map(|size| (size.width, size.height)));
         let codec_name = match visual.media_type.as_deref() {
@@ -592,7 +587,7 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
             _ => "unknown",
         };
         out.push(StreamInfo {
-            index: audio_count + offset,
+            index: track_count + offset,
             kind: StreamKind::Video,
             codec_name: codec_name.to_string(),
             width,
@@ -795,7 +790,7 @@ fn avi_channel_mask(params: &oxideav_core::CodecParameters) -> u64 {
 }
 
 fn avi_pilot_open(path: &std::path::Path) -> Option<oxideav_avi::demuxer::AviDemuxer> {
-    use oxideav_core::{Demuxer as _, MediaType};
+    use oxideav_core::Demuxer as _;
     if !is_avi(path) {
         return None;
     }
@@ -803,23 +798,7 @@ fn avi_pilot_open(path: &std::path::Path) -> Option<oxideav_avi::demuxer::AviDem
     let input: Box<dyn oxideav_core::ReadSeek> = Box::new(file);
     static RESOLVER: AviCodecResolver = AviCodecResolver;
     let demuxer = oxideav_avi::demuxer::open_avi(input, &RESOLVER).ok()?;
-    if demuxer.streams().is_empty() {
-        return None;
-    }
-    for stream in demuxer.streams() {
-        let params = &stream.params;
-        avi_codec_name(params.codec_id.as_str())?;
-        match params.media_type {
-            MediaType::Audio => {}
-            MediaType::Video => {
-                if params.width.unwrap_or(0) == 0 || params.height.unwrap_or(0) == 0 {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(demuxer)
+    (!demuxer.streams().is_empty()).then_some(demuxer)
 }
 
 fn avi_pilot_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer) -> Vec<StreamInfo> {
@@ -835,6 +814,9 @@ fn avi_pilot_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer) -> Vec<StreamIn
             }
         });
         let params = &stream.params;
+        let Some(codec_name) = avi_codec_name(params.codec_id.as_str()).map(str::to_string) else {
+            continue;
+        };
         let base = StreamInfo {
             index,
             time_base,
@@ -845,7 +827,7 @@ fn avi_pilot_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer) -> Vec<StreamIn
         match params.media_type {
             MediaType::Audio => out.push(StreamInfo {
                 kind: StreamKind::Audio,
-                codec_name: avi_codec_name(params.codec_id.as_str()).unwrap_or("unknown").to_string(),
+                codec_name,
                 profile: -99,
                 sample_rate: params.sample_rate.map_or(0, |rate| i32::try_from(rate).unwrap_or(0)),
                 channels: params.channels.map_or(0, i32::from),
@@ -855,7 +837,7 @@ fn avi_pilot_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer) -> Vec<StreamIn
             }),
             MediaType::Video => out.push(StreamInfo {
                 kind: StreamKind::Video,
-                codec_name: avi_codec_name(params.codec_id.as_str()).unwrap_or("unknown").to_string(),
+                codec_name,
                 level: -99,
                 width: params.width.map_or(0, |width| i32::try_from(width).unwrap_or(0)),
                 height: params.height.map_or(0, |height| i32::try_from(height).unwrap_or(0)),
@@ -906,7 +888,8 @@ impl MediaSession {
         };
         if pilot_enabled && let Some(pilot) = symphonia_pilot_open(&local) {
             let time_bases = pilot.tracks().iter().map(track_time_base).collect();
-            return Ok(Self {
+            let is_known = pilot.tracks().iter().any(|track| pilot_track_supported(&track.codec_params));
+            let session = Self {
                 context: ptr::null_mut(),
                 io_context: ptr::null_mut(),
                 reader: ptr::null_mut(),
@@ -916,12 +899,14 @@ impl MediaSession {
                 symphonia_eof: false,
                 avi: None,
                 _no_send: PhantomData,
-            });
+            };
+            return if is_known { Ok(session) } else { Err(session.none_readable()) };
         }
         if pilot_enabled && let Some(avi) = avi_pilot_open(&local) {
             use oxideav_core::Demuxer as _;
             let time_bases = avi.streams().iter().map(avi_time_base).collect();
-            return Ok(Self {
+            let is_known = !avi_pilot_streams(&avi).is_empty();
+            let session = Self {
                 context: ptr::null_mut(),
                 io_context: ptr::null_mut(),
                 reader: ptr::null_mut(),
@@ -931,7 +916,8 @@ impl MediaSession {
                 symphonia_eof: false,
                 avi: Some(std::cell::RefCell::new(avi)),
                 _no_send: PhantomData,
-            });
+            };
+            return if is_known { Ok(session) } else { Err(session.none_readable()) };
         }
         if pilot_enabled {
             let _ = LocalFile::open_read(&local).map_err(|error| MediaError::Open(error.to_string()))?;
@@ -1214,6 +1200,35 @@ impl MediaSession {
         }
         #[cfg(not(feature = "test-oracle"))]
         Vec::new()
+    }
+
+    /// The number of tracks in the file, with those that `streams` leaves out because their codec is not known.
+    /// Pictures in the tags are no tracks.
+    pub fn track_count(&self) -> usize {
+        use oxideav_core::Demuxer as _;
+        match (&self.symphonia, &self.avi) {
+            (Some(reader), _) => reader.borrow().tracks().len(),
+            (_, Some(demuxer)) => demuxer.borrow().streams().len(),
+            _ => self.streams().iter().filter(|stream| !stream.attached).count(),
+        }
+    }
+
+    /// Names a track by its place in the file and what the file calls its codec.
+    pub fn track_name(&self, index: usize) -> String {
+        use oxideav_core::Demuxer as _;
+        let codec = match (&self.symphonia, &self.avi) {
+            (Some(reader), _) => reader.borrow().tracks().get(index).and_then(|track| track.codec_tag.clone()),
+            (_, Some(demuxer)) => demuxer.borrow().streams().get(index).map(|stream| stream.params.codec_id.as_str().to_string()),
+            _ => None,
+        };
+        // The name comes from the file, which may hold anything.
+        let codec = codec.map(|codec| codec.trim_start_matches("avi:").escape_debug().take(40).collect::<String>());
+        format!("track {} ({})", index + 1, codec.as_deref().unwrap_or("unknown codec"))
+    }
+
+    fn none_readable(&self) -> MediaError {
+        let names: Vec<String> = (0..self.track_count()).map(|index| self.track_name(index)).collect();
+        MediaError::Unsupported(format!("cannot read {}", names.join(", ")))
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
@@ -1784,7 +1799,8 @@ impl MediaSession {
             // sound can start anywhere. Cover art is no track here, see `pilot_streams`.
             let mut tracks = reader.tracks().iter();
             let video = tracks.find(|track| matches!(track.codec_params, Some(CodecParameters::Video(_))));
-            let Some(track) = video.or(reader.tracks().first()) else {
+            let sound = || reader.tracks().iter().find(|track| matches!(track.codec_params, Some(CodecParameters::Audio(_))));
+            let Some(track) = video.or_else(sound).or(reader.tracks().first()) else {
                 return Err(MediaError::Seek("no track to seek in".to_string()));
             };
             let track_id = track.id;
@@ -2447,10 +2463,34 @@ mod tests {
         };
         let offset = read_all("damaged-run-offset.mp4");
         assert!(matches!(offset, Err(MediaError::Format(_))), "{offset:?}");
-        let entry = read_all("damaged-lpcm-entry.mov");
-        assert!(entry.is_err(), "{entry:?}");
+        let entry = read_all("damaged-lpcm-entry.mov").expect_err("one track, and it can't be read").to_string();
+        assert!(entry.ends_with("cannot read track 1 (lpcm)"), "{entry}");
         // The flags in this file are unusual, but its frames are sound.
         assert_eq!(read_all("odd-sample-flags.mp4").expect("reads to the end"), 3);
+    }
+
+    #[test]
+    fn a_track_of_an_unknown_kind_does_not_stop_the_others() {
+        let mut session = open_small("time-code.mov");
+        let kinds = |session: &MediaSession| session.streams().iter().map(|stream| stream.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(&session), [StreamKind::Video, StreamKind::Audio]);
+        assert_eq!((session.track_count(), session.track_name(2)), (3, "track 3 (tmcd)".to_string()));
+        let packets = read_all(&mut session);
+        assert!([0, 1].iter().all(|track| packets.iter().any(|(index, _, _)| index == track)));
+        session.seek_seconds(0.2).expect("seeks");
+        session.read_packet().expect("a packet follows");
+
+        // A track with two sample descriptions needs both.
+        let mut bytes = std::fs::read(small("time-code.mov")).expect("fixture reads");
+        let entry = bytes.windows(4).position(|word| word == b"mp4a").expect("has sound");
+        assert_eq!(bytes[entry - 8..entry - 4], 1u32.to_be_bytes());
+        bytes[entry - 5] = 2;
+        let path = std::env::temp_dir().join(format!("play-two-entries-{}.mov", std::process::id()));
+        std::fs::write(&path, bytes).expect("writes");
+        let session = MediaSession::open(&path);
+        std::fs::remove_file(&path).expect("cleans up");
+        let session = session.expect("opens");
+        assert_eq!((kinds(&session), session.track_name(1)), (vec![StreamKind::Video], "track 2 (mp4a)".to_string()));
     }
 
     #[test]

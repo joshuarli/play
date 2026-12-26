@@ -44,7 +44,7 @@ impl EngineDemux {
         let mut audio = Vec::new();
         let mut selected_video = None;
         let mut subs = Vec::new();
-        for stream in session.streams() {
+        for stream in crate::tracks::readable(&session)?.streams {
             match stream.kind {
                 MediaKind::Video
                     if include_video && !stream.attached && selected_video.is_none() =>
@@ -59,13 +59,6 @@ impl EngineDemux {
         let selected = audio.first().copied();
         if selected.is_none() && !include_video {
             return Err(format!("{} has no audio stream", path.display()));
-        }
-        if let Some(selected) = selected {
-            let info = stream_info(&session, selected)
-                .ok_or_else(|| format!("{} has no usable audio format", path.display()))?;
-            if info.sample_rate <= 0 || info.channels <= 0 {
-                return Err(format!("{} has no usable audio format", path.display()));
-            }
         }
         if selected.is_none() && selected_video.is_none() {
             return Err(format!("{} has no playable streams", path.display()));
@@ -1118,7 +1111,8 @@ fn track_list(scheduler: &EngineScheduler) -> Vec<TrackInfo> {
         });
     }
     let mut sub_id = 0;
-    let external_base = demux.session().streams().len() + 1;
+    let session = demux.session();
+    let external_base = session.track_count() + session.streams().iter().filter(|stream| stream.attached).count() + 1;
     let mut external_order = 0;
     for stream in demux.sub_streams() {
         sub_id += 1;

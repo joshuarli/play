@@ -88,6 +88,8 @@ impl TrackState {
             track.with_handler_name(&trak.mdia.hdlr.name);
         }
 
+        track.with_codec_tag(&trak.mdia.minf.stbl.stsd.codec_tag());
+
         // Create the codec parameters using the sample description atom.
         if let Some(mut codec_params) = trak.mdia.minf.stbl.stsd.make_codec_params() {
             if let CodecParameters::Video(video) = &mut codec_params {

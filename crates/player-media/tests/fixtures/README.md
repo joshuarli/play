@@ -49,3 +49,13 @@ ffmpeg "$@" -movflags empty_moov+default_base_moof+frag_keyframe fragments.mp4
 ```sh
 ffmpeg -f lavfi -i testsrc2=size=64x64:rate=24 -frames:v 3 -c:v libx265 -pix_fmt yuv420p crates/player-media/tests/fixtures/hevc-x265-settings.mp4
 ```
+
+Two more have a track that Play does not know, beside others that it plays. `time-code.mov` has a time code, as cameras write one, and `two-sounds.mkv` has AC-3 before AAC:
+
+```sh
+picture=(-f lavfi -i color=c=gray:s=16x16:r=10:d=0.5)
+sound=(-f lavfi -i sine=440:d=0.5:r=48000)
+common=(-c:v libx264 -g 5 -pix_fmt yuv420p -x264-params no-scenecut=1:info=0 -flags:v +bitexact -flags:a +bitexact -map_metadata -1)
+ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${common[@]}" -c:a aac -b:a 16k -timecode 01:00:00:00 time-code.mov
+ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${sound[@]}" -map 0 -map 1 -map 2 "${common[@]}" -c:a:0 ac3 -b:a:0 32k -c:a:1 aac -b:a:1 16k two-sounds.mkv
+```

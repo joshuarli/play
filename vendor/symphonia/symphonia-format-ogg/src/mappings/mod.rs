@@ -20,7 +20,7 @@ pub fn detect(serial: u32, buf: &[u8]) -> Result<Option<Box<dyn Mapper>>> {
     let mapper = flac::detect(serial, buf)?
         .or(vorbis::detect(serial, buf)?)
         .or(opus::detect(serial, buf)?)
-        .or_else(make_null_mapper);
+        .or_else(|| make_null_mapper(buf));
 
     Ok(mapper)
 }
@@ -82,8 +82,8 @@ pub trait Mapper: Send + Sync {
     }
 }
 
-fn make_null_mapper() -> Option<Box<dyn Mapper>> {
-    Some(Box::new(NullMapper::new()))
+fn make_null_mapper(buf: &[u8]) -> Option<Box<dyn Mapper>> {
+    Some(Box::new(NullMapper::new(buf)))
 }
 
 struct NullMapper {
@@ -91,8 +91,16 @@ struct NullMapper {
 }
 
 impl NullMapper {
-    fn new() -> Self {
-        NullMapper { track: Track::new(0) }
+    fn new(buf: &[u8]) -> Self {
+        let mut track = Track::new(0);
+        // Nearly every codec starts its first packet with its name, some after a byte that is none.
+        let name = buf.iter().skip_while(|byte| !byte.is_ascii_alphabetic());
+        let name: String =
+            name.take(8).take_while(|byte| byte.is_ascii_graphic()).map(|&byte| byte as char).collect();
+        if !name.is_empty() {
+            track.with_codec_tag(&name);
+        }
+        NullMapper { track }
     }
 }
 

@@ -5,6 +5,7 @@ mod sched;
 mod sim;
 mod state;
 pub mod sub;
+pub mod tracks;
 pub mod video;
 
 pub use backend::{EngineStatus, SchedulerEngine, StartState};

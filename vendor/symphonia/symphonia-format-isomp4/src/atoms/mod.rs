@@ -503,6 +503,8 @@ pub(crate) trait ReadAtom: ReadBytes + SeekBuffered {}
 pub struct AtomHeader {
     /// The atom type.
     atom_type: AtomType,
+    /// The atom type as it is in the file.
+    tag: [u8; 4],
     /// The size of all reader headers.
     header_len: u8,
     /// The absolute position of the atom.
@@ -522,7 +524,8 @@ impl AtomHeader {
         let atom_pos = reader.pos();
 
         let atom_len = u64::from(reader.read_be_u32()?);
-        let atom_type = AtomType::from(reader.read_quad_bytes()?);
+        let tag = reader.read_quad_bytes()?;
+        let atom_type = AtomType::from(tag);
 
         let (header_len, atom_len) = match atom_len {
             0 => {
@@ -555,12 +558,17 @@ impl AtomHeader {
             return Err(AtomError::InvalidAtomSize);
         }
 
-        Ok(AtomHeader { atom_type, atom_pos, atom_len, header_len })
+        Ok(AtomHeader { atom_type, tag, atom_pos, atom_len, header_len })
     }
 
     /// Get the atom type.
     pub fn atom_type(&self) -> AtomType {
         self.atom_type
+    }
+
+    /// Get the atom type as it is in the file.
+    pub fn tag(&self) -> [u8; 4] {
+        self.tag
     }
 
     /// The atom's end position.

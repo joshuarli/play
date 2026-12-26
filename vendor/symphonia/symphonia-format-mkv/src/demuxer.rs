@@ -343,6 +343,13 @@ impl<'s> MkvReader<'s> {
             }
 
             tr.with_flags(track.flags);
+            // A track in Video for Windows style names its codec only in the header kept as private data.
+            match track.codec_private.as_deref().and_then(|header| header.get(16..20)) {
+                Some(fourcc) if track.codec_id == "V_MS/VFW/FOURCC" => {
+                    tr.with_codec_tag(&format!("{} {}", track.codec_id, fourcc.escape_ascii()))
+                }
+                _ => tr.with_codec_tag(&track.codec_id),
+            };
 
             if let Some(name) = &track.name {
                 tr.with_title(name);
