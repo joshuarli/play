@@ -389,6 +389,7 @@ impl Drop for Terminal {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Pause,
     Seek(i32),
@@ -409,39 +410,52 @@ pub fn read_key(timeout: Duration) -> io::Result<Option<Key>> {
     if matches!(event, Event::Resize(_, _)) {
         return Ok(Some(Key::Resize));
     }
-    let Event::Key(KeyEvent {
-        code,
-        modifiers,
-        kind,
-        ..
-    }) = event
-    else {
-        return Ok(None);
-    };
-    if kind == KeyEventKind::Release {
-        return Ok(None);
+    Ok(event.as_key_event().and_then(key))
+}
+
+fn key(event: KeyEvent) -> Option<Key> {
+    if event.kind == KeyEventKind::Release {
+        return None;
     }
-    let control = modifiers.contains(KeyModifiers::CONTROL);
-    let key = match code {
+    let control = event.modifiers.contains(KeyModifiers::CONTROL);
+    Some(match event.code {
         KeyCode::Char(' ') => Key::Pause,
         KeyCode::Left => Key::Seek(-5),
         KeyCode::Right => Key::Seek(5),
-        KeyCode::Up => Key::Volume(5),
-        KeyCode::Down => Key::Volume(-5),
+        // The plus of many keyboards needs Shift, so its key counts without it too.
+        KeyCode::Up | KeyCode::Char('+' | '=') => Key::Volume(5),
+        KeyCode::Down | KeyCode::Char('-') => Key::Volume(-5),
         KeyCode::Char('m') | KeyCode::Char('M') => Key::Mute,
         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter => Key::Next,
         KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char('\'') => Key::Previous,
         KeyCode::Char('r') | KeyCode::Char('R') => Key::Restart,
         KeyCode::Char('q') | KeyCode::Char('Q') => Key::Quit,
         KeyCode::Char('c') | KeyCode::Char('C') if control => Key::Quit,
-        _ => return Ok(None),
-    };
-    Ok(Some(key))
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every key that the bottom line names does something, and the ones it leaves out do what the README says.
+    #[test]
+    fn the_keys_do_what_the_bottom_line_says() {
+        let pressed = |code| key(KeyEvent::new(code, KeyModifiers::NONE));
+        for (code, expected) in [
+            (KeyCode::Char(' '), Key::Pause), (KeyCode::Left, Key::Seek(-5)), (KeyCode::Right, Key::Seek(5)),
+            (KeyCode::Char('+'), Key::Volume(5)), (KeyCode::Char('='), Key::Volume(5)), (KeyCode::Char('-'), Key::Volume(-5)),
+            (KeyCode::Up, Key::Volume(5)), (KeyCode::Down, Key::Volume(-5)), (KeyCode::Char('m'), Key::Mute),
+            (KeyCode::Char('n'), Key::Next), (KeyCode::Char('p'), Key::Previous), (KeyCode::Char('r'), Key::Restart), (KeyCode::Char('q'), Key::Quit),
+        ] {
+            assert_eq!(pressed(code), Some(expected), "{code:?}");
+        }
+        assert_eq!(key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::SHIFT)), Some(Key::Volume(5)));
+        assert_eq!(key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)), Some(Key::Quit));
+        assert_eq!(pressed(KeyCode::Char('c')), None);
+        assert_eq!(key(KeyEvent::new_with_kind(KeyCode::Char('+'), KeyModifiers::NONE, KeyEventKind::Release)), None);
+    }
 
     #[test]
     fn kitty_verdict_outside_tmux_waits_for_the_ordered_da1() {

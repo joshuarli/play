@@ -28,6 +28,8 @@ The cover width is `min(52, cols - 20, (rows - 13) * 2)`, with a 16-cell floor a
 
 The accent is sampled from the cover and used only for the progress fill, the knob, and the transient HUD line. Metadata uses three levels: title (bold), artist (dim), album and year (faint). Long titles truncate with an ellipsis using display width, not byte or character count.
 
+Why a file does not play is shown on the last two rows, in place of the hints, until a key is pressed or the file after the next one starts. It uses the accent as well.
+
 ## Rejected
 
 **Deck** (B) wrapped the same content in a 96 × 36 card with a header, transport rail, volume bar, and track number. It read as a dashboard and cost roughly 30% of the cover area (44 × 22 instead of 52 × 26). Persistent format and track chrome did not earn that space. Volume, seek, and mute feedback appears as a transient HUD line in the Sleeve layout instead.

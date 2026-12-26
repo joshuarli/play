@@ -17,6 +17,8 @@ const DIM: Rgb = (139, 136, 148);
 const FAINT: Rgb = (82, 80, 94);
 const BORDER: Rgb = (50, 50, 62);
 const DEFAULT_ACCENT: Rgb = (255, 150, 106);
+const MIN_COLS: usize = 30;
+const MIN_ROWS: usize = 16;
 
 #[derive(Clone, Debug, Default)]
 pub struct Track {
@@ -36,6 +38,8 @@ pub struct Snapshot {
     pub playing: bool,
     pub volume: f64,
     pub muted: bool,
+    /// Why a file did not play.
+    pub failure: Option<String>,
 }
 
 impl Default for Snapshot {
@@ -48,6 +52,7 @@ impl Default for Snapshot {
             playing: false,
             volume: 1.0,
             muted: false,
+            failure: None,
         }
     }
 }
@@ -276,15 +281,16 @@ impl Model {
             accent: self.accent,
             cover: self.cover.is_some(),
             hud,
+            failure: self.snapshot.failure.clone(),
         }
     }
 
     fn frame(&mut self, cols: usize, rows: usize, mode: ArtMode) -> (Canvas, Rect) {
         let mut canvas = Canvas::new(cols, rows, BG);
-        if cols < 30 || rows < 16 {
+        if cols < MIN_COLS || rows < MIN_ROWS {
             canvas.center(rows / 2, "TERMINAL TOO SMALL", self.accent, BG, true);
             if rows / 2 + 1 < rows {
-                canvas.center(rows / 2 + 1, "NEED 30 × 12", FAINT, BG, false);
+                canvas.center(rows / 2 + 1, &format!("NEED {MIN_COLS} × {MIN_ROWS}"), FAINT, BG, false);
             }
             return (canvas, Rect { x: 0, y: 0, w: 0, h: 0 });
         }
@@ -359,7 +365,11 @@ impl Model {
             .as_ref()
             .map(|(text, _)| text.as_str())
             .or_else(|| self.hud.as_ref().map(|(text, _)| text.as_str()));
-        if let Some(status) = status {
+        if let Some(failure) = &self.snapshot.failure {
+            let (first, second) = two_lines(failure, cols - 2);
+            canvas.center(hint_y - 1, first, self.accent, BG, false);
+            canvas.center(hint_y, second, self.accent, BG, false);
+        } else if let Some(status) = status {
             canvas.center(hint_y, status, self.accent, BG, false);
         } else {
             canvas.center(hint_y, hints(cols >= 76), FAINT, BG, false);
@@ -413,6 +423,23 @@ struct Signature {
     accent: Rgb,
     cover: bool,
     hud: Option<String>,
+    failure: Option<String>,
+}
+
+/// Splits a text that is too long for one line at the last space that fits, or where the line is full.
+fn two_lines(text: &str, cols: usize) -> (&str, &str) {
+    let (mut width, mut space) = (0, None);
+    for (at, ch) in text.char_indices() {
+        width += char_width(ch);
+        if width > cols {
+            let (first, second) = text.split_at(space.unwrap_or(at));
+            return (first, second.trim_start());
+        }
+        if ch == ' ' {
+            space = Some(at);
+        }
+    }
+    ("", text)
 }
 
 fn center_segments(canvas: &mut Canvas, y: usize, segments: &[(&str, Rgb)], bg: Rgb) {
@@ -507,6 +534,7 @@ mod tests {
             playing: true,
             volume: 0.42,
             muted: false,
+            failure: None,
         }
     }
 
@@ -536,6 +564,40 @@ mod tests {
         let (canvas, rect) = model.frame(24, 8, ArtMode::Blocks);
         assert_eq!(rect.w, 0);
         assert!(canvas.render(None).contains("TERMINAL TOO SMALL"));
+    }
+
+    fn line(canvas: &Canvas, row: usize) -> String {
+        canvas.cells[row * canvas.cols..][..canvas.cols].iter().map(|cell| cell.ch).collect::<String>().trim().to_owned()
+    }
+
+    #[test]
+    fn the_size_that_a_tiny_terminal_asks_for_is_enough() {
+        let mut model = model("Paper Satellites");
+        let (canvas, _) = model.frame(29, 15, ArtMode::Blocks);
+        let wanted = line(&canvas, 15 / 2 + 1);
+        let (cols, rows) = wanted.strip_prefix("NEED ").and_then(|size| size.split_once(" × ")).expect(&wanted);
+        let (cols, rows): (usize, usize) = (cols.parse().unwrap(), rows.parse().unwrap());
+        assert!(model.frame(cols, rows, ArtMode::Blocks).1.w > 0, "{wanted}");
+        assert_eq!(model.frame(cols - 1, rows, ArtMode::Blocks).1.w, 0);
+        assert_eq!(model.frame(cols, rows - 1, ArtMode::Blocks).1.w, 0);
+    }
+
+    #[test]
+    fn the_reason_a_file_does_not_play_is_shown_below_the_times() {
+        let mut model = model("Paper Satellites");
+        model.hud(Control::Next);
+        let reason = "failed to open broken.wav: unsupported container: no Rust demuxer accepts this file";
+        model.snapshot.failure = Some(reason.to_owned());
+        let (canvas, _) = model.frame(110, 34, ArtMode::Blocks);
+        assert_eq!((line(&canvas, 32), line(&canvas, 33)), (String::new(), reason.to_owned()));
+        let (canvas, _) = model.frame(60, 16, ArtMode::Blocks);
+        assert_eq!(format!("{} {}", line(&canvas, 14), line(&canvas, 15)), reason);
+        assert!(line(&canvas, 13).contains("1:42"));
+        let (canvas, _) = model.frame(30, 16, ArtMode::Blocks);
+        assert!(line(&canvas, 14).starts_with("failed to open") && line(&canvas, 15).ends_with('…'));
+        assert_eq!(two_lines("日本語のファイル", 5), ("日本", "語のファイル"));
+        model.snapshot.failure = None;
+        assert_eq!(line(&model.frame(110, 34, ArtMode::Blocks).0, 33), "TRACK");
     }
 
     #[test]
