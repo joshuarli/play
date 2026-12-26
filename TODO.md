@@ -278,15 +278,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** none
 - **Effort:** S
 
-### PLAY-87 · P3 · Seeks and pauses move the clock away from the audio
-
-- **Area:** Playback
-- **Where:** `crates/player-engine/src/sched.rs` (`step`, `command_seek`).
-- **Problem:** Commands run before the clock has seen how far the audio device got since the last step. After a seek the clock starts ahead by that time, and each pause leaves it behind by that time. The worker steps at least every 10 ms, so each error is small, but pauses add up until the next seek. Found by a random search over the scheduler simulation.
-- **Recommendation:** Read the device position before running commands, and again after a seek has flushed the output.
-- **Fix with:** none
-- **Effort:** S
-
 ### PLAY-88 · P3 · Turning audio off in an audio-only file leaves playback running forever
 
 - **Area:** Playback

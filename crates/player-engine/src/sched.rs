@@ -417,6 +417,7 @@ where
 
     pub fn step(&mut self, now: f64) {
         self.stats.steps += 1;
+        self.observe(now);
         self.run_commands(now);
         self.observe(now);
         match *self.machine.state() {
@@ -559,6 +560,7 @@ where
         }
         self.demux.seek(target);
         self.audio_out.flush();
+        self.observe(now);
         self.audio_backlog.clear();
         self.startup_audio.clear();
         self.prerolling_video = false;

@@ -1168,6 +1168,29 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_stays_with_the_audio_across_seeks_and_pauses() {
+        // The device plays between two steps, and the clock must not count that time after a seek or lose it at a pause.
+        let commands = |at: usize| match at {
+            20 => Some(Command::Seek(0.4, SeekPrecision::Exact, 1)),
+            30 | 50 | 70 => Some(Command::Pause(true)),
+            40 | 60 | 80 => Some(Command::Pause(false)),
+            _ => None,
+        };
+        let mut h = Harness::new(FakeDemux::av(4.0, 25.0, 0.04), false);
+        h.sim.open();
+        for at in 0..100 {
+            if let Some(command) = commands(at) {
+                h.sim.send(command);
+            }
+            h.step_checked(0.03);
+        }
+        let out = h.sim.audio_output();
+        let heard = out.log.last().unwrap().0 + 0.04 - out.queued;
+        let position = h.sim.clock_position(h.now);
+        assert!((heard - position).abs() < 0.001, "heard {heard}, clock at {position}");
+    }
+
+    #[test]
     fn seek_while_paused_stays_paused() {
         let mut h = Harness::new(FakeDemux::av(2.0, 25.0, 0.04), false);
         h.run(
