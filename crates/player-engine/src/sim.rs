@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod tests {
+    mod search;
+
     use crate::sched::{SeekPrecision, 
         AudioChunk, AudioDecoder, AudioOutput, Command, DecodedFrame, DemuxEvent, Demuxer, Packet,
         PresentOutcome, Scheduler, Stats, StreamKind, VideoDecoder, VideoOutput,
@@ -25,6 +27,18 @@ mod tests {
     }
 
     impl FakeDemux {
+        /// The last keyframe at or before `seconds`. The first frame of each interval is one.
+        fn keyframe_at(&self, interval: f64, seconds: f64) -> f64 {
+            let kind = if self.has_video { StreamKind::Video } else { StreamKind::Audio };
+            let times = || self.script.iter().filter(|packet| packet.kind == kind).filter_map(|packet| packet.pts);
+            let first_from = |from: f64| times().filter(|pts| *pts >= from - 1e-6).min_by(f64::total_cmp);
+            (0..)
+                .map_while(|index| first_from(index as f64 * interval))
+                .take_while(|pts| *pts <= seconds + 1e-6)
+                .last()
+                .unwrap_or(0.0)
+        }
+
         fn with_keyframes(mut self, interval: f64) -> Self {
             self.keyframe_interval = Some(interval);
             self
@@ -112,7 +126,7 @@ mod tests {
 
     impl Demuxer for FakeDemux {
         fn has_audio(&self) -> bool {
-            self.has_audio
+            self.has_audio && self.selected != usize::MAX
         }
 
         fn has_video(&self) -> bool {
@@ -135,7 +149,7 @@ mod tests {
 
         fn seek(&mut self, seconds: f64) {
             let seconds = match self.keyframe_interval {
-                Some(interval) => (seconds / interval).floor() * interval,
+                Some(interval) => self.keyframe_at(interval, seconds),
                 None => seconds,
             };
             self.cursor = self
@@ -245,6 +259,7 @@ mod tests {
         drained: u64,
         decoded: u64,
         evicted: u64,
+        flushes: u64,
     }
 
     impl FakeStorage {
@@ -297,6 +312,7 @@ mod tests {
 
         fn flush(&mut self) {
             self.frames.clear();
+            self.flushes += 1;
             self.drained = self.next_id;
         }
     }
