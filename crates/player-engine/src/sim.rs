@@ -309,6 +309,7 @@ mod tests {
         sends: usize,
         fail_at_send: Option<usize>,
         delay: usize,
+        finishes: usize,
     }
 
     const REORDER_WINDOW: f64 = 0.1;
@@ -323,6 +324,7 @@ mod tests {
                 sends: 0,
                 fail_at_send: None,
                 delay: 0,
+                finishes: 0,
             }
         }
 
@@ -367,6 +369,7 @@ mod tests {
         }
 
         fn finish(&mut self) -> Result<Vec<DecodedFrame>, String> {
+            self.finishes += 1;
             self.buffer.sort_by(|a, b| a.total_cmp(b));
             let all: Vec<f64> = std::mem::take(&mut self.buffer);
             {
@@ -380,6 +383,7 @@ mod tests {
 
         fn flush(&mut self) {
             self.buffer.clear();
+            self.finishes = 0;
             self.max_seen = f64::NEG_INFINITY;
             self.storage.borrow_mut().flush();
         }
@@ -1033,6 +1037,68 @@ mod tests {
         }
         assert_eq!(h.stats().seek_completed_generation, 2);
         assert_eq!(completions, 1, "the eof seek completed more than once");
+    }
+
+    /// Decoders that still hold the last frames when the demuxer ends: one with a fixed delay, one that reorders.
+    fn holding_the_tail() -> [Harness; 2] {
+        let clip = |reorder| FakeDemux::build(2.0, 25.0, 0.04, 1, reorder, false).with_keyframes(1.0);
+        [Harness::with_video_delay(clip(false), 5), Harness::new(clip(true), true)]
+    }
+
+    fn shown_after(h: &Harness, count: usize) -> Vec<f64> {
+        h.sim.video_output().delivered[count..].iter().map(|(pts, _)| *pts).collect()
+    }
+
+    #[test]
+    fn a_paused_seek_near_the_end_shows_the_frame_the_decoder_still_held() {
+        for mut h in holding_the_tail() {
+            h.sim.open();
+            for _ in 0..5 {
+                h.step_checked(DT);
+            }
+            h.sim.send(Command::Pause(true));
+            h.step_checked(DT);
+            let before = h.sim.video_output().delivered.len();
+            h.sim.send(Command::Seek(1.93, SeekPrecision::Exact, 1));
+            h.step_checked(DT);
+            assert!(matches!(h.sim.state(), State::Paused { .. }));
+            assert_eq!(h.stats().seek_completed_generation, 1);
+            assert_eq!(shown_after(&h, before), [1.92]);
+        }
+    }
+
+    #[test]
+    fn a_seek_that_reaches_the_end_while_playing_shows_the_last_frames() {
+        for mut h in holding_the_tail() {
+            h.sim.open();
+            for _ in 0..5 {
+                h.step_checked(DT);
+            }
+            let before = h.sim.video_output().delivered.len();
+            h.sim.send(Command::Seek(1.89, SeekPrecision::Exact, 1));
+            for _ in 0..100 {
+                h.step_checked(DT);
+            }
+            assert_eq!(h.sim.state(), State::Ended);
+            assert_eq!(shown_after(&h, before).last(), Some(&1.96), "{:?}", h.stats());
+        }
+    }
+
+    #[test]
+    fn the_video_decoder_is_finished_once_when_a_paused_seek_at_the_end_resumes() {
+        for mut h in holding_the_tail() {
+            h.sim.open();
+            h.step_checked(DT);
+            h.sim.send(Command::Pause(true));
+            h.sim.send(Command::Seek(1.93, SeekPrecision::Exact, 1));
+            h.step_checked(DT);
+            h.sim.send(Command::Pause(false));
+            for _ in 0..100 {
+                h.step_checked(DT);
+            }
+            assert_eq!(h.sim.state(), State::Ended);
+            assert_eq!(h.sim.video_decoder().finishes, 1);
+        }
     }
 
     #[test]

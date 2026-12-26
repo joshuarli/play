@@ -178,6 +178,8 @@ pub struct Scheduler<D, A, V, AO, VO> {
     output_cursor: f64,
     video_cursor: f64,
     eof_seen: bool,
+    /// The video decoder was told that no packets follow. A flush takes that back.
+    video_finished: bool,
     stats: Stats,
     failure: Option<String>,
     subs: Vec<EngineSub>,
@@ -219,6 +221,7 @@ where
             output_cursor: 0.0,
             video_cursor: 0.0,
             eof_seen: false,
+            video_finished: false,
             stats: Stats::default(),
             failure: None,
             subs: Vec::new(),
@@ -299,7 +302,17 @@ where
         let outstanding = self.pending_frames.len() as u64 + self.video.undrained();
         self.stats.flushed += outstanding;
         self.video.flush();
+        self.video_finished = false;
         self.pending_frames.clear();
+    }
+
+    /// Frames the video decoder still holds when the demuxer ends. Playback can reach the end again after a seek
+    /// already did, so only the first call after a flush finishes the decoder.
+    fn finish_video(&mut self) -> Result<Vec<DecodedFrame>, String> {
+        if std::mem::replace(&mut self.video_finished, true) {
+            return self.video.drain();
+        }
+        self.video.finish()
     }
 
     pub fn speed(&self) -> f64 {
@@ -593,6 +606,13 @@ where
                 }
                 DemuxEvent::Eof => {
                     self.eof_seen = true;
+                    match self.finish_video() {
+                        Ok(frames) => self.queue_from(target, frames),
+                        Err(message) => {
+                            self.fail(message);
+                            return;
+                        }
+                    };
                     break;
                 }
                 DemuxEvent::Error(message) => {
@@ -718,19 +738,27 @@ where
                 let mut packet = packet;
                 packet.pts = Some(pts);
                 self.video.send(packet)?;
-                for frame in self.video.drain()? {
-                    self.video_cursor = self.video_cursor.max(frame.pts);
-                    if frame.pts < target - SEEK_FRAME_TOLERANCE {
-                        self.drop_late(frame);
-                        continue;
-                    }
-                    *have_video = true;
-                    self.pending_frames.push_back(frame);
-                }
+                let frames = self.video.drain()?;
+                *have_video |= self.queue_from(target, frames);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Queues the frames a seek to `target` can show and drops earlier ones. Returns whether any was queued.
+    fn queue_from(&mut self, target: f64, frames: Vec<DecodedFrame>) -> bool {
+        let mut queued = false;
+        for frame in frames {
+            self.video_cursor = self.video_cursor.max(frame.pts);
+            if frame.pts < target - SEEK_FRAME_TOLERANCE {
+                self.drop_late(frame);
+                continue;
+            }
+            queued = true;
+            self.pending_frames.push_back(frame);
+        }
+        queued
     }
 
     fn feed_output(&mut self) -> bool {
@@ -887,7 +915,7 @@ where
                             return;
                         }
                     }
-                    match self.video.finish() {
+                    match self.finish_video() {
                         Ok(frames) => {
                             for frame in frames {
                                 self.pending_frames.push_back(frame);

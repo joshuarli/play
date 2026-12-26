@@ -113,15 +113,6 @@ Priorities are assigned by impact and likelihood. Source-confirmed paths are dis
 - **Fix with:** `os-boundaries`
 - **Effort:** S
 
-### PLAY-52 · P3 · Seek preroll reaches EOF without finishing the video decoder
-
-- **Area:** Concurrency
-- **Where:** `crates/player-engine/src/sched.rs:593`, `crates/player-engine/src/sched.rs:889`, `crates/player-engine/src/sched.rs:969`, `crates/player-engine/src/video.rs:267`.
-- **Problem:** Normal demux EOF calls video.finish, which signals end-of-input to the decoder. EOF inside command_seek only sets eof_seen, and the subsequent draining path calls video.drain, which only receives available frames. A decoder holding delayed frames can therefore miss its tail or leave a paused seek on an old frame. Unproven with a real delayed-frame file in this environment; the inconsistent EOF control flow is confirmed.
-- **Recommendation:** Share an explicit, once-only decoder finish transition between normal playback EOF and seek preroll EOF, then drain its frames before declaring the seek complete. First reproduce with the existing delayed-decoder simulation and a short B-frame fixture near EOF, both paused and playing; avoid broad scheduler changes if the real trigger is refuted.
-- **Fix with:** `lifecycle-concurrency`
-- **Effort:** S
-
 ### PLAY-53 · P3 · Large Finder open batches silently lose files
 
 - **Area:** Concurrency

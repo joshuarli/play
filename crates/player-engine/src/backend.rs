@@ -1712,6 +1712,22 @@ mod tests {
         assert_eq!(measured.audio_underruns, 0, "the null sink has no underruns");
     }
 
+    /// The last frame of these 24 fps files starts at 2.958 s, and only that one is close enough to show.
+    #[test]
+    fn a_paused_seek_to_the_last_frame_shows_it() {
+        for name in ["h264.mp4", "hevc.mkv"] {
+            let start = StartState { paused: true, ..StartState::default() };
+            let engine = SchedulerEngine::load_null_video(&fixture(name), SinkKind::Null, start).expect("engine loads");
+            let before = poll_until(&engine, StdDuration::from_secs(10), |status| status.discarded > 0);
+            engine.seek(2.97, SeekPrecision::Exact);
+            let after = poll_until(&engine, StdDuration::from_secs(10), |status| {
+                status.seek_generation > before.seek_generation && status.seek_completed_generation == status.seek_generation
+            });
+            assert!(after.error.is_none() && after.paused, "{name}: {after:?}");
+            assert_eq!(after.discarded, before.discarded + 1, "{name}: {after:?}");
+        }
+    }
+
     #[test]
     fn rejects_missing_files() {
         assert!(SchedulerEngine::load("/no/such/file.wav", SinkKind::Null, StartState::default()).is_err());
