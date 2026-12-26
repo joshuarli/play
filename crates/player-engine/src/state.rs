@@ -92,6 +92,10 @@ impl Machine {
         self.error = Some(message.into());
     }
 
+    pub fn accepts(&self, event: Event) -> bool {
+        transition(&self.state, event).is_some()
+    }
+
     pub fn apply(&mut self, event: Event) -> Result<(), Rejected> {
         let next = transition(&self.state, event).ok_or_else(|| Rejected::of(&self.state, event))?;
         if event == Event::Open {

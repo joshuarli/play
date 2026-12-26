@@ -47,7 +47,8 @@ pub trait Demuxer {
     fn has_audio(&self) -> bool;
     fn has_video(&self) -> bool;
     fn read(&mut self) -> DemuxEvent;
-    fn seek(&mut self, seconds: f64);
+    /// If this fails, reading goes on where it was.
+    fn seek(&mut self, seconds: f64) -> Result<(), String>;
     fn select_audio(&mut self, stream: usize);
     fn deselect_audio(&mut self) {}
     fn selected_audio(&self) -> usize;
@@ -136,6 +137,8 @@ pub struct Stats {
     pub frames_pending: u64,
     pub audio_chunks: u64,
     pub seeks_completed: u64,
+    /// Seeks that left playback where it was.
+    pub seeks_failed: u64,
     pub seek_generation: u64,
     pub seek_completed_generation: u64,
     pub commands_ignored: u64,
@@ -442,7 +445,8 @@ where
         if std::mem::take(&mut self.cues_due)
             && matches!(self.machine.state(), State::Playing | State::Paused { .. } | State::Draining)
         {
-            self.restart_audio(self.clock.position(now), now);
+            // If that fails, playback goes on without the cues.
+            self.restart(self.clock.position(now), now);
         }
         self.observe(now);
         match *self.machine.state() {
@@ -480,7 +484,14 @@ where
                     }
                 }
                 Command::Seek(target, precision, generation) => {
-                    self.command_seek(target, precision, generation, now)
+                    if !self.command_seek(target, precision, generation, now) {
+                        self.stats.seeks_failed += 1;
+                        // An earlier seek may still wait for its first frame, which then ends both.
+                        let is_waiting = self.in_flight_seek.replace(generation).is_some();
+                        if !is_waiting {
+                            self.complete_seek();
+                        }
+                    }
                 }
                 Command::SetSpeed(speed) => {
                     if matches!(
@@ -554,22 +565,54 @@ where
         }
     }
 
+    /// Starts the sound again at `position`, after a change to how it is played.
     fn restart_audio(&mut self, position: f64, now: f64) {
+        if self.restart(position, now) {
+            return;
+        }
+        // The packets of the sound that was dropped can't be read again, so there is a short silence.
+        self.audio.flush();
+        self.audio_out.flush();
+        self.leaving_audio = false;
+        self.audio_backlog.clear();
+        self.startup_audio.clear();
+        self.observe(now);
+        self.output_cursor = position;
+        self.clock.seek_rebase(position, now);
+    }
+
+    /// Reads and decodes again from `position`, where playback is. Returns false if the demuxer can't.
+    fn restart(&mut self, position: f64, now: f64) -> bool {
         let pending = self.in_flight_seek;
         let stats = (self.stats.seeks_completed, self.stats.seek_completed_generation);
-        self.command_seek(position, SeekPrecision::Exact, self.stats.seek_generation, now);
+        let restarted = self.command_seek(position, SeekPrecision::Exact, self.stats.seek_generation, now);
         self.stats.seeks_completed = stats.0;
         self.stats.seek_completed_generation = stats.1;
         self.in_flight_seek = pending;
+        restarted
     }
 
-    fn command_seek(&mut self, target: f64, precision: SeekPrecision, generation: u64, now: f64) {
+    /// Returns false if the demuxer can't seek and has reached `target`. Playback then goes on as if nothing was asked.
+    fn command_seek(&mut self, target: f64, precision: SeekPrecision, generation: u64, now: f64) -> bool {
+        if !self.machine.accepts(Event::Seek) {
+            self.stats.commands_ignored += 1;
+            return true;
+        }
+        let sought = self.seek_demux(target).is_ok();
+        // Everything after a later target is still to be read, so it is only slower to reach.
+        if !sought && target <= self.audio_cursor.max(self.video_cursor) {
+            return false;
+        }
+        self.start_at(target, sought, precision, generation, now);
+        true
+    }
+
+    /// Goes on at `target`, or at the first keyframe that comes. If the demuxer has not `sought`, its next packets
+    /// follow what was decoded.
+    fn start_at(&mut self, target: f64, sought: bool, precision: SeekPrecision, generation: u64, now: f64) {
         let paused_drain = matches!(self.machine.state(), State::Paused { resume: PlayResume::Draining });
         if paused_drain { let _ = self.machine.apply(Event::Resume); }
-        if self.machine.apply(Event::Seek).is_err() {
-            self.stats.commands_ignored += 1;
-            return;
-        }
+        let _ = self.machine.apply(Event::Seek);
         if paused_drain { let _ = self.machine.apply(Event::Pause); }
         self.in_flight_seek = None;
         let resume = match *self.machine.state() {
@@ -577,15 +620,10 @@ where
             _ => SeekResume::Playing,
         };
         self.audio.flush();
-        self.flush_video();
-        self.cues_skipped = self.has_embedded_subs() && self.selected_sub_stream().is_none();
-        if self.selected_sub_stream().is_some()
-            && let Err(message) = self.prime_subtitles(target)
-        {
-            self.fail(message);
-            return;
+        if sought {
+            self.flush_video();
         }
-        self.demux.seek(target);
+        self.cues_skipped = self.has_embedded_subs() && self.selected_sub_stream().is_none();
         self.audio_out.flush();
         self.leaving_audio = false;
         self.observe(now);
@@ -595,16 +633,20 @@ where
         self.audio_backlog.clear();
         self.startup_audio.clear();
         self.prerolling_video = false;
-        self.audio_cursor = target;
         self.output_cursor = target;
-        self.video_cursor = target;
+        if sought {
+            self.audio_cursor = target;
+            self.video_cursor = target;
+        }
         self.eof_seen = false;
         self.clock.seek_rebase(target, now);
 
         let mut target = target;
-        let mut keyframe_pending = precision == SeekPrecision::Keyframe && self.demux.has_video();
+        let mut keyframe_pending = sought && precision == SeekPrecision::Keyframe && self.demux.has_video();
         let mut have_audio = !self.demux.has_audio();
-        let mut have_video = !self.demux.has_video();
+        // Of the frames that are left, the newest may be the one to show.
+        let left = self.pending_frames.drain(..).collect();
+        let mut have_video = self.queue_from(target, left) || !self.demux.has_video();
         let preroll_start = Instant::now();
         for _ in 0..SEEK_PUMP_LIMIT {
             if have_audio && have_video {
@@ -660,7 +702,9 @@ where
             .seek_rebase(target, now + preroll_start.elapsed().as_secs_f64());
         let _ = self.machine.apply(Event::SeekDone);
         if matches!(self.machine.state(), State::Paused { .. }) {
-            if let Err(message) = self.present_paused(now) {
+            // Without a seek, the right picture can be on screen already. Then only later ones are left.
+            let is_shown = !sought && self.pending_frames.iter().all(|frame| frame.pts > target + SEEK_TIME_ROUNDING);
+            if !is_shown && let Err(message) = self.present_paused(now) {
                 self.fail(message);
                 return;
             }
@@ -714,9 +758,13 @@ where
         Ok(())
     }
 
-    fn prime_subtitles(&mut self, target: f64) -> Result<(), String> {
+    /// Moves the demuxer to `target`, and collects the cues before it if an embedded track is selected.
+    fn seek_demux(&mut self, target: f64) -> Result<(), String> {
+        if self.selected_sub_stream().is_none() {
+            return self.demux.seek(target);
+        }
         let start = (target - SUBTITLE_PRIME_WINDOW).max(0.0);
-        self.demux.seek(start);
+        self.demux.seek(start)?;
         self.sub_cursor = start;
         for _ in 0..SUBTITLE_PRIME_PACKETS {
             match self.demux.read() {
@@ -734,7 +782,8 @@ where
                 DemuxEvent::Eof | DemuxEvent::Error(_) => break,
             }
         }
-        Ok(())
+        // From the start again if need be, because the reading above may have gone past the target.
+        self.demux.seek(target).or_else(|_| self.demux.seek(start))
     }
 
     fn route(
@@ -1143,6 +1192,8 @@ where
         self.observe(now);
         if self.pending_frames.is_empty() && audio_drained {
             let _ = self.machine.apply(Event::Drained);
+            // Sound that ends right at the target of a seek never plays.
+            self.complete_seek();
         }
     }
 

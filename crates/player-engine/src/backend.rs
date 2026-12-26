@@ -159,8 +159,8 @@ impl Demuxer for EngineDemux {
         }
     }
 
-    fn seek(&mut self, seconds: f64) {
-        let _ = self.session.seek_seconds(seconds.max(0.0));
+    fn seek(&mut self, seconds: f64) -> Result<(), String> {
+        self.session.seek_seconds(seconds.max(0.0)).map_err(|error| error.to_string())
     }
 
     fn select_audio(&mut self, stream: usize) {

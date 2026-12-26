@@ -24,6 +24,10 @@ mod tests {
         reads: usize,
         fail_at_read: Option<usize>,
         keyframe_interval: Option<f64>,
+        /// Which seeks fail, over and over. None if it is empty.
+        failing_seeks: Vec<bool>,
+        seeks: usize,
+        failed_seeks: usize,
     }
 
     impl FakeDemux {
@@ -41,6 +45,11 @@ mod tests {
 
         fn with_keyframes(mut self, interval: f64) -> Self {
             self.keyframe_interval = Some(interval);
+            self
+        }
+
+        fn with_failing_seeks(mut self, failing: &[bool]) -> Self {
+            self.failing_seeks = failing.to_vec();
             self
         }
 
@@ -120,6 +129,9 @@ mod tests {
                 reads: 0,
                 fail_at_read: None,
                 keyframe_interval: None,
+                failing_seeks: Vec::new(),
+                seeks: 0,
+                failed_seeks: 0,
             }
         }
     }
@@ -147,7 +159,12 @@ mod tests {
             }
         }
 
-        fn seek(&mut self, seconds: f64) {
+        fn seek(&mut self, seconds: f64) -> Result<(), String> {
+            self.seeks += 1;
+            if !self.failing_seeks.is_empty() && self.failing_seeks[(self.seeks - 1) % self.failing_seeks.len()] {
+                self.failed_seeks += 1;
+                return Err("no way to seek".to_string());
+            }
             let seconds = match self.keyframe_interval {
                 Some(interval) => self.keyframe_at(interval, seconds),
                 None => seconds,
@@ -157,6 +174,7 @@ mod tests {
                 .iter()
                 .position(|packet| packet.pts.unwrap_or(f64::NEG_INFINITY) >= seconds)
                 .unwrap_or(self.script.len());
+            Ok(())
         }
 
         fn select_audio(&mut self, stream: usize) {
@@ -1068,6 +1086,17 @@ mod tests {
         assert_eq!(completions, 1, "the eof seek completed more than once");
     }
 
+    #[test]
+    fn a_seek_to_the_very_end_of_the_sound_completes() {
+        for target in [0.98, 1.0, 1.02] {
+            let mut h = Harness::new(FakeDemux::build(1.0, 0.0, 0.04, 1, false, false), false);
+            h.run(30, DT, &[]);
+            h.sim.send(Command::Seek(target, SeekPrecision::Exact, 1));
+            let _ = played(&mut h, 0.2);
+            assert_eq!((h.sim.state(), h.stats().seek_completed_generation), (State::Ended, 1), "to {target} s");
+        }
+    }
+
     /// Decoders that still hold the last frames when the demuxer ends: one with a fixed delay, one that reorders.
     fn holding_the_tail() -> [Harness; 2] {
         let clip = |reorder| FakeDemux::build(2.0, 25.0, 0.04, 1, reorder, false).with_keyframes(1.0);
@@ -1268,6 +1297,163 @@ mod tests {
         assert_eq!((h.stats().evicted, h.stats().missing), (0, 0), "{:?}", h.stats());
         let from_target = shown_after(&h, 0).iter().filter(|pts| **pts >= 2.0).count();
         assert_eq!(from_target, 100);
+    }
+
+    /// The frames and sound that came out in the next `seconds`.
+    fn played(h: &mut Harness, seconds: f64) -> (Vec<f64>, Vec<f64>) {
+        let (frames, sound) = (h.sim.video_output().delivered.len(), h.sim.audio_output().log.len());
+        for _ in 0..(seconds / DT).round() as usize {
+            h.step_checked(DT);
+        }
+        let times = |log: &[(f64, usize)]| log.iter().map(|(pts, _)| *pts).collect();
+        let shown = h.sim.video_output().delivered[frames..].iter().map(|(pts, _)| *pts).collect();
+        (shown, times(&h.sim.audio_output().log[sound..]))
+    }
+
+    fn assert_steady(times: &[f64], step: f64) {
+        assert!(!times.is_empty() && times.windows(2).all(|pair| (pair[1] - pair[0] - step).abs() < 1e-6), "{times:?}");
+    }
+
+    #[test]
+    fn a_failed_seek_back_changes_nothing() {
+        for (fps, precision) in [(25.0, SeekPrecision::Exact), (25.0, SeekPrecision::Keyframe), (0.0, SeekPrecision::Exact)] {
+            let demux = FakeDemux::av(6.0, fps, 0.04).with_keyframes(1.0).with_failing_seeks(&[true]);
+            let mut h = Harness::new(demux, false);
+            h.run(300, DT, &[]);
+            let (before, pushed) = (h.sim.clock_position(h.now), h.sim.audio_output().log.len());
+            h.sim.send(Command::Seek(1.0, precision, 1));
+            h.step_checked(DT);
+            assert_eq!((h.stats().seeks_failed, h.stats().seek_completed_generation), (1, 1));
+            assert_eq!(h.sim.state(), State::Playing);
+            assert!((h.sim.clock_position(h.now) - before - DT).abs() < 0.02, "the position moved");
+            let (frames, _) = played(&mut h, 1.0);
+            if fps > 0.0 {
+                assert_steady(&frames, 1.0 / fps);
+                assert!((frames[0] - before).abs() < 0.08, "{} after {before}", frames[0]);
+            }
+            // No sound is lost or repeated around the seek.
+            let sound: Vec<f64> = h.sim.audio_output().log[pushed - 5..].iter().map(|(pts, _)| *pts).collect();
+            assert_steady(&sound, 0.04);
+            played(&mut h, 4.0);
+            assert_eq!(h.sim.state(), State::Ended);
+        }
+    }
+
+    #[test]
+    fn a_failed_seek_back_while_paused_keeps_the_picture() {
+        let mut h = Harness::new(FakeDemux::av(6.0, 25.0, 0.04).with_failing_seeks(&[true]), false);
+        h.run(320, DT, &[(300, Command::Pause(true))]);
+        let before = h.sim.clock_position(h.now);
+        h.sim.send(Command::Seek(1.0, SeekPrecision::Exact, 1));
+        assert_eq!(played(&mut h, 0.2), (vec![], vec![]));
+        assert!(matches!(h.sim.state(), State::Paused { .. }));
+        assert_eq!((h.sim.clock_position(h.now), h.stats().seek_completed_generation), (before, 1));
+        h.sim.send(Command::Pause(false));
+        let (frames, _) = played(&mut h, 1.0);
+        assert_steady(&frames, 0.04);
+        assert!((frames[0] - before).abs() < 0.08, "{} after {before}", frames[0]);
+    }
+
+    /// The packets up to the target are still to come, so reading on finds it.
+    #[test]
+    fn a_failed_seek_forward_still_reaches_its_target() {
+        for (paused, target) in [(false, 4.0), (true, 4.0), (false, 9.0), (true, 9.0)] {
+            let mut h = Harness::new(FakeDemux::av(6.0, 25.0, 0.04).with_failing_seeks(&[true]), false);
+            h.run(120, DT, &[(100, Command::Pause(paused))]);
+            h.sim.send(Command::Seek(target, SeekPrecision::Exact, 1));
+            let (frames, _) = played(&mut h, 0.5);
+            assert_eq!(frames[0], if target < 6.0 { target } else { 5.96 }, "paused {paused}");
+            assert_eq!((h.stats().seeks_failed, h.stats().seek_completed_generation), (0, 1));
+            assert_eq!(matches!(h.sim.state(), State::Paused { .. }), paused);
+            assert_eq!(h.sim.state() == State::Ended, !paused && target > 6.0);
+        }
+    }
+
+    #[test]
+    fn seeks_that_follow_each_other_all_complete_when_one_fails() {
+        // The second one comes before the first has shown a frame, or after.
+        for (failing, landed) in [([true, false], 2.0), ([false, true], 1.0)] {
+            for between in [1, 20] {
+                let demux = FakeDemux::av(6.0, 25.0, 0.04).with_failing_seeks(&failing);
+                let mut h = Harness::with_video_delay(demux, 5);
+                h.run(300, DT, &[]);
+                h.sim.send(Command::Seek(1.0, SeekPrecision::Exact, 1));
+                let _ = played(&mut h, between as f64 * DT);
+                h.sim.send(Command::Seek(if failing[0] { 2.0 } else { 0.5 }, SeekPrecision::Exact, 2));
+                let _ = played(&mut h, 1.0);
+                assert_eq!((h.stats().seeks_failed, h.stats().seek_completed_generation), (1, 2), "{failing:?} {between}");
+                let since = 1.0 + if failing[0] { 0.0 } else { between as f64 * DT };
+                let position = h.sim.clock_position(h.now);
+                assert!((position - landed - since).abs() < 0.05, "{failing:?} {between}: at {position}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_seek_at_the_end_stays_there() {
+        for paused in [false, true] {
+            let mut h = Harness::new(FakeDemux::av(1.0, 25.0, 0.04).with_failing_seeks(&[true]), false);
+            h.run(400, DT, &[]);
+            assert_eq!(h.sim.state(), State::Ended);
+            if paused {
+                // As the player does with keep-open.
+                h.sim.send(Command::Pause(true));
+                h.step_checked(DT);
+            }
+            let (state, position) = (h.sim.state(), h.sim.clock_position(h.now));
+            h.sim.send(Command::Seek(0.0, SeekPrecision::Exact, 1));
+            assert_eq!(played(&mut h, 0.5), (vec![], vec![]));
+            assert_eq!((h.sim.state(), h.sim.clock_position(h.now)), (state, position));
+            assert_eq!(h.stats().seek_completed_generation, 1);
+            h.sim.send(Command::Pause(false));
+            let _ = played(&mut h, 0.5);
+            assert_eq!(h.sim.state(), State::Ended);
+        }
+    }
+
+    /// Both start the sound again where it is. The sound that was read already is gone if that fails.
+    #[test]
+    fn speed_and_track_changes_keep_the_position_when_the_demuxer_cannot_seek() {
+        for command in [Command::SetSpeed(2.0), Command::SwitchAudio(1)] {
+            let demux = FakeDemux::build(9.0, 25.0, 0.04, 2, false, false).with_failing_seeks(&[true]);
+            let mut h = Harness::new(demux, false);
+            h.run(300, DT, &[]);
+            let before = h.sim.clock_position(h.now);
+            h.sim.send(command.clone());
+            let (frames, sound) = played(&mut h, 2.0);
+            let speed = h.sim.speed();
+            assert_steady(&frames, 0.04);
+            assert!((h.sim.clock_position(h.now) - before - 2.0 * speed).abs() < 0.05, "{command:?}");
+            assert!(sound.windows(2).all(|pair| pair[0] < pair[1]) && sound[0] >= before - 0.04, "{sound:?}");
+            assert_eq!(h.stats().seeks_failed, 0);
+        }
+    }
+
+    #[test]
+    fn a_subtitle_track_chosen_when_the_demuxer_cannot_seek_disturbs_nothing() {
+        let demux = with_subtitles(FakeDemux::av(6.0, 25.0, 0.04), &[(200, 0.2, "early"), (200, 4.0, "late")]);
+        let mut h = Harness::new(demux.with_failing_seeks(&[false, true]), false);
+        h.sim.set_subs(vec![embedded_sub(200)]);
+        h.run(100, DT, &[(50, Command::Seek(0.5, SeekPrecision::Exact, 1))]);
+        h.sim.select_sub(Some(0));
+        let (frames, _) = played(&mut h, 1.0);
+        assert_steady(&frames, 0.04);
+        let _ = played(&mut h, 2.3);
+        assert_eq!(h.sim.subtitle_text(h.now), "late");
+    }
+
+    /// The demuxer reads the cues before the target, and then can't go to the target itself.
+    #[test]
+    fn a_seek_that_fails_after_the_cues_were_read_still_reaches_its_target() {
+        let demux = with_subtitles(FakeDemux::av(6.0, 25.0, 0.04), &[(200, 0.8, "cue")]);
+        let mut h = Harness::new(demux.with_failing_seeks(&[false, true, false]), false);
+        h.sim.set_subs(vec![embedded_sub(200)]);
+        h.sim.select_sub(Some(0));
+        h.run(300, DT, &[]);
+        h.sim.send(Command::Seek(1.0, SeekPrecision::Exact, 1));
+        let (frames, _) = played(&mut h, 0.1);
+        assert_eq!((frames[0], h.sim.subtitle_text(h.now).as_str()), (1.0, "cue"));
+        assert_eq!(h.stats().seek_completed_generation, 1);
     }
 
     #[test]
