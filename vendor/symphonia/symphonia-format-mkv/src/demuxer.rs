@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::num::NonZero;
 
+use symphonia_core::codecs::CodecParameters;
 use symphonia_core::errors::{Error, Result, SeekErrorKind, seek_error, unsupported_error};
 use symphonia_core::formats::prelude::*;
 use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
@@ -22,7 +23,7 @@ use log::{info, warn};
 
 use crate::codecs::make_track_codec_params;
 use crate::ebml::{EbmlElementInfo, EbmlError, EbmlIterator, EbmlSchema, ReadEbml};
-use crate::lacing::{Frame, extract_frames};
+use crate::lacing::{BlockHeader, Frame, calculate_block_pts, extract_frames};
 use crate::schema::{MkvElement, MkvSchema};
 use crate::segment::{
     AttachmentsElement, BlockGroupElement, ChaptersElement, CuesElement, EbmlHeaderElement,
@@ -61,6 +62,31 @@ pub struct MkvReader<'s> {
     cues: Option<CuesElement>,
     current_cluster: Option<ClusterState>,
     frames: VecDeque<Frame>,
+    /// The position of the first cluster, relative to the segment's data.
+    first_cluster: u64,
+    /// The clusters found so far by walking the file, in order. Only used without cues.
+    walked: Vec<WalkedCluster>,
+}
+
+/// A cluster found by walking the file.
+#[derive(Copy, Clone, Debug)]
+struct WalkedCluster {
+    /// The position relative to the segment's data.
+    pos: u64,
+    /// The cluster timestamp.
+    timestamp: SegmentTicks,
+    /// A track that is known to have no keyframe in this cluster.
+    no_keyframe_of: Option<u32>,
+}
+
+/// A place to start reading from.
+struct Entry {
+    /// The time in the timebase of the seeked track.
+    ts: Timestamp,
+    /// The position of the cluster, relative to the segment's data.
+    cluster_pos: u64,
+    /// The position of the block in the cluster, relative to the cluster's data.
+    cluster_rel_pos: Option<u64>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -224,9 +250,10 @@ impl<'s> MkvReader<'s> {
         // If seekable, seek to the start of the first cluster, if known, or the start of the
         // segment. If unseekable, the element iterator is already positioned at the start of the
         // first cluster.
+        let first_cluster = current_cluster.as_ref().map(|cluster| cluster.start).unwrap_or(0);
+
         if is_seekable {
-            let cluster_pos = current_cluster.as_ref().map(|cluster| cluster.start).unwrap_or(0);
-            it.seek_to_child(cluster_pos)?;
+            it.seek_to_child(first_cluster)?;
             let _ = it.next_header()?;
         }
 
@@ -354,6 +381,8 @@ impl<'s> MkvReader<'s> {
             cues,
             current_cluster,
             frames: VecDeque::new(),
+            first_cluster,
+            walked: Vec::new(),
         })
     }
 
@@ -455,56 +484,201 @@ impl<'s> MkvReader<'s> {
 
     fn seek_track_by_ts(&mut self, mode: SeekMode, id: u32, tb: TimeBase, ts: Timestamp) -> Result<SeekedTo> {
         log::debug!("seeking track_id={id} to ts={ts}");
-        let mut cue_time: u64 = 0;
 
-        // If cues exist, seek to the nearest cue point.
-        if let Some(cues) = &self.cues {
-            let mut target_cue_point = None;
+        let entry = match &self.cues {
+            // If cues exist, seek to the nearest cue point.
+            Some(cues) if !cues.points.is_empty() => find_cue(cues, tb, ts)?,
+            _ => self.find_entry(id, ts)?,
+        };
 
-            // Cue points store timestamps in Matroska ticks while the timestamp being seeked to is
-            // in signed Track ticks. Convert to unsigned Matroska ticks for iterating the cue
-            // points. If the timestamp is negative, then this is an error because cue points only
-            // contain unsigned Matroska ticks.
-            let ts = SignedTrackTicks::from(ts)
-                .try_into_matroska_ticks(tb)
-                .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
-
-            for cue_point in &cues.points {
-                if cue_point.time > ts {
-                    break;
-                }
-                target_cue_point = Some(cue_point);
-            }
-
-            // Nothing can be read before the first cue point, so start there for an earlier time.
-            let target_cue_point = target_cue_point
-                .or(cues.points.first())
-                .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
-
-            log::debug!(
-                "found cue point: track_id={}, ts={}, seg_pos={}",
-                target_cue_point.positions.track.get(),
-                target_cue_point.time,
-                target_cue_point.positions.cluster_pos
-            );
-
-            cue_time = target_cue_point.time.get();
-            let positions = &target_cue_point.positions;
-            let (cluster_pos, cluster_rel_pos) = (positions.cluster_pos, positions.cluster_rel_pos);
-
-            self.enter_cluster(cluster_pos, cluster_rel_pos)?;
-        }
+        self.enter_cluster(entry.cluster_pos, entry.cluster_rel_pos)?;
 
         if mode == SeekMode::Coarse {
-            // Land on the cue point's cluster so decoding starts at a keyframe.
-            // The cue time is in Segment ticks, which are the track time base
-            // units in this demuxer, so it is already the actual ts.
-            let actual_ts = Timestamp::new(cue_time as i64);
-            return Ok(SeekedTo { track_id: id, required_ts: ts, actual_ts });
+            // Land on the entry so decoding starts at a keyframe.
+            return Ok(SeekedTo { track_id: id, required_ts: ts, actual_ts: entry.ts });
         }
 
         // Seek to exact block.
         self.seek_track_by_ts_forward(id, ts)
+    }
+
+    /// Find the last keyframe of a track at or before `ts` without cues. If there is none, use the
+    /// start of the first cluster.
+    fn find_entry(&mut self, id: u32, ts: Timestamp) -> Result<Entry> {
+        self.walk_clusters(id, ts)?;
+
+        for index in (0..self.walked.len()).rev() {
+            let cluster = self.walked[index];
+
+            if cluster.no_keyframe_of != Some(id)
+                && self.block_ts(id, cluster.timestamp, 0.into()).is_some_and(|start| start <= ts)
+                && let Some(entry) = self.find_keyframe(index, id, ts)?
+            {
+                return Ok(entry);
+            }
+        }
+
+        let first = self.walked.first().ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
+        let first_ts = self.block_ts(id, first.timestamp, 0.into()).unwrap_or(ts);
+
+        Ok(Entry { ts: first_ts, cluster_pos: first.pos, cluster_rel_pos: None })
+    }
+
+    /// Get the time of a block in the timebase of its track.
+    fn block_ts(&self, id: u32, cluster: SegmentTicks, rel_ts: SignedTrackTicks) -> Option<Timestamp> {
+        let track = self.track_states.get(&id)?;
+        calculate_block_pts(cluster, rel_ts, track).map(|pts| pts.into_ts())
+    }
+
+    /// Find clusters from the last known one on, until one starts after `ts` or there are no more.
+    ///
+    /// Every step moves on in the file, so this ends at the end of the file at the latest. Damage
+    /// ends it too, since playback can't go past it either.
+    fn walk_clusters(&mut self, id: u32, ts: Timestamp) -> Result<()> {
+        let is_past = |reader: &Self, timestamp| reader.block_ts(id, timestamp, 0.into()).is_none_or(|start| start > ts);
+
+        if self.walked.last().is_some_and(|last| is_past(self, last.timestamp)) {
+            return Ok(());
+        }
+
+        self.iter.pop_elements_upto(MkvElement::Segment)?;
+        let segment_pos = self.iter.parent().map_or(0, |segment| segment.data_pos());
+        self.iter.seek_to_child(self.walked.last().map_or(self.first_cluster, |last| last.pos))?;
+
+        while let Ok(Some(header)) = self.iter.next_header() {
+            if header.element_type() != MkvElement::Cluster {
+                continue;
+            }
+
+            let pos = header.pos() - segment_pos;
+            let has_end = header.end().is_some();
+            let mut timestamp = None;
+
+            self.iter.push_element()?;
+
+            // Read up to the timestamp. The end of a cluster of unknown size is only found by
+            // passing over all its elements.
+            let is_whole = loop {
+                match self.iter.next_header() {
+                    Ok(Some(child)) => {
+                        if child.element_type() == MkvElement::Timestamp && timestamp.is_none() {
+                            match self.iter.read_u64() {
+                                Ok(value) => timestamp = value.map(SegmentTicks::from),
+                                Err(_) => break false,
+                            }
+                        }
+                    }
+                    Ok(None) => break true,
+                    Err(_) => break false,
+                }
+
+                if timestamp.is_some_and(|timestamp| has_end || is_past(self, timestamp)) {
+                    break true;
+                }
+            };
+
+            self.iter.pop_element()?;
+
+            if let Some(timestamp) = timestamp {
+                // The walk starts with the last known cluster.
+                if self.walked.last().is_none_or(|last| last.pos < pos) {
+                    self.walked.push(WalkedCluster { pos, timestamp, no_keyframe_of: None });
+                }
+
+                if is_past(self, timestamp) {
+                    break;
+                }
+            }
+
+            if !is_whole {
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Find the last keyframe of a track at or before `ts` in a walked cluster.
+    fn find_keyframe(&mut self, index: usize, id: u32, ts: Timestamp) -> Result<Option<Entry>> {
+        let cluster = self.walked[index];
+        self.enter_cluster(cluster.pos, None)?;
+        let data_pos = self.iter.parent().map_or(0, |cluster| cluster.data_pos());
+
+        // Playback can start at any block of sound, whether it is marked or not.
+        let is_audio = self.tracks.iter().any(|track| {
+            track.id == id && matches!(track.codec_params, Some(CodecParameters::Audio(_)))
+        });
+
+        let mut entry = None;
+        let mut has_keyframe = false;
+
+        while let Ok(Some(child)) = self.iter.next_header() {
+            let rel_pos = child.pos() - data_pos;
+
+            let block = match child.element_type() {
+                MkvElement::SimpleBlock => {
+                    self.read_block_header().ok().filter(|block| is_audio || block.is_keyframe())
+                }
+                MkvElement::BlockGroup => match self.read_group_header() {
+                    Ok((block, is_keyframe)) => block.filter(|_| is_audio || is_keyframe),
+                    Err(_) => break,
+                },
+                _ => continue,
+            };
+
+            let Some(block) = block.filter(|block| block.track_num == id)
+            else {
+                continue;
+            };
+
+            has_keyframe = true;
+
+            match self.block_ts(id, cluster.timestamp, block.rel_ts) {
+                Some(block_ts) if block_ts <= ts => {
+                    entry = Some(Entry {
+                        ts: block_ts,
+                        cluster_pos: cluster.pos,
+                        cluster_rel_pos: Some(rel_pos),
+                    });
+                }
+                _ => break,
+            }
+        }
+
+        // The last cluster may still grow.
+        if !has_keyframe && index + 1 < self.walked.len() {
+            self.walked[index].no_keyframe_of = Some(id);
+        }
+
+        Ok(entry)
+    }
+
+    /// Read the header of the current block element.
+    fn read_block_header(&mut self) -> Result<BlockHeader> {
+        let mut buf = [0; BlockHeader::MAX_SIZE];
+        let len = self.iter.read_binary_start(&mut buf)?;
+        BlockHeader::read(BufReader::new(&buf[..len]))
+    }
+
+    /// Read the header of the block in the current block group, and whether it is a keyframe. It is
+    /// one if it refers to no other block.
+    fn read_group_header(&mut self) -> Result<(Option<BlockHeader>, bool)> {
+        let mut block = None;
+        let mut is_keyframe = true;
+
+        self.iter.push_element()?;
+
+        while let Some(child) = self.iter.next_header()? {
+            match child.element_type() {
+                MkvElement::Block => block = self.read_block_header().ok(),
+                MkvElement::ReferenceBlock => is_keyframe = false,
+                _ => (),
+            }
+        }
+
+        self.iter.pop_element()?;
+
+        Ok((block, is_keyframe))
     }
 
     fn next_element(&mut self) -> Result<bool> {
@@ -639,7 +813,8 @@ impl FormatReader for MkvReader<'_> {
     }
 
     fn seek(&mut self, mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
-        if self.tracks.is_empty() {
+        // Without a source that can seek there is no way back, not even after a failed seek.
+        if self.tracks.is_empty() || !self.iter.is_seekable() {
             return seek_error(SeekErrorKind::Unseekable);
         }
 
@@ -701,6 +876,39 @@ impl FormatReader for MkvReader<'_> {
     {
         self.iter.into_inner()
     }
+}
+
+/// Find the last cue point at or before `ts`.
+fn find_cue(cues: &CuesElement, tb: TimeBase, ts: Timestamp) -> Result<Entry> {
+    // Convert the timestamp being seeked to for iterating the cue points. If the timestamp is
+    // negative, then this is an error because cue points only contain unsigned ticks.
+    let ts = SignedTrackTicks::from(ts)
+        .try_into_matroska_ticks(tb)
+        .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+
+    // Nothing can be read before the first cue point, so start there for an earlier time.
+    let cue_point = cues
+        .points
+        .iter()
+        .take_while(|cue_point| cue_point.time <= ts)
+        .last()
+        .or(cues.points.first())
+        .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+
+    log::debug!(
+        "found cue point: track_id={}, ts={}, seg_pos={}",
+        cue_point.positions.track.get(),
+        cue_point.time,
+        cue_point.positions.cluster_pos
+    );
+
+    Ok(Entry {
+        // The cue time is in Segment ticks, which are the track time base units in this demuxer, so
+        // it is already the actual ts.
+        ts: Timestamp::new(cue_point.time.get() as i64),
+        cluster_pos: cue_point.positions.cluster_pos,
+        cluster_rel_pos: cue_point.positions.cluster_rel_pos,
+    })
 }
 
 impl Scoreable for MkvReader<'_> {

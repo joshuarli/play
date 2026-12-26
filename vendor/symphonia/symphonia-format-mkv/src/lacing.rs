@@ -83,8 +83,35 @@ pub(crate) struct Frame {
     pub(crate) data: Box<[u8]>,
 }
 
+/// The fields at the start of a block.
+pub(crate) struct BlockHeader {
+    /// The Matroska track number.
+    pub(crate) track_num: u32,
+    /// The time relative to the cluster.
+    pub(crate) rel_ts: SignedTrackTicks,
+    flags: u8,
+}
+
+impl BlockHeader {
+    /// The maximum size in bytes.
+    pub(crate) const MAX_SIZE: usize = 11;
+
+    pub(crate) fn read<R: ReadBytes>(mut reader: R) -> Result<Self> {
+        Ok(Self {
+            track_num: read_unsigned_vint(&mut reader)? as u32,
+            rel_ts: SignedTrackTicks::from((reader.read_be_u16()? as i16) as i64),
+            flags: reader.read_byte()?,
+        })
+    }
+
+    /// Returns `true` if a simple block is marked as a keyframe. Other blocks have no such mark.
+    pub(crate) fn is_keyframe(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+}
+
 /// Calculate the PTS of a block. This is the PTS of the first frame in the block.
-fn calculate_block_pts(
+pub(crate) fn calculate_block_pts(
     cluster_ts: SegmentTicks,
     block_rel_ts: SignedTrackTicks,
     track: &TrackState,
@@ -144,16 +171,14 @@ pub(crate) fn extract_frames(
     frames: &mut VecDeque<Frame>,
 ) -> Result<bool> {
     let mut reader = BufReader::new(block);
-    let track_num = read_unsigned_vint(&mut reader)? as u32;
-    let block_rel_ts = SignedTrackTicks::from((reader.read_be_u16()? as i16) as i64);
-    let flags = reader.read_byte()?;
+    let BlockHeader { track_num, rel_ts, flags } = BlockHeader::read(&mut reader)?;
     let lacing = parse_flags(flags)?;
 
     // Get the track associated with the block. It's an error if the track doesn't exist.
     let track =
         tracks.get(&track_num).ok_or(Error::DecodeError("mkv: unvalid track number for block"))?;
 
-    let mut pts = match calculate_block_pts(cluster_ts, block_rel_ts, track) {
+    let mut pts = match calculate_block_pts(cluster_ts, rel_ts, track) {
         Some(pts) => pts,
         _ => return Ok(false),
     };

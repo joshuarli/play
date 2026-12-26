@@ -2176,6 +2176,12 @@ mod tests {
         MediaSession::open(path).expect("fixture opens")
     }
 
+    /// The same file without its index. A block of four packets starts every 0.096 s.
+    fn late_packed_audio_no_index() -> MediaSession {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/late-packed-audio-no-index.mkv");
+        MediaSession::open(path).expect("fixture opens")
+    }
+
     /// The times of the next packets, in milliseconds.
     fn packet_times(session: &mut MediaSession, count: usize) -> Vec<i64> {
         (0..count).map(|_| session.read_packet().expect("a packet").pts_ticks.expect("a time")).collect()
@@ -2195,6 +2201,17 @@ mod tests {
         assert_eq!(packet_times(&mut session, 2), [40, 64]);
         session.seek_seconds(0.3).expect("seeks");
         assert_eq!(packet_times(&mut session, 2), [232, 256]);
+    }
+
+    #[test]
+    fn mkv_without_an_index_seeks_to_the_block_before_the_target() {
+        let mut session = late_packed_audio_no_index();
+        assert_eq!(packet_times(&mut session, 2), [40, 64]);
+        // Forward, back, before the start and past the end.
+        for (target, times) in [(0.45, [424, 448]), (0.2, [136, 160]), (0.0, [40, 64]), (9.0, [520, 544])] {
+            session.seek_seconds(target).expect("seeks");
+            assert_eq!(packet_times(&mut session, 2), times, "after a seek to {target} s");
+        }
     }
 
     /// The index of these files points at keyframes inside clusters, after some of the sound.

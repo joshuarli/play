@@ -1,6 +1,6 @@
 """Writes late-packed-audio.mkv: silent MP3, four packets to a block, from 0.040 s on.
 
-Usage: python3 late-packed-audio.py OUTPUT
+Usage: python3 late-packed-audio.py OUTPUT [--no-index]
 """
 import struct
 import sys
@@ -50,5 +50,6 @@ track = integer(0xD7, 1) + integer(0x73C5, 1) + integer(0x83, 2) + integer(0x23E
 tracks = element(0x1654AE6B, element(0xAE, track + text(0x86, "A_MPEG/L3") + audio))
 size = len(clusters[0])
 position = len(info + tracks + cues(starts, 0, size))
-body = info + tracks + cues(starts, position, size) + b"".join(clusters)
+index = b"" if "--no-index" in sys.argv else cues(starts, position, size)
+body = info + tracks + index + b"".join(clusters)
 Path(sys.argv[1]).write_bytes(header + element(0x18538067, body))
