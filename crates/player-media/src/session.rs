@@ -12,6 +12,7 @@ use player_core::input::classify_input;
 use player_core::local_file::{LocalFile, LocalFileError, SeekWhence};
 
 use crate::error::MediaError;
+use crate::picture;
 use crate::sys::*;
 
 #[cfg(feature = "test-oracle")]
@@ -566,19 +567,26 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
                 });
             }
             Some(CodecParameters::Video(params)) => {
+                let extradata = video_extradata(params);
+                // The stream itself knows its colours best, and the container the shape of the pixels.
+                let own = picture::stated(video_codec_name(params.codec).unwrap_or("unknown"), &extradata);
+                let color = own.or(params.color.into());
                 out.push(StreamInfo {
                     kind: StreamKind::Video,
                     codec_name: video_codec_name(params.codec).unwrap_or("unknown").to_string(),
                     level: params.level.and_then(|level| i32::try_from(level).ok()).unwrap_or(-99),
                     width: params.width.map_or(0, i32::from),
                     height: params.height.map_or(0, i32::from),
-                    color_range: 0,
-                    color_primaries: 2,
-                    color_trc: 2,
-                    color_space: 2,
-                    sample_aspect_ratio: params.sample_aspect_ratio.map_or((0, 0), |(num, den)| (num as i32, den as i32)),
+                    color_range: color.range.unwrap_or(0),
+                    color_primaries: color.primaries.unwrap_or(2),
+                    color_trc: color.transfer.unwrap_or(2),
+                    color_space: color.matrix.unwrap_or(2),
+                    sample_aspect_ratio: params.sample_aspect_ratio
+                        .and_then(|(num, den)| Some((i32::try_from(num).ok()?, i32::try_from(den).ok()?)))
+                        .or(own.pixel_aspect)
+                        .unwrap_or((0, 0)),
                     rotation: params.rotation.unwrap_or(0),
-                    extradata: video_extradata(params),
+                    extradata,
                     ..base
                 });
             }
@@ -899,6 +907,64 @@ fn avi_pilot_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer) -> Vec<StreamIn
     out
 }
 
+/// The first packet of each video. An AVI has the settings of most codecs only there.
+fn avi_first_pictures(path: &std::path::Path, streams: &[StreamInfo]) -> Vec<(usize, Vec<u8>)> {
+    use oxideav_core::Demuxer as _;
+    /// Sound that comes first in the file can have this many packets.
+    const MOST_PACKETS: usize = 256;
+    let mut wanted: Vec<usize> = streams.iter()
+        .filter(|stream| stream.kind == StreamKind::Video && matches!(stream.codec_name.as_str(), "h264" | "hevc" | "mpeg4"))
+        .map(|stream| stream.index)
+        .collect();
+    let mut out = Vec::new();
+    // The session has a demuxer of its own, which stays at the start.
+    let Some(mut demuxer) = (!wanted.is_empty()).then(|| avi_pilot_open(path)).flatten() else { return out };
+    for _ in 0..MOST_PACKETS {
+        let Ok(packet) = demuxer.next_packet() else { break };
+        let index = packet.stream_index as usize;
+        if let Some(at) = wanted.iter().position(|&stream| stream == index) && !packet.data.is_empty() {
+            wanted.swap_remove(at);
+            out.push((index, packet.data));
+        }
+        if wanted.is_empty() { break }
+    }
+    out
+}
+
+/// The streams of an AVI, with what the video itself says about its picture.
+fn avi_opened_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer, path: &std::path::Path) -> Vec<StreamInfo> {
+    let mut streams = avi_pilot_streams(demuxer);
+    let pictures = avi_first_pictures(path, &streams);
+    for stream in streams.iter_mut().filter(|stream| stream.kind == StreamKind::Video) {
+        let first = pictures.iter().find(|(index, _)| *index == stream.index);
+        let own = picture::stated(&stream.codec_name, &stream.extradata)
+            .or(first.map_or_else(Default::default, |(_, data)| picture::stated(&stream.codec_name, data)));
+        stream.color_range = own.range.unwrap_or(0);
+        stream.color_primaries = own.primaries.unwrap_or(2);
+        stream.color_trc = own.transfer.unwrap_or(2);
+        stream.color_space = own.matrix.unwrap_or(2);
+        stream.sample_aspect_ratio = avi_pixel_aspect(demuxer, stream).or(own.pixel_aspect).unwrap_or((0, 0));
+    }
+    streams
+}
+
+/// From the shape of the whole picture, which the header of an AVI can have.
+fn avi_pixel_aspect(demuxer: &oxideav_avi::demuxer::AviDemuxer, stream: &StreamInfo) -> Option<(i32, i32)> {
+    let index = u32::try_from(stream.index).ok()?;
+    let (across, down) = demuxer.vprp_frame_aspect_ratio(index)?;
+    let width = demuxer.vprp_frame_width_in_pixels(index)?;
+    let height = demuxer.vprp_frame_height_in_lines(index)?;
+    let (num, den) = (u64::from(across) * u64::from(height), u64::from(down) * u64::from(width));
+    let (mut gcd, mut rest) = (num, den);
+    while rest != 0 {
+        (gcd, rest) = (rest, gcd % rest);
+    }
+    if num == 0 || den == 0 {
+        return None;
+    }
+    Some((i32::try_from(num / gcd).ok()?, i32::try_from(den / gcd).ok()?))
+}
+
 impl MediaSession {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MediaError> {
         Self::open_inner(path.as_ref(), true)
@@ -950,7 +1016,8 @@ impl MediaSession {
         if pilot_enabled && let Some(avi) = avi_pilot_open(&local) {
             use oxideav_core::Demuxer as _;
             let time_bases = avi.streams().iter().map(avi_time_base).collect();
-            let is_known = !avi_pilot_streams(&avi).is_empty();
+            let opened = avi_opened_streams(&avi, &local);
+            let is_known = !opened.is_empty();
             let session = Self {
                 context: ptr::null_mut(),
                 io_context: ptr::null_mut(),
@@ -958,7 +1025,7 @@ impl MediaSession {
                 time_bases,
                 start_seconds: 0.0,
                 left_out: Vec::new(),
-                opened: Vec::new(),
+                opened,
                 part: None,
                 symphonia: None,
                 symphonia_path: None,
@@ -1128,8 +1195,8 @@ impl MediaSession {
     }
 
     pub fn streams(&self) -> Vec<StreamInfo> {
-        if let Some(demuxer) = &self.avi {
-            return avi_pilot_streams(&demuxer.borrow());
+        if self.avi.is_some() {
+            return self.opened.clone();
         }
         if let Some(reader) = &self.symphonia {
             let mut reader = reader.borrow_mut();

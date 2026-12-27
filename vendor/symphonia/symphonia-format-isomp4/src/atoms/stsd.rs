@@ -27,14 +27,16 @@ use symphonia_core::codecs::subtitle::well_known::CODEC_ID_MOV_TEXT;
 use symphonia_core::codecs::video::well_known::{
     CODEC_ID_AV1, CODEC_ID_MJPEG, CODEC_ID_VP8, CODEC_ID_VP9,
 };
-use symphonia_core::codecs::video::{VideoCodecId, VideoCodecParameters, VideoExtraData};
+use symphonia_core::codecs::video::{
+    VideoCodecId, VideoCodecParameters, VideoColor, VideoExtraData,
+};
 use symphonia_core::codecs::{CodecParameters, CodecProfile};
 use symphonia_core::errors::Error;
 
 use crate::atoms::{
     AlacAtom, Atom, AtomError, AtomHeader, AtomIterator, AtomType, Av1CAtom, AvcCAtom, ChanAtom, ChnlAtom,
-    Dac3Atom,
-    Dec3Atom, DoviAtom, EndaAtom, EsdsAtom, FlacAtom, HvcCAtom, OpusAtom, PcmCAtom, ReadAtom, Result,
+    ColrAtom, Dac3Atom, Dec3Atom, DoviAtom, EndaAtom, EsdsAtom, FlacAtom, HvcCAtom, OpusAtom,
+    PaspAtom, PcmCAtom, ReadAtom, Result, VpcCAtom,
     WaveAtom, decode_error, unsupported_error,
 };
 use crate::fp::FpU16;
@@ -554,6 +556,8 @@ pub struct VisualSampleEntry {
     pub profile: Option<CodecProfile>,
     pub level: Option<u32>,
     pub extra_data: Vec<VideoExtraData>,
+    pub pixel_aspect_ratio: Option<(u32, u32)>,
+    pub color: VideoColor,
 }
 
 impl VisualSampleEntry {
@@ -563,6 +567,8 @@ impl VisualSampleEntry {
             height: Some(self.height),
             codec: self.codec_id,
             extra_data: self.extra_data.clone(),
+            sample_aspect_ratio: self.pixel_aspect_ratio,
+            color: self.color,
             ..Default::default()
         };
 
@@ -655,6 +661,22 @@ impl Atom for VisualSampleEntry {
                 AtomType::DolbyVisionConfiguration => {
                     let atom = it.read_atom::<DoviAtom>()?;
                     atom.fill_video_sample_entry(&mut entry);
+                }
+                AtomType::ColorInformation => {
+                    // One that is cut short states nothing.
+                    if let Ok(atom) = it.read_atom::<ColrAtom>() {
+                        atom.fill_video_sample_entry(&mut entry);
+                    }
+                }
+                AtomType::VpConfiguration => {
+                    if let Ok(atom) = it.read_atom::<VpcCAtom>() {
+                        atom.fill_video_sample_entry(&mut entry);
+                    }
+                }
+                AtomType::PixelAspectRatio => {
+                    if let Ok(atom) = it.read_atom::<PaspAtom>() {
+                        atom.fill_video_sample_entry(&mut entry);
+                    }
                 }
                 _ => {
                     debug!("unknown visual sample entry sub-atom: {:?}.", entry_header.atom_type());
@@ -804,34 +826,5 @@ pub struct ClapAtom {
 impl Atom for ClapAtom {
     fn read<R: ReadAtom>(reader: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         Ok(ClapAtom { h_spacing: reader.read_u32()?, v_spacing: reader.read_u32()? })
-    }
-}
-
-/// Pixel aspect ratio atom.
-#[allow(dead_code)]
-#[derive(Debug)]
-pub struct PaspAtom {
-    clean_aperture_width_n: u32,
-    clean_aperture_width_d: u32,
-    clean_aperture_height_n: u32,
-    clean_aperture_height_d: u32,
-    horiz_off_n: u32,
-    horiz_off_d: u32,
-    vert_off_n: u32,
-    vert_off_d: u32,
-}
-
-impl Atom for PaspAtom {
-    fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
-        Ok(PaspAtom {
-            clean_aperture_width_n: it.read_u32()?,
-            clean_aperture_width_d: it.read_u32()?,
-            clean_aperture_height_n: it.read_u32()?,
-            clean_aperture_height_d: it.read_u32()?,
-            horiz_off_n: it.read_u32()?,
-            horiz_off_d: it.read_u32()?,
-            vert_off_n: it.read_u32()?,
-            vert_off_d: it.read_u32()?,
-        })
     }
 }

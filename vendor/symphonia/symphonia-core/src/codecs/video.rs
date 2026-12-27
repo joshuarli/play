@@ -78,6 +78,19 @@ pub struct VideoExtraData {
     pub data: Box<[u8]>,
 }
 
+/// What the container says about the colours of a video. The numbers are those of ITU-T H.273.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VideoColor {
+    /// Whether the samples use all values, and not only the range for television.
+    pub full_range: Option<bool>,
+    /// Colour primaries.
+    pub primaries: Option<u8>,
+    /// Transfer characteristics.
+    pub transfer: Option<u8>,
+    /// Matrix coefficients.
+    pub matrix: Option<u8>,
+}
+
 /// Codec parameters for video codecs.
 #[derive(Clone, Debug, Default)]
 pub struct VideoCodecParameters {
@@ -97,6 +110,8 @@ pub struct VideoCodecParameters {
     pub sample_aspect_ratio: Option<(u32, u32)>,
     /// Display rotation in clockwise degrees normalized to 0..360, if signalled.
     pub rotation: Option<i32>,
+    /// The colours, if the container signals them.
+    pub color: VideoColor,
 }
 
 impl VideoCodecParameters {

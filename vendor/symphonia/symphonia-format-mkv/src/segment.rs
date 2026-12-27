@@ -10,7 +10,7 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use symphonia_core::codecs::video::VideoExtraData;
+use symphonia_core::codecs::video::{VideoColor, VideoExtraData};
 use symphonia_core::codecs::video::well_known::extra_data::{
     VIDEO_EXTRA_DATA_ID_DOLBY_VISION_CONFIG, VIDEO_EXTRA_DATA_ID_DOLBY_VISION_EL_HEVC,
 };
@@ -636,6 +636,12 @@ impl EbmlElement<MkvSchema> for AudioElement {
 pub(crate) struct VideoElement {
     pub(crate) pixel_width: NonZeroU64,
     pub(crate) pixel_height: NonZeroU64,
+    /// The size to show the picture at. Only the ratio counts.
+    pub(crate) display_width: Option<u64>,
+    pub(crate) display_height: Option<u64>,
+    pub(crate) color: VideoColor,
+    /// Clockwise degrees to turn the picture by.
+    pub(crate) rotation: Option<i32>,
 }
 
 impl EbmlElement<MkvSchema> for VideoElement {
@@ -644,6 +650,11 @@ impl EbmlElement<MkvSchema> for VideoElement {
     fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, hdr: &MkvEbmlElementHeader) -> Result<Self> {
         let mut pixel_width = None;
         let mut pixel_height = None;
+        let mut display_width = None;
+        let mut display_height = None;
+        let mut is_known_unit = true;
+        let mut color = VideoColor::default();
+        let mut rotation = None;
 
         while let Some(child) = it.next_header()? {
             match child.element_type() {
@@ -661,6 +672,17 @@ impl EbmlElement<MkvSchema> for VideoElement {
 
                     pixel_height = Some(val);
                 }
+                // From here on, an element that can't be read states nothing.
+                MkvElement::DisplayWidth => display_width = it.read_u64().unwrap_or(None),
+                MkvElement::DisplayHeight => display_height = it.read_u64().unwrap_or(None),
+                // Pixels, centimetres, inches or the ratio itself. 4 is unknown.
+                MkvElement::DisplayUnit => {
+                    is_known_unit = it.read_u64().unwrap_or(None).unwrap_or(0) < 4;
+                }
+                MkvElement::Colour => color = it.read_master_element::<ColourElement>()?.color,
+                MkvElement::Projection => {
+                    rotation = it.read_master_element::<ProjectionElement>()?.rotation;
+                }
                 other => {
                     // Unexpected child element.
                     log::debug!("ignored {:?} child {:?}", hdr.element_type(), other);
@@ -672,7 +694,70 @@ impl EbmlElement<MkvSchema> for VideoElement {
             pixel_width: pixel_width.ok_or(EbmlError::ElementError("mkv: missing video width"))?,
             pixel_height: pixel_height
                 .ok_or(EbmlError::ElementError("mkv: missing video height"))?,
+            display_width: display_width.filter(|_| is_known_unit),
+            display_height: display_height.filter(|_| is_known_unit),
+            color,
+            rotation,
         })
+    }
+}
+
+#[derive(Debug)]
+struct ColourElement {
+    color: VideoColor,
+}
+
+impl EbmlElement<MkvSchema> for ColourElement {
+    const TYPE: MkvElement = MkvElement::Colour;
+
+    fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, _hdr: &MkvEbmlElementHeader) -> Result<Self> {
+        let mut color = VideoColor::default();
+
+        while let Ok(Some(child)) = it.next_header() {
+            let number = |value: Option<u64>| value.and_then(|value| u8::try_from(value).ok());
+            match child.element_type() {
+                MkvElement::MatrixCoefficients => color.matrix = number(it.read_u64().unwrap_or(None)),
+                MkvElement::Primaries => color.primaries = number(it.read_u64().unwrap_or(None)),
+                MkvElement::TransferCharacteristics => color.transfer = number(it.read_u64().unwrap_or(None)),
+                MkvElement::Range => {
+                    // 0 is unknown, and 3 leaves it to the other numbers.
+                    color.full_range = match it.read_u64().unwrap_or(None) {
+                        Some(1) => Some(false),
+                        Some(2) => Some(true),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Self { color })
+    }
+}
+
+#[derive(Debug)]
+struct ProjectionElement {
+    rotation: Option<i32>,
+}
+
+impl EbmlElement<MkvSchema> for ProjectionElement {
+    const TYPE: MkvElement = MkvElement::Projection;
+
+    fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, _hdr: &MkvEbmlElementHeader) -> Result<Self> {
+        let mut is_flat = true;
+        let mut roll = 0.0;
+
+        while let Ok(Some(child)) = it.next_header() {
+            match child.element_type() {
+                MkvElement::ProjectionType => is_flat = it.read_u64().unwrap_or(None).unwrap_or(0) == 0,
+                MkvElement::ProjectionPoseRoll => roll = it.read_f64().unwrap_or(None).unwrap_or(0.0),
+                _ => {}
+            }
+        }
+
+        // Writers count a roll counterclockwise. Only quarter turns can be shown.
+        let degrees = (-roll).round().rem_euclid(360.0) as i32;
+        Ok(Self { rotation: (is_flat && degrees != 0 && degrees % 90 == 0).then_some(degrees) })
     }
 }
 

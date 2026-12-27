@@ -1615,6 +1615,10 @@ impl VideoSession {
             let mut packet = Packet::new(0, time_base, data.to_vec());
             packet.pts = pts_ticks;
             packet.dts = pts_ticks;
+            // A keyframe says its colours, and nothing before it does.
+            let own = crate::picture::stated("vp9", data);
+            self.native_colorspace = own.matrix.unwrap_or(self.native_colorspace);
+            self.native_color_range = own.range.unwrap_or(self.native_color_range);
             let Decoder::Vp9(state) = &mut self.decoder else {
                 return Err("vp9 session missing decoder".to_string());
             };
@@ -2385,6 +2389,58 @@ mod tests {
                 PumpResult::NeedMore => (),
                 PumpResult::Ended => panic!("no decoded frame"),
             }
+        }
+    }
+
+    /// The colours are the range, the matrix, the primaries and the transfer.
+    #[test]
+    fn pictures_have_the_colours_and_the_shape_that_the_file_says() {
+        const HD_FULL: [c_int; 4] = [AVCOL_RANGE_JPEG, AVCOL_SPC_BT709, 1, 1];
+        const HDR: [c_int; 4] = [AVCOL_RANGE_MPEG, AVCOL_SPC_BT2020_NCL, 9, 16];
+        const UNKNOWN: [c_int; 4] = [AVCOL_RANGE_UNSPECIFIED, AVCOL_SPC_UNSPECIFIED, 2, 2];
+        // The colours of the MP4, and two atoms of the same length that are cut short.
+        const COLR: &[u8] = b"\0\0\0\x13colrnclx\0\x01\0\x01\0\x01\x80";
+        const CUT_COLR: &[u8] = b"\0\0\0\x0acolrnc\0\0\0\x09pasp\0";
+        // The file, what to put in place of what (`none` is a name that no reader knows), the colours, the shape
+        // of a pixel, and the rotation.
+        type Case = (&'static str, &'static [u8], &'static [u8], [c_int; 4], (i32, i32), u16);
+        let cases: [Case; 12] = [
+            ("picture-h264.avi", b"", b"", HD_FULL, (4, 3), 0),
+            ("picture-h264.avi", b"vprp", b"none", HD_FULL, (4, 3), 0),
+            ("picture-hevc.mp4", b"", b"", HDR, (4, 3), 0),
+            ("picture-hevc.mp4", b"colr", b"none", HDR, (4, 3), 0),
+            ("picture-mpeg4.mp4", b"", b"", HD_FULL, (4, 3), 0),
+            ("picture-mpeg4.mp4", b"colr", b"none", UNKNOWN, (4, 3), 0),
+            ("picture-mpeg4.mp4", COLR, CUT_COLR, UNKNOWN, (4, 3), 0),
+            ("picture-mpeg4.mkv", b"", b"", HD_FULL, (4, 3), 270),
+            // A matrix of nine bytes, which takes in the primaries and the range.
+            ("picture-mpeg4.mkv", b"\x55\xb1\x81", b"\x55\xb1\x89", [0, 2, 2, 1], (4, 3), 270),
+            ("picture-mpeg4.avi", b"", b"", UNKNOWN, (4, 3), 0),
+            ("picture-mpeg4.avi", b"vprp", b"none", UNKNOWN, (4, 3), 0),
+            ("picture-vp9.webm", b"", b"", [AVCOL_RANGE_JPEG, AVCOL_SPC_BT2020_NCL, 2, 2], (4, 3), 0),
+        ];
+        for (at, (name, old, new, colors, shape, rotation)) in cases.into_iter().enumerate() {
+            let mut bytes = std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).expect("a fixture");
+            if !old.is_empty() {
+                let found = bytes.windows(old.len()).position(|part| part == old).expect("the old bytes");
+                bytes[found..found + old.len()].copy_from_slice(new);
+            }
+            let path = std::env::temp_dir().join(format!("picture-{}-{at}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).expect("a file");
+            let path = path.to_str().expect("a path");
+
+            let streams = MediaSession::open(path).expect("opens").streams();
+            let stream = streams.iter().find(|stream| stream.kind == StreamKind::Video).expect("a video stream");
+            let stated = [stream.color_range, stream.color_space, stream.color_primaries, stream.color_trc];
+            assert_eq!(stated, colors, "case {at}, {name}");
+            assert_eq!(stream.sample_aspect_ratio, shape, "case {at}, {name}");
+
+            let mut decoder = VideoSession::open(path, stream.index, HwRequest::None).expect("a decoder");
+            let frame = decoder.drain_all().expect("decodes").into_iter().next().expect("a picture");
+            assert_eq!([frame.color_range(), frame.color_space()], colors[..2], "case {at}, {name}");
+            let pixel_aspect = f64::from(shape.0) / f64::from(shape.1);
+            assert_eq!(frame.geometry(), VideoGeometry { pixel_aspect, rotation }, "case {at}, {name}");
+            let _ = std::fs::remove_file(path);
         }
     }
 
