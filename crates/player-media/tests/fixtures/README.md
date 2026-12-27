@@ -191,6 +191,14 @@ for kind in 3:2.1:16000 4:quad:16000 6:5.1:44100; do
 done
 ```
 
+The `32-bits-*.flac` files are loud, with opposite signs on the two sides, so that the difference between them needs 33 bits:
+
+```sh
+for side in left right mid; do
+  ffmpeg -f lavfi -i "aevalsrc=0.95*sin(2*PI*440*t)|-0.93*sin(2*PI*440*t):s=8000:d=0.05" -c:a flac -strict experimental -ch_mode ${side}_side -metadata_header_padding 0 -fflags +bitexact -flags +bitexact 32-bits-$side.flac
+done
+```
+
 The `picture-*` files have pixels of 4:3, and most state colours. `picture-mpeg4.mkv` is turned by 90 degrees too. The encoder of `picture-mpeg4.*` leaves the colours to the container:
 
 ```sh

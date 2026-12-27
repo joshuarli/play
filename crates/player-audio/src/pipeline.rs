@@ -304,6 +304,20 @@ mod tests {
     }
 
     #[test]
+    fn stereo_flac_with_32_bits_is_exact() {
+        for side in ["left", "right", "mid"] {
+            let path = format!("{}/../player-media/tests/fixtures/32-bits-{side}.flac", env!("CARGO_MANIFEST_DIR"));
+            let pcm = open(&path, 8000).drain_all().expect("drains");
+            assert_eq!(pcm.len(), 800, "{side}");
+            for (at, sample) in pcm.iter().enumerate() {
+                let tone = (std::f64::consts::TAU * 440.0 * (at / 2) as f64 / 8000.0).sin();
+                let expected = tone * [0.95, -0.93][at % 2];
+                assert!((f64::from(*sample) - expected).abs() < 1e-6, "{side}, sample {at}: {sample}, not {expected}");
+            }
+        }
+    }
+
+    #[test]
     fn raw_samples_are_read_as_the_file_says() {
         // Each has 440 Hz at half of full scale.
         for (file, rate) in [

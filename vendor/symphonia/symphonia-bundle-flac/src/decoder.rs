@@ -87,6 +87,8 @@ pub struct FlacDecoder {
     is_validating: bool,
     validator: Validator,
     buf: AudioBuffer<i32>,
+    /// The side channel of a frame with 32 bits per sample, which has 33.
+    wide_side: Vec<i64>,
 }
 
 impl FlacDecoder {
@@ -132,6 +134,7 @@ impl FlacDecoder {
             is_validating: options.verify,
             validator: Default::default(),
             buf,
+            wide_side: Vec::new(),
         })
     }
 
@@ -189,6 +192,14 @@ impl FlacDecoder {
                                 .ok_or(Error::DecodeError("flac: unexpected channel assignment"))?,
                         )?;
                     }
+                }
+                assignment if bits_per_sample == 32 => {
+                    let (first, second) = self
+                        .buf
+                        .plane_pair_mut(0, 1)
+                        .ok_or(Error::DecodeError("flac: unexpected channel assignment"))?;
+
+                    read_wide_pair(&mut bs, assignment, first, second, &mut self.wide_side)?;
                 }
                 // For Left/Side, Mid/Side, and Right/Side channel configurations, the Side
                 // (Difference) channel requires an extra bit per sample.
@@ -338,7 +349,8 @@ enum SubFrameType {
     Linear(u32),
 }
 
-fn read_subframe<B: ReadBitsLtr>(bs: &mut B, frame_bps: u32, buf: &mut [i32]) -> Result<()> {
+/// Reads the kind of a sub-frame, and the number of bits per sample that it dropped.
+fn read_subframe_header<B: ReadBitsLtr>(bs: &mut B, frame_bps: u32) -> Result<(SubFrameType, u32)> {
     // First sub-frame bit must always 0.
     if bs.read_bool()? {
         return decode_error("flac: subframe padding is not 0");
@@ -374,6 +386,12 @@ fn read_subframe<B: ReadBitsLtr>(bs: &mut B, frame_bps: u32, buf: &mut [i32]) ->
         );
     }
 
+    Ok((subframe_type, dropped_bps))
+}
+
+fn read_subframe<B: ReadBitsLtr>(bs: &mut B, frame_bps: u32, buf: &mut [i32]) -> Result<()> {
+    let (subframe_type, dropped_bps) = read_subframe_header(bs, frame_bps)?;
+
     // The bits per sample stated in the frame header is for the decoded audio sub-block samples.
     // However, it is likely that the lower order bits of all the samples are simply 0. Therefore,
     // the encoder will truncate `dropped_bps` of lower order bits for every sample in a sub-block.
@@ -397,6 +415,108 @@ fn read_subframe<B: ReadBitsLtr>(bs: &mut B, frame_bps: u32, buf: &mut [i32]) ->
     samples_shl(dropped_bps, buf);
 
     Ok(())
+}
+
+/// Reads two channels with 32 bits per sample, of which one is given as a difference with 33.
+fn read_wide_pair<B: ReadBitsLtr>(
+    bs: &mut B,
+    assignment: ChannelAssignment,
+    first: &mut [i32],
+    second: &mut [i32],
+    side: &mut Vec<i64>,
+) -> Result<()> {
+    if let ChannelAssignment::RightSide = assignment {
+        read_wide_subframe(bs, first, side)?;
+        read_subframe(bs, 32, second)?;
+    }
+    else {
+        read_subframe(bs, 32, first)?;
+        read_wide_subframe(bs, second, side)?;
+    }
+
+    for ((first, second), &side) in first.iter_mut().zip(second).zip(side.iter()) {
+        match assignment {
+            ChannelAssignment::LeftSide => *second = (i64::from(*first) - side) as i32,
+            ChannelAssignment::RightSide => *first = (i64::from(*second) + side) as i32,
+            _ => {
+                let mid = (i64::from(*first) << 1) | (side & 1);
+                *first = ((mid + side) >> 1) as i32;
+                *second = ((mid - side) >> 1) as i32;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads a sub-frame with 33 bits per sample. Its residual has at most 32 and is kept in `residual`.
+fn read_wide_subframe<B: ReadBitsLtr>(
+    bs: &mut B,
+    residual: &mut [i32],
+    out: &mut Vec<i64>,
+) -> Result<()> {
+    let (subframe_type, dropped_bps) = read_subframe_header(bs, 33)?;
+    let bps = 33 - dropped_bps;
+
+    // The number of samples that are given as they are.
+    let given = match subframe_type {
+        SubFrameType::Constant => 1,
+        SubFrameType::Verbatim => residual.len(),
+        SubFrameType::FixedLinear(order) | SubFrameType::Linear(order) => order as usize,
+    };
+
+    if given > residual.len() {
+        return decode_error("flac: predictor order is greater than the block size");
+    }
+
+    out.clear();
+
+    for _ in 0..given {
+        out.push(if bps > 0 { bs.read_bits_leq64_signed(bps)? } else { 0 });
+    }
+
+    match subframe_type {
+        SubFrameType::Constant => out.resize(residual.len(), out[0]),
+        SubFrameType::Verbatim => (),
+        SubFrameType::FixedLinear(order) => {
+            decode_residual(bs, order, residual)?;
+
+            let coeffs: &[i64] = match order {
+                0 => &[],
+                1 => &[1],
+                2 => &[-1, 2],
+                3 => &[1, -3, 3],
+                _ => &[-1, 4, -6, 4],
+            };
+
+            predict_wide(coeffs, 0, residual, out);
+        }
+        SubFrameType::Linear(order) => {
+            let (coeffs, shift) = read_qlp_coeffs(bs, order)?;
+
+            decode_residual(bs, order, residual)?;
+
+            predict_wide(&coeffs.map(i64::from)[32 - given..], shift, residual, out);
+        }
+    }
+
+    // Samples of a valid stream have 33 bits. Those of a damaged one must not overflow later.
+    for sample in out.iter_mut() {
+        *sample = ((*sample << dropped_bps) << 31) >> 31;
+    }
+
+    Ok(())
+}
+
+/// Appends a sample to `out` for each residual that it has none for yet. The coefficients are in reverse order.
+fn predict_wide(coeffs: &[i64], shift: u32, residual: &[i32], out: &mut Vec<i64>) {
+    for &residual in &residual[coeffs.len()..] {
+        let last = &out[out.len() - coeffs.len()..];
+        let predicted = coeffs.iter().zip(last).map(|(c, sample)| c * sample).sum::<i64>() >> shift;
+
+        // As above, a damaged stream must not make the samples grow.
+        out.push(((predicted + i64::from(residual)) << 31) >> 31);
+    }
 }
 
 #[inline(always)]
@@ -463,6 +583,36 @@ fn decode_linear<B: ReadBitsLtr>(bs: &mut B, bps: u32, order: u32, buf: &mut [i3
     // The first `order` samples are encoded verbatim to warm-up the LPC decoder.
     decode_verbatim(bs, bps, &mut buf[0..order as usize])?;
 
+    let (qlp_coeffs, qlp_coeff_shift) = read_qlp_coeffs(bs, order)?;
+
+    decode_residual(bs, order, buf)?;
+
+    // Helper function to dispatch to a predictor with a maximum order of N.
+    #[inline(always)]
+    fn lpc<const N: usize>(order: u32, coeffs: &[i32; 32], coeff_shift: u32, buf: &mut [i32]) {
+        let coeffs_n = (&coeffs[32 - N..32]).try_into().expect("slice has exactly N elements");
+        lpc_predict::<N>(order as usize, coeffs_n, coeff_shift, buf);
+    }
+
+    // Pick the best length linear predictor to use based on the order. Most FLAC streams use
+    // the subset format and have an order <= 12. Therefore, for orders <= 12, dispatch to
+    // predictors that roughly match the order. If a predictor is too long for a given order,
+    // then there will be wasted computations. On the other hand, it is not worth the code bloat
+    // to specialize for every order <= 12.
+    match order {
+        0..=4 => lpc::<4>(order, &qlp_coeffs, qlp_coeff_shift, buf),
+        5..=6 => lpc::<6>(order, &qlp_coeffs, qlp_coeff_shift, buf),
+        7..=8 => lpc::<8>(order, &qlp_coeffs, qlp_coeff_shift, buf),
+        9..=10 => lpc::<10>(order, &qlp_coeffs, qlp_coeff_shift, buf),
+        11..=12 => lpc::<12>(order, &qlp_coeffs, qlp_coeff_shift, buf),
+        _ => lpc::<32>(order, &qlp_coeffs, qlp_coeff_shift, buf),
+    };
+
+    Ok(())
+}
+
+/// Reads the coefficients of a linear predictor, which are in reverse order at the end, and their shift.
+fn read_qlp_coeffs<B: ReadBitsLtr>(bs: &mut B, order: u32) -> Result<([i32; 32], u32)> {
     // Quantized linear predictor (QLP) coefficients precision in bits (1-16).
     let qlp_precision = bs.read_bits_leq32(4)? + 1;
 
@@ -473,41 +623,17 @@ fn decode_linear<B: ReadBitsLtr>(bs: &mut B, bps: u32, order: u32, buf: &mut [i3
     // QLP coefficients bit shift [-16, 15].
     let qlp_coeff_shift = sign_extend_leq32_to_i32(bs.read_bits_leq32(5)?, 5);
 
-    if qlp_coeff_shift >= 0 {
-        let mut qlp_coeffs = [0i32; 32];
-
-        for c in qlp_coeffs.iter_mut().rev().take(order as usize) {
-            *c = sign_extend_leq32_to_i32(bs.read_bits_leq32(qlp_precision)?, qlp_precision);
-        }
-
-        decode_residual(bs, order, buf)?;
-
-        // Helper function to dispatch to a predictor with a maximum order of N.
-        #[inline(always)]
-        fn lpc<const N: usize>(order: u32, coeffs: &[i32; 32], coeff_shift: i32, buf: &mut [i32]) {
-            let coeffs_n = (&coeffs[32 - N..32]).try_into().expect("slice has exactly N elements");
-            lpc_predict::<N>(order as usize, coeffs_n, coeff_shift as u32, buf);
-        }
-
-        // Pick the best length linear predictor to use based on the order. Most FLAC streams use
-        // the subset format and have an order <= 12. Therefore, for orders <= 12, dispatch to
-        // predictors that roughly match the order. If a predictor is too long for a given order,
-        // then there will be wasted computations. On the other hand, it is not worth the code bloat
-        // to specialize for every order <= 12.
-        match order {
-            0..=4 => lpc::<4>(order, &qlp_coeffs, qlp_coeff_shift, buf),
-            5..=6 => lpc::<6>(order, &qlp_coeffs, qlp_coeff_shift, buf),
-            7..=8 => lpc::<8>(order, &qlp_coeffs, qlp_coeff_shift, buf),
-            9..=10 => lpc::<10>(order, &qlp_coeffs, qlp_coeff_shift, buf),
-            11..=12 => lpc::<12>(order, &qlp_coeffs, qlp_coeff_shift, buf),
-            _ => lpc::<32>(order, &qlp_coeffs, qlp_coeff_shift, buf),
-        };
-    }
-    else {
+    if qlp_coeff_shift < 0 {
         return unsupported_error("flac: lpc shifts less than 0 are not supported");
     }
 
-    Ok(())
+    let mut qlp_coeffs = [0i32; 32];
+
+    for c in qlp_coeffs.iter_mut().rev().take(order as usize) {
+        *c = sign_extend_leq32_to_i32(bs.read_bits_leq32(qlp_precision)?, qlp_precision);
+    }
+
+    Ok((qlp_coeffs, qlp_coeff_shift as u32))
 }
 
 fn decode_residual<B: ReadBitsLtr>(
@@ -731,7 +857,7 @@ fn lpc_predict<const N: usize>(order: usize, coeffs: &[i32; N], coeff_shift: u32
             .map(|(&c, &sample)| c as i64 * sample as i64)
             .sum::<i64>();
 
-        buf[i] += (predicted >> coeff_shift) as i32;
+        buf[i] = buf[i].wrapping_add((predicted >> coeff_shift) as i32);
     }
 
     // If the pre-fill operation filled the entire sample buffer, return immediately.
@@ -747,6 +873,6 @@ fn lpc_predict<const N: usize>(order: usize, coeffs: &[i32; N], coeff_shift: u32
             .map(|(&c, &s)| i64::from(c) * i64::from(s))
             .sum::<i64>();
 
-        buf[i] += (predicted >> coeff_shift) as i32;
+        buf[i] = buf[i].wrapping_add((predicted >> coeff_shift) as i32);
     }
 }
