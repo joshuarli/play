@@ -7,7 +7,7 @@
 
 use crate::atoms::{
     Atom, AtomHeader, AtomIterator, AtomType, EdtsAtom, MdiaAtom, ReadAtom, Result, TkhdAtom,
-    decode_error,
+    TrefAtom, decode_error,
 };
 
 /// Track atom.
@@ -20,6 +20,8 @@ pub struct TrakAtom {
     pub edts: Option<EdtsAtom>,
     /// Media atom.
     pub mdia: MdiaAtom,
+    /// Optional, track reference atom.
+    pub tref: Option<TrefAtom>,
 }
 
 impl Atom for TrakAtom {
@@ -27,6 +29,7 @@ impl Atom for TrakAtom {
         let mut tkhd = None;
         let mut edts = None;
         let mut mdia = None;
+        let mut tref = None;
 
         while let Some(header) = it.next_header()? {
             match header.atom_type {
@@ -38,6 +41,10 @@ impl Atom for TrakAtom {
                 }
                 AtomType::Media => {
                     mdia = Some(it.read_atom::<MdiaAtom>()?);
+                }
+                AtomType::TrackReference => {
+                    // The track can be played without it.
+                    tref = it.read_atom::<TrefAtom>().ok();
                 }
                 _ => (),
             }
@@ -53,6 +60,6 @@ impl Atom for TrakAtom {
             return decode_error("isomp4 (trak): missing mdia atom");
         };
 
-        Ok(TrakAtom { tkhd, edts, mdia })
+        Ok(TrakAtom { tkhd, edts, mdia, tref })
     }
 }

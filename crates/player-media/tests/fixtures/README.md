@@ -250,3 +250,9 @@ ffmpeg -fflags +bitexact "${small[@]}" -c:v libx264 -x264-params info=0:chromalo
 ffmpeg -fflags +bitexact "${small[@]}" -c:v libx265 -tag:v hvc1 -x265-params info=0:chromaloc=2 chroma-hevc.mp4
 ffmpeg -fflags +bitexact "${small[@]}" -c:v libsvtav1 -svtav1-params chroma-sample-position=topleft chroma-av1.mp4
 ```
+
+`chapters.m4a` has three chapters, in a text track and in Nero's list. `chapters.txt` is FFmpeg's text file for metadata, with "Eins" at 0, "Fünf" at 1000 and "Three" from 1500 to 2500, in 1/1000 of a second:
+
+```sh
+ffmpeg -fflags +bitexact -bitexact -f lavfi -i "sine=r=8000:d=2.5" -i chapters.txt -map 0:a -map_metadata 1 -c:a aac -b:a 8k -f ipod chapters.m4a
+```

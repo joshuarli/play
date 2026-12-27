@@ -7,7 +7,7 @@
 
 use symphonia_core::meta::MetadataRevision;
 
-use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, MetaAtom, ReadAtom, Result};
+use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, ChplAtom, MetaAtom, ReadAtom, Result};
 
 /// User data atom.
 #[allow(dead_code)]
@@ -15,6 +15,8 @@ use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, MetaAtom, ReadAtom,
 pub struct UdtaAtom {
     /// Metadata atom.
     pub meta: Option<MetaAtom>,
+    /// Chapter list atom.
+    pub chpl: Option<ChplAtom>,
 }
 
 impl UdtaAtom {
@@ -25,20 +27,24 @@ impl UdtaAtom {
 }
 
 impl Atom for UdtaAtom {
-    #[allow(clippy::single_match)]
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         let mut meta = None;
+        let mut chpl = None;
 
         while let Some(header) = it.next_header()? {
             match header.atom_type {
                 AtomType::Meta => {
                     meta = Some(it.read_atom::<MetaAtom>()?);
                 }
+                AtomType::ChapterList => {
+                    // The file can be played without it.
+                    chpl = it.read_atom::<ChplAtom>().ok();
+                }
                 // TODO: Support older QuickTime-style user data lists. Need sample files.
                 _ => (),
             }
         }
 
-        Ok(UdtaAtom { meta })
+        Ok(UdtaAtom { meta, chpl })
     }
 }

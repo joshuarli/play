@@ -23,6 +23,7 @@ pub(crate) mod alac;
 pub(crate) mod av1c;
 pub(crate) mod avcc;
 pub(crate) mod chan;
+pub(crate) mod chpl;
 pub(crate) mod co64;
 pub(crate) mod colr;
 pub(crate) mod ctts;
@@ -65,6 +66,7 @@ pub(crate) mod traf;
 pub(crate) mod trak;
 pub(crate) mod trex;
 pub(crate) mod trun;
+pub(crate) mod tref;
 pub(crate) mod udta;
 pub(crate) mod wave;
 
@@ -75,6 +77,7 @@ pub use alac::AlacAtom;
 pub use av1c::Av1CAtom;
 pub use avcc::AvcCAtom;
 pub use chan::{ChanAtom, ChnlAtom};
+pub use chpl::ChplAtom;
 pub use co64::Co64Atom;
 pub use colr::{ColrAtom, ContentLightAtom, MasteringDisplayAtom, PaspAtom, VpcCAtom};
 #[allow(unused_imports)]
@@ -116,6 +119,7 @@ pub use tfhd::TfhdAtom;
 pub use tkhd::TkhdAtom;
 pub use traf::TrafAtom;
 pub use trak::TrakAtom;
+pub use tref::TrefAtom;
 pub use trex::TrexAtom;
 pub use trun::TrunAtom;
 pub use udta::UdtaAtom;
@@ -154,6 +158,8 @@ pub enum AtomType {
     Av1Configuration,
     AvcConfiguration,
     BitRate,
+    ChapterList,
+    ChapterReference,
     ChunkOffset,
     ChannelLayout,
     ChannelLayoutIso,
@@ -273,6 +279,7 @@ pub enum AtomType {
     TrackFragmentRun,
     TrackHeader,
     TrackNumberTag,
+    TrackReference,
     TrackTitleTag,
     TvEpisodeNameTag,
     TvEpisodeNumberTag,
@@ -319,6 +326,8 @@ impl From<[u8; 4]> for AtomType {
             b"mdcv" => AtomType::MasteringDisplay,
             b"SmDm" => AtomType::MasteringDisplayVp,
             b"clap" => AtomType::CleanAperture,
+            b"chap" => AtomType::ChapterReference,
+            b"chpl" => AtomType::ChapterList,
             b"co64" => AtomType::ChunkOffset64,
             b"ctts" => AtomType::CompositionTimeToSample,
             b"dac3" => AtomType::Ac3Config,
@@ -393,6 +402,7 @@ impl From<[u8; 4]> for AtomType {
             b"twos" => AtomType::AudioSampleEntryS16Be,
             b"tx3g" => AtomType::SubtitleSampleEntryTimedText,
             b"txtC" => AtomType::TextConfig,
+            b"tref" => AtomType::TrackReference,
             b"udta" => AtomType::UserData,
             b"ulaw" => AtomType::AudioSampleEntryMuLaw,
             b"uuid" => AtomType::Uuid,

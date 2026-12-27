@@ -214,6 +214,9 @@ bitflags! {
         const VISUALLY_IMPAIRED = 1 << 5;
         /// The track contains text descriptions of visual content.
         const TEXT_DESCRIPTIONS = 1 << 6;
+        /// The track holds the titles of the chapters, which [`FormatReader::chapters`] returns. It
+        /// isn't there to be played.
+        const CHAPTERS          = 1 << 7;
     }
 }
 
