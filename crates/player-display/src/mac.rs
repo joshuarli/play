@@ -16,6 +16,8 @@ unsafe extern "C" {
     fn player_mac_window_resize(handle: *mut c_void, width: c_int, height: c_int);
     fn player_mac_window_fullscreen(handle: *mut c_void) -> c_int;
     fn player_mac_window_set_fullscreen(handle: *mut c_void, fullscreen: c_int);
+    fn player_mac_show_pointer(shows: c_int);
+    fn player_mac_keep_awake(awake: c_int);
     fn player_mac_window_next_input(
         handle: *mut c_void,
         kind: *mut c_int,
@@ -254,6 +256,18 @@ impl MacWindow {
 
     pub fn set_fullscreen(&self, fullscreen: bool) {
         self.bridge.set_fullscreen(fullscreen);
+    }
+
+    /// Hides the pointer until it moves, or shows it.
+    pub fn show_pointer(&mut self, shows: bool) {
+        // SAFETY: it takes no pointers and runs on the main thread.
+        unsafe { player_mac_show_pointer(shows as c_int) };
+    }
+
+    /// Keeps the screen on.
+    pub fn keep_awake(&mut self, awake: bool) {
+        // SAFETY: it takes no pointers and runs on the main thread.
+        unsafe { player_mac_keep_awake(awake as c_int) };
     }
 
     pub fn resize(&mut self, width: i32, height: i32) {

@@ -328,7 +328,8 @@ int player_mac_run_main(void (*run)(void *), void *context) {
     }
     player_mac_push_input(self.owner, (struct PlayerMacInputEvent){
         .kind = PLAYER_MAC_EVENT_SCROLL,
-        .y = event.scrollingDeltaY,
+        // A touchpad counts points. Each event of a wheel is a notch, however its delta is scaled.
+        .y = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : copysign(10.0, event.scrollingDeltaY),
     });
 }
 
@@ -504,6 +505,26 @@ void player_mac_window_set_fullscreen(void *handle, int fullscreen) {
       BOOL is_full = (win->window.styleMask & NSWindowStyleMaskFullScreen) != 0;
       if ((fullscreen != 0) != is_full) {
           [win->window toggleFullScreen:nil];
+      }
+    });
+}
+
+void player_mac_show_pointer(int shows) {
+    player_mac_on_main(^{
+      [NSCursor setHiddenUntilMouseMoves:shows ? NO : YES];
+    });
+}
+
+void player_mac_keep_awake(int awake) {
+    player_mac_on_main(^{
+      static id<NSObject> activity;
+      if (awake && !activity) {
+          activity = [[NSProcessInfo processInfo]
+              beginActivityWithOptions:NSActivityIdleDisplaySleepDisabled | NSActivityIdleSystemSleepDisabled
+                                reason:@"A film is playing"];
+      } else if (!awake && activity) {
+          [[NSProcessInfo processInfo] endActivity:activity];
+          activity = nil;
       }
     });
 }

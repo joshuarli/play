@@ -11,20 +11,28 @@ use player_output::{
     Swapchain, VideoGeometry,
 };
 use std::collections::VecDeque;
+use std::io::Write;
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
-    wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub enum InputEvent {
     Key { code: u32, pressed: bool },
+    /// How a held key repeats: so many a second, after so many milliseconds. The window's owner does it.
+    KeyRepeat { rate: i32, delay: i32 },
+    /// Keys that are held now are let go elsewhere.
+    KeyboardLeave,
     PointerButton { button: u32, pressed: bool },
     PointerAxis { vertical: bool, value: f64 },
+    PointerAxisStop,
     PointerMotion { x: f64, y: f64 },
     PointerLeave,
 }
@@ -34,6 +42,10 @@ struct App {
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    /// The event with which the pointer came into the window, by which its picture is set.
+    entered: Option<u32>,
+    arrow: Option<wl_surface::WlSurface>,
+    shows_pointer: bool,
     pending: VecDeque<InputEvent>,
     configured: bool,
     closed: bool,
@@ -49,6 +61,9 @@ impl App {
             seat: None,
             keyboard: None,
             pointer: None,
+            entered: None,
+            arrow: None,
+            shows_pointer: true,
             pending: VecDeque::new(),
             configured: false,
             closed: false,
@@ -147,6 +162,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
             wayland_client::WEnum::Value(capabilities) => capabilities,
             wayland_client::WEnum::Unknown(bits) => wl_seat::Capability::from_bits_truncate(bits),
         };
+        let had_keyboard = state.keyboard.is_some();
         state.keyboard = follow_capability(
             state.keyboard.take(),
             capabilities.contains(wl_seat::Capability::Keyboard),
@@ -157,6 +173,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
                 }
             },
         );
+        if had_keyboard && state.keyboard.is_none() {
+            state.pending.push_back(InputEvent::KeyboardLeave);
+        }
         let had_pointer = state.pointer.is_some();
         state.pointer = follow_capability(
             state.pointer.take(),
@@ -169,6 +188,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
             },
         );
         if had_pointer && state.pointer.is_none() {
+            state.entered = None;
+            state.shows_pointer = true;
             state.pending.push_back(InputEvent::PointerLeave);
         }
     }
@@ -203,7 +224,80 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     }
 }
 
+/// A picture for the pointer, `#` in black and `.` in white. Its tip is at the top left.
+const ARROW: [&str; 17] = [
+    "#",
+    "##",
+    "#.#",
+    "#..#",
+    "#...#",
+    "#....#",
+    "#.....#",
+    "#......#",
+    "#.......#",
+    "#........#",
+    "#.....#####",
+    "#..#..#",
+    "#.# #..#",
+    "##  #..#",
+    "#    #..#",
+    "     #..#",
+    "      ##",
+];
+const ARROW_WIDTH: usize = 12;
+
+fn arrow_pixels() -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(ARROW.len() * ARROW_WIDTH * 4);
+    for row in ARROW {
+        for column in 0..ARROW_WIDTH {
+            let argb: u32 = match row.as_bytes().get(column) {
+                Some(b'#') => 0xff00_0000,
+                Some(b'.') => 0xffff_ffff,
+                _ => 0,
+            };
+            pixels.extend(argb.to_ne_bytes());
+        }
+    }
+    pixels
+}
+
+/// A file in memory without a name. The compositor maps it.
+fn shared_file(bytes: &[u8]) -> std::io::Result<std::fs::File> {
+    let folder = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let path = folder.join(format!("player-pointer-{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+    std::fs::remove_file(&path)?;
+    file.write_all(bytes)?;
+    Ok(file)
+}
+
+/// The compositor shows no arrow of its own over a window, so there is one here. Without it the pointer is never hidden.
+fn make_arrow(
+    globals: &wayland_client::globals::GlobalList,
+    compositor: &wl_compositor::WlCompositor,
+    qh: &QueueHandle<App>,
+) -> Option<wl_surface::WlSurface> {
+    let shm: wl_shm::WlShm = globals.bind(qh, 1..=1, ()).ok()?;
+    let pixels = arrow_pixels();
+    let file = shared_file(&pixels).ok()?;
+    let (width, height) = (ARROW_WIDTH as i32, ARROW.len() as i32);
+    let pool = shm.create_pool(file.as_fd(), pixels.len() as i32, qh, ());
+    let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, qh, ());
+    pool.destroy();
+    let surface = compositor.create_surface(qh, ());
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage(0, 0, width, height);
+    surface.commit();
+    Some(surface)
+}
+
 impl App {
+    fn set_pointer(&self) {
+        if let (Some(pointer), Some(serial), Some(arrow)) = (&self.pointer, self.entered, &self.arrow) {
+            pointer.set_cursor(serial, self.shows_pointer.then_some(arrow), 0, 0);
+        }
+    }
+
     fn keyboard_event(&mut self, event: wl_keyboard::Event) {
         match event {
             wl_keyboard::Event::Keymap { fd, .. } => {
@@ -219,6 +313,10 @@ impl App {
                     pressed: translate_key_state(key_state),
                 });
             }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                self.pending.push_back(InputEvent::KeyRepeat { rate, delay });
+            }
+            wl_keyboard::Event::Leave { .. } => self.pending.push_back(InputEvent::KeyboardLeave),
             _ => {}
         }
     }
@@ -250,6 +348,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     value,
                 });
             }
+            wl_pointer::Event::AxisStop { .. } => state.pending.push_back(InputEvent::PointerAxisStop),
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
@@ -260,7 +359,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     y: surface_y,
                 });
             }
+            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
+                state.entered = Some(serial);
+                state.set_pointer();
+                state.pending.push_back(InputEvent::PointerMotion { x: surface_x, y: surface_y });
+            }
             wl_pointer::Event::Leave { .. } => {
+                state.entered = None;
+                state.shows_pointer = true;
                 state.pending.push_back(InputEvent::PointerLeave);
             }
             _ => {}
@@ -331,6 +437,11 @@ mod protocol_tests {
 
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: ignore wl_surface::WlSurface);
+delegate_noop!(App: ignore wl_shm::WlShm);
+delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(App: ignore wl_buffer::WlBuffer);
+delegate_noop!(App: ignore zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1);
+delegate_noop!(App: ignore zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1);
 
 pub struct Window {
     // Destruction order is declaration order: the swapchain, then the
@@ -347,11 +458,34 @@ pub struct Window {
     queue: EventQueue<App>,
     app: App,
     _shell: Shell,
+    awake: Awake,
     width: i32,
     height: i32,
     windowed_size: (i32, i32),
     constraint: Option<(i32, i32)>,
     presented: u64,
+}
+
+/// Keeps the screen on while there is an inhibitor.
+struct Awake {
+    manager: Option<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1>,
+    inhibitor: Option<zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1>,
+}
+
+impl Awake {
+    fn new(globals: &wayland_client::globals::GlobalList, qh: &QueueHandle<App>) -> Self {
+        Self { manager: globals.bind(qh, 1..=1, ()).ok(), inhibitor: None }
+    }
+
+    fn set(&mut self, awake: bool, surface: &wl_surface::WlSurface, qh: &QueueHandle<App>) {
+        if !awake {
+            if let Some(inhibitor) = self.inhibitor.take() {
+                inhibitor.destroy();
+            }
+        } else if let (None, Some(manager)) = (&self.inhibitor, &self.manager) {
+            self.inhibitor = Some(manager.create_inhibitor(surface, qh, ()));
+        }
+    }
 }
 
 struct Shell {
@@ -380,7 +514,9 @@ impl Window {
         toplevel.set_title(title.to_string());
         toplevel.set_app_id("player".to_string());
         surface.commit();
+        app.arrow = make_arrow(&globals, &compositor, &qh);
         bind_seat(&globals, &qh, &mut app)?;
+        let awake = Awake::new(&globals, &qh);
         let shell = Shell {
             surface,
             _xdg_surface: xdg_surface,
@@ -421,6 +557,7 @@ impl Window {
             queue,
             app,
             _shell: shell,
+            awake,
             width,
             height,
             windowed_size: (width, height),
@@ -457,6 +594,17 @@ impl Window {
             self._shell.surface.commit();
             self.resize(self.windowed_size.0, self.windowed_size.1);
         }
+    }
+
+    /// Shows the pointer over the window, or hides it.
+    pub fn show_pointer(&mut self, shows: bool) {
+        self.app.shows_pointer = shows;
+        self.app.set_pointer();
+    }
+
+    /// Keeps the screen on, if the compositor can.
+    pub fn keep_awake(&mut self, awake: bool) {
+        self.awake.set(awake, &self._shell.surface, &self.queue.handle());
     }
 
     pub fn resize(&mut self, width: i32, height: i32) {
@@ -581,6 +729,9 @@ mod seat_tests {
 
     const KEYBOARD: u32 = 2;
     const POINTER: u32 = 1;
+    const ENTERED: u32 = 77;
+    const GLOBALS: [(&str, u32); 4] =
+        [("wl_seat", 7), ("wl_compositor", 1), ("wl_shm", 1), ("zwp_idle_inhibit_manager_v1", 1)];
 
     #[derive(Debug, PartialEq)]
     struct Request {
@@ -625,6 +776,7 @@ mod seat_tests {
             let mut buffer = Vec::new();
             let mut registry = 0;
             let mut seat = 0;
+            let (mut compositor, mut surface) = (0, 0);
             let mut pending = capabilities.into_iter();
             let mut chunk = [0u8; 4096];
             loop {
@@ -649,10 +801,12 @@ mod seat_tests {
                     match (request.object, request.opcode) {
                         (1, 1) => {
                             registry = request.args[0];
-                            let mut global = vec![1];
-                            global.extend(string_words("wl_seat"));
-                            global.push(7);
-                            reply.extend(message(registry, 0, &global));
+                            for (name, (interface, version)) in GLOBALS.into_iter().enumerate() {
+                                let mut global = vec![name as u32];
+                                global.extend(string_words(interface));
+                                global.push(version);
+                                reply.extend(message(registry, 0, &global));
+                            }
                         }
                         (1, 0) => {
                             let callback = request.args[0];
@@ -665,7 +819,17 @@ mod seat_tests {
                             reply.extend(message(1, 1, &[callback]));
                         }
                         (object, 0) if object == registry => {
-                            seat = *request.args.last().unwrap();
+                            let id = *request.args.last().unwrap();
+                            match GLOBALS[request.args[0] as usize].0 {
+                                "wl_seat" => seat = id,
+                                "wl_compositor" => compositor = id,
+                                _ => {}
+                            }
+                        }
+                        (object, 0) if object == compositor => surface = request.args[0],
+                        // The pointer comes in at once, if there is a window.
+                        (object, 0) if object == seat && surface != 0 => {
+                            reply.extend(message(request.args[0], 0, &[ENTERED, surface, 5 << 8, 6 << 8]));
                         }
                         _ => {}
                     }
@@ -693,6 +857,46 @@ mod seat_tests {
         drop(queue);
         drop(conn);
         (fake.join().unwrap(), seat)
+    }
+
+    #[test]
+    fn the_pointer_hides_and_the_screen_stays_on() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let fake = compositor_sending_capabilities_after_each_sync(server, vec![POINTER]);
+        let conn = Connection::from_socket(client).unwrap();
+        let (globals, mut queue) = wayland_client::globals::registry_queue_init::<App>(&conn).unwrap();
+        let qh = queue.handle();
+        let mut app = App::new(1, 1);
+        let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+        app.arrow = make_arrow(&globals, &compositor, &qh);
+        let arrow = app.arrow.clone().expect("an arrow");
+        bind_seat(&globals, &qh, &mut app).unwrap();
+        for _ in 0..3 {
+            queue.roundtrip(&mut app).unwrap();
+        }
+        assert!(matches!(app.pending.pop_front(), Some(InputEvent::PointerMotion { x: 5.0, y: 6.0 })));
+        for shows in [false, true] {
+            app.shows_pointer = shows;
+            app.set_pointer();
+        }
+        let pointer = app.pointer.as_ref().unwrap().id().protocol_id();
+        let mut awake = Awake::new(&globals, &qh);
+        for on in [false, true, true, false, false, true] {
+            awake.set(on, &arrow, &qh);
+        }
+        let manager = awake.manager.as_ref().unwrap().id().protocol_id();
+        queue.roundtrip(&mut app).unwrap();
+        let arrow = arrow.id().protocol_id();
+        drop((awake, app, queue, conn));
+        let requests = fake.join().unwrap();
+        let shown: Vec<&[u32]> =
+            requests.iter().filter(|request| request.object == pointer && request.opcode == 0).map(|request| &request.args[..]).collect();
+        assert_eq!(shown, [[ENTERED, arrow, 0, 0], [ENTERED, 0, 0, 0], [ENTERED, arrow, 0, 0]]);
+        let inhibitors: Vec<u32> =
+            requests.iter().filter(|request| request.object == manager && request.opcode == 1).map(|request| request.args[0]).collect();
+        assert_eq!(inhibitors.len(), 2, "{requests:?}");
+        let destroyed = |id| requests.iter().any(|request| request.object == id && request.opcode == 0);
+        assert!(destroyed(inhibitors[0]));
     }
 
     #[test]
@@ -729,6 +933,28 @@ mod keyboard_tests {
     use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn the_arrow_fits_its_picture() {
+        assert!(ARROW.iter().all(|row| row.len() < ARROW_WIDTH));
+        let pixels = arrow_pixels();
+        assert_eq!(pixels.len(), ARROW.len() * ARROW_WIDTH * 4);
+        assert_eq!(pixels[..4], 0xff00_0000u32.to_ne_bytes());
+        assert_eq!(pixels[4..8], [0; 4]);
+        let mut file = shared_file(&pixels).unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        let mut read = Vec::new();
+        file.read_to_end(&mut read).unwrap();
+        assert_eq!(read, pixels);
+    }
+
+    #[test]
+    fn the_rate_of_held_keys_arrives() {
+        let mut app = App::new(32, 32);
+        app.keyboard_event(wl_keyboard::Event::RepeatInfo { rate: 30, delay: 400 });
+        assert!(matches!(app.pending.pop_front(), Some(InputEvent::KeyRepeat { rate: 30, delay: 400 })));
+        assert!(app.pending.is_empty());
+    }
 
     #[test]
     fn keymap_event_releases_its_single_descriptor_owner() {

@@ -70,6 +70,8 @@ Removed: `--ytdl*`, `--hls-bitrate`, `--lavfi-complex`, `--stream-dump`, `--stre
 
 The player has no scripting and no key-binding files. It does not read `mpv.conf`, `input.conf`, or scripts from user directories. Defaults and bindings are compiled in. `PLAYER_OPTIONS` holds options, whitespace-separated, that apply before the command line, so command-line options win; anything that is not an `--option` is an error. `--input-conf` fails as removed.
 
+The arrow keys, `9`, `0`, `[`, `]` and `.` repeat while they are held, at the rate that the compositor or macOS sets. On the seek bar and the volume, a notch of the wheel is one step, and so are 10 points of a touchpad. The pointer hides after a second without moving. The screen stays on while a film plays, if the compositor has the idle inhibit protocol, and not during a pause or for music.
+
 ## Remaining debt
 
 - The playback scheduler does not yet request VideoToolbox or VA-API decode (`PLAY-20`).
