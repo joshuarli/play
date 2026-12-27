@@ -15,7 +15,7 @@ use symphonia_core::formats::prelude::*;
 use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
 use symphonia_core::formats::well_known::FORMAT_ID_MKV;
 use symphonia_core::io::*;
-use symphonia_core::meta::{Metadata, MetadataLog};
+use symphonia_core::meta::{Metadata, MetadataLog, StandardVisualKey, Visual};
 use symphonia_core::support_format;
 use symphonia_core::units::{Time, TimeBase};
 
@@ -347,8 +347,11 @@ impl<'s> MkvReader<'s> {
         // Post-process all tag elements into metadata revisions, while also collecting per-target
         // tags.
         let is_video = segment_tracks.tracks.as_ref().iter().any(|t| t.video.is_some());
-        for tag in tags {
-            metadata.push(tag.into_metadata(&mut per_target_tags, is_video));
+        let mut revision = TagsElement::joined(tags).into_metadata(&mut per_target_tags, is_video);
+
+        // The title of the segment is that of the film or song, and isn't among the tags.
+        if let Some(title) = info.title_tag() {
+            revision.media.tags.insert(0, title);
         }
 
         // Post-process chapters element.
@@ -360,6 +363,27 @@ impl<'s> MkvReader<'s> {
         let attachments = attachments
             .map(|attachments| attachments.into_attachments(&mut per_target_tags))
             .unwrap_or_default();
+
+        // Pictures are attached as files. The front cover has a name of its own.
+        for attachment in &attachments {
+            if let Attachment::File(file) = attachment
+                && let Some(media_type) = file.media_type.as_deref().filter(|kind| kind.starts_with("image/"))
+            {
+                let name = file.name.to_ascii_lowercase();
+                revision.media.visuals.push(Visual {
+                    media_type: Some(media_type.to_string()),
+                    dimensions: None,
+                    color_mode: None,
+                    usage: name.starts_with("cover.").then_some(StandardVisualKey::FrontCover),
+                    tags: Vec::new(),
+                    data: file.data.clone(),
+                });
+            }
+        }
+
+        if !revision.media.tags.is_empty() || !revision.media.visuals.is_empty() || !revision.per_track.is_empty() {
+            metadata.push(revision);
+        }
 
         // Should TimeBase use a u64/u64 rational?
         // Reduce the timebase to reduce the chance of overflows later.
