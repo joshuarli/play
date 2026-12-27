@@ -266,6 +266,20 @@ The second one is a film in fragments. Its titles are in the first part, before 
 ffmpeg -fflags +bitexact -bitexact -f lavfi -i testsrc2=s=64x48:r=25:d=1 -c:v mpeg4 -vtag DX50 -bf 2 -b_strategy 0 -g 13 -sc_threshold 1000000000 -q:v 12 -flags:v +bitexact b-frames.avi
 ```
 
+The `size-changes-*` files are 64x48, then 96x54 and then 64x48 again, with 8 pictures each. The parts have B-frames and their own parameter sets:
+
+```sh
+for size in 64x48 96x54; do
+    small=(-fflags +bitexact -f lavfi -i "testsrc2=s=$size:r=10:d=0.8" -flags:v +bitexact)
+    ffmpeg "${small[@]}" -c:v libx264 -x264-params info=0:keyint=8:bframes=2:b-adapt=0 "h264-$size.ts"
+    ffmpeg "${small[@]}" -c:v mpeg4 -bf 2 "mpeg4-$size.ts"
+done
+for codec in h264 mpeg4; do
+    printf "file $codec-64x48.ts\nfile $codec-96x54.ts\nfile $codec-64x48.ts\n" > parts.txt
+    ffmpeg -f concat -i parts.txt -c copy -fflags +bitexact "size-changes-$codec.mkv"
+done
+```
+
 `odd-size.avi` is 50x38, which isn't a multiple of 16:
 
 ```sh
