@@ -4,6 +4,46 @@ This is the single plan for this repository. Unrelated open work remains in [TOD
 
 ## Status
 
+### Handoff, 2026-12-27: faults in everyday playback
+
+The owner stopped this work on 2026-12-27. Nothing is running. All unmerged changes are on the branches below.
+
+**Done.** Pull requests up to [#172](https://github.com/joshuarli/play/pull/172) are on `main`: HDR and other colours, picture sizes, subtitles, chapters, covers, titles, playlists, seeks, sound without gaps, sound devices, keys and windows, recordings that are cut short or damaged, and many kinds of sound tracks.
+
+**Open, to merge in this order.** Each branch holds the one before it. As of `d7470b51`, all merge into `main` without a conflict.
+
+| Order | Branch | Head | What it does | State |
+| --- | --- | --- | --- | --- |
+| 1 | `fix/play-titles`, [#173](https://github.com/joshuarli/play/pull/173) | `95db3fbc73baafcd85ed186b4f858a11604bf2c7` | Titles, albums and covers of MKV and WebM files; long Hindi and Thai titles and times over an hour in the terminal player | Read. Linux and lint passed on GitHub. The Mac check was cancelled because no machine took it. |
+| 2 | `fix/play-old-mov` | `c879172d6be510eef0e16f3f8ce94ae81c5b8427` | MOV films without the usual first part, M4A songs with a damaged tag, titles of MOV films | Read. No pull request, no run on GitHub. |
+| 3 | `fix/play-closed-terminal` | `b2a52b6872dcb1016d7185359b58863d7c00200f` | The player ends when its terminal is closed | Read. No pull request, no run on GitHub. |
+| 4 | `fix/play-joined-clips` | `8d3908948665b6a59ec19d205b0741a8c63c2df1` | MP4 films joined from clips with other settings, H.264 pictures at joins, H.264 in AVI | Read. No pull request, no run on GitHub. |
+| 5 | `wip/play-cut-films` | `b7a9bfd658efdab749f83f3c3d0c23d5ad3c2d8d` | Films that were cut in several places play only the parts that were kept | **Unfinished and not read. Do not merge.** |
+
+"Read" means that a second agent session read the whole diff. No person has reviewed any of them.
+
+**Tested.** The Linux gates of `tests/harness.py` passed on a cloud machine at the heads of 1 to 4 (351 gates, and 352 with the new one of number 3). The pictures of 41 kinds of films were compared with FFmpeg's at the head of 4: 39 are the same, a grey film differs and HEVC with 12 bits doesn't play.
+
+**Not tested.** None of the five has run on a Mac, and there was no real display, sound device or VA-API device. The films for 2, 4 and 5 were made with FFmpeg and with scripts: no file from a camera, a phone, an editor or QuickTime was tried.
+
+**Number 5, what is missing.**
+- A known fault: when a part ends with the keyframe that the next part starts with, that keyframe is read from the wrong place, and pictures after it are lost. The two chunks have the same offset, and `demuxer.rs` of `symphonia-format-isomp4` takes an unchanged `base_pos` for the next sample of the same chunk. 2 of 17 rounds of random cuts hit it.
+- The lines in the three `UPSTREAM.md` files, unit tests for the changes in the H.264 and HEVC decoders, damaged files, and a run of the gates.
+
+**Known gaps, not worked on.** Text subtitles inside MP4 films and ASS subtitles aren't shown, a WAV file that is still being written ends early, and HEVC with 12 bits doesn't play.
+
+**Next step.** Get the Mac check of #173 to run, and merge it. Then open a pull request for each of 2, 3 and 4 in turn, and merge it at its head once Linux, lint and the Mac check have passed. Then finish 5.
+
+**Open choices for the owner.**
+- May a Mac check be started again when GitHub cancelled it because no machine took it?
+- PLAY-73: what to do when the sound device is busy. PLAY-88: what to do when sound is turned off in a file that has only sound.
+- Should Play find `film.srt` beside `film.mp4` by itself?
+- Should Play show subtitles when the film marks none of them to be shown?
+- Should HDR films go out as HDR on a screen that can show it? Today they are converted for an ordinary screen.
+- GSM, AC-3 and WMA sound needs a decoder that isn't in the repository, so a new dependency.
+
+### Earlier status
+
 **Owner portfolio clarification, 2026-12-16.** Play remains active under the existing recommissioning and is a first-class real Forge codegen workload. Preserve the bounded measured decoder/SIMD scope and existing AV1 and correctness gates; feed general compiler defects back into Forge instead of creating a second compiler research effort.
 
 **Active 2026-12-16** under owner recommissioning (priorities below). Read this block, then [docs/metrics.md](metrics.md) for measurements and [TODO.md](../TODO.md) for open tickets. No branches are parked; all work is on `main`. Owner direction 2026-12-16, in order: (1) restore repository health — the red CI (stale FFmpeg archive/linkage audit expectations after RUST-8's macOS FFmpeg removal, lint failures) and roadmap reconciliation, preserving the underlying guarantees; (2) rebaseline the decoders against the pinned Deckard reference on a quiet host with a quantitative cost breakdown — entropy, interpolation, reconstruction, deblocking, frame publication, allocation, synchronization — across 1080p CABAC, 4K CAVLC and realistic high-complexity content, serial CPU distinguished from threaded wall time; (3) a BOUNDED SIMD feasibility spike — kernel family chosen by measured execution cost, existing high-quality implementations and reusable SIMD techniques investigated first (licensing/provenance preserved), LLVM-autovectorized vs narrower arithmetic vs portable SIMD vs explicit NEON vs Forge-generated compared under realistic strides/alignments/modes/weights/bit-depths/edges, differential correctness then INTEGRATED-decoder measurement, boundary conversion costs measured not assumed, extend incrementally only on measured wins, no speculative full-decoder rewrite; (4) structural opportunities reassessed independently — frame-thread band-publication copies, reference ownership, entropy execution structure, working sets — costs measured before discarding, no large ownership redesigns without evidence; (5) AV1 parity in parallel — rav1d vs the exact patched dav1d baseline including Deckard's scan-descriptor improvements, existing upstream implementations and patches first; (6) Forge as a first-class optimization workload — rebenchmark current Play, reduce hot-code differences to self-contained witnesses, fix the compiler in laputa-systems/forge where appropriate, never distort Play to accommodate Forge, keep compiler/cache/decoder improvements separately attributable; (7) conformance strengthened throughout — byte-exact differentials, independent codec conformance vectors, full Deckard-player comparison, rigorous intermediate-range analysis and safe malformed-input behavior for any arithmetic narrowing. Explicitly rejected: accepting the performance gap as endpoint, a monolithic multi-week rewrite, unnecessary benchmark or coordination infrastructure.
