@@ -699,7 +699,7 @@ where
                 Command::SwitchAudio(stream) => {
                     if matches!(
                         *self.machine.state(),
-                        State::Playing | State::Paused { .. }
+                        State::Playing | State::Paused { .. } | State::Draining
                     ) {
                         let info = self.demux.audio_info(stream);
                         match info {
@@ -723,7 +723,7 @@ where
                 Command::DisableAudio => {
                     if matches!(
                         *self.machine.state(),
-                        State::Playing | State::Paused { .. }
+                        State::Playing | State::Paused { .. } | State::Draining
                     ) {
                         self.audio_disabled = true;
                         self.leaving_audio = false;
