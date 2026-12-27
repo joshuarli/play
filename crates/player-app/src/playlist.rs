@@ -46,6 +46,10 @@ impl Playlist {
         self.current.and_then(|index| self.entries.get(index))
     }
 
+    pub fn entry(&self, index: usize) -> Option<&Entry> {
+        self.entries.get(index)
+    }
+
     pub fn push(&mut self, entry: Entry) {
         self.entries.push(entry);
     }

@@ -18,7 +18,7 @@ use symphonia_core::formats::Track;
 use symphonia_core::io::{BufReader, ReadBytes};
 use symphonia_core::meta::MetadataBuilder;
 
-use symphonia_core::units::Duration;
+use symphonia_core::units::{Duration, Timestamp};
 use symphonia_metadata::embedded::vorbis::{self, VORBIS_COMMENT_METADATA_INFO};
 
 use log::warn;
@@ -56,13 +56,14 @@ pub fn detect(serial: u32, buf: &[u8]) -> Result<Option<Box<dyn Mapper>>> {
 
     // Create the track.
     let mut track = Track::new(serial);
+    let pre_skip = opus_head.pre_skip;
 
     track
         .with_codec_params(CodecParameters::Audio(codec_params))
         .with_delay(u32::from(opus_head.pre_skip));
 
     // Instantiate the Opus mapper.
-    let mapper = Box::new(OpusMapper { track, need_comment: true });
+    let mapper = Box::new(OpusMapper { track, pre_skip, need_comment: true });
 
     Ok(Some(mapper))
 }
@@ -132,6 +133,8 @@ impl PacketParser for OpusPacketParser {
 
 struct OpusMapper {
     track: Track,
+    /// The frames at the start that aren't part of the sound.
+    pre_skip: u16,
     need_comment: bool,
 }
 
@@ -150,6 +153,15 @@ impl Mapper for OpusMapper {
 
     fn track_mut(&mut self) -> &mut Track {
         &mut self.track
+    }
+
+    fn absgp_to_ts(&self, absgp: u64) -> Timestamp {
+        // The position counts the frames that are left out at the start (RFC 7845, section 4.3).
+        Timestamp::from((absgp as i64).saturating_sub(i64::from(self.pre_skip)))
+    }
+
+    fn start_delay(&self) -> Duration {
+        Duration::from(u64::from(self.pre_skip))
     }
 
     fn make_parser(&self) -> Option<Box<dyn super::PacketParser>> {

@@ -193,6 +193,9 @@ pub struct Packet {
     pub pts_ticks: Option<i64>,
     pub dts_ticks: Option<i64>,
     pub duration_ticks: Option<i64>,
+    /// How many seconds of its sound the encoder added at the start and at the end. They aren't to be heard, and the
+    /// time and the duration are without them.
+    pub trim_seconds: (f64, f64),
     pub time_base: (i32, i32),
     pub keyframe: bool,
     pub data: Vec<u8>,
@@ -1806,18 +1809,28 @@ impl MediaSession {
         let pts = packet.pts.get().saturating_sub(start);
         let dts = packet.dts.get().saturating_sub(start);
         let duration = i64::try_from(packet.dur.get()).unwrap_or(i64::MAX);
+        // What comes before the start isn't to be heard, also if the reader doesn't say so.
+        let ticks = |ticks: u64| seconds(i64::try_from(ticks).unwrap_or(i64::MAX)).unwrap_or(0.0);
+        let before = pts.saturating_neg().max(0) as u64;
+        let trim_start = packet.trim_start.get().max(before);
+        let duration = duration.saturating_sub_unsigned(trim_start - packet.trim_start.get()).max(0);
+        let trim_seconds = (ticks(trim_start), ticks(packet.trim_end.get()));
         // An MKV can store several packets of sound in a block, and then only the first one has a time.
         let time = Some((stream_index, pts));
-        let has_time = duration > 0 || self.last_time != time || self.opened.get(stream_index).is_none_or(|stream| stream.kind != StreamKind::Audio);
+        let is_sound = self.opened.get(stream_index).is_some_and(|stream| stream.kind == StreamKind::Audio);
+        let has_time = duration > 0 || self.last_time != time || !is_sound;
         self.last_time = time;
+        // Without what comes before the start, sound starts there.
+        let heard = if is_sound { pts.max(0) } else { pts };
         Ok(Packet {
             stream_index,
-            pts_seconds: seconds(pts).filter(|_| has_time),
+            pts_seconds: seconds(heard).filter(|_| has_time),
             dts_seconds: seconds(dts).filter(|_| has_time),
             duration_seconds: seconds(duration),
             pts_ticks: Some(pts),
             dts_ticks: Some(dts),
             duration_ticks: Some(duration),
+            trim_seconds,
             time_base,
             keyframe: true,
             data: packet.data.to_vec(),
@@ -1907,6 +1920,7 @@ impl MediaSession {
             pts_ticks: packet.pts,
             dts_ticks: packet.dts,
             duration_ticks: packet.duration,
+            trim_seconds: (0.0, 0.0),
             time_base,
             keyframe: packet.flags.keyframe,
             data: packet.data,
@@ -1985,6 +1999,7 @@ impl MediaSession {
                 pts_ticks: ticks(pts),
                 dts_ticks: ticks(dts),
                 duration_ticks: ticks(duration),
+                trim_seconds: (0.0, 0.0),
                 time_base,
                 keyframe: flags & 0x0001 != 0,
                 data: Vec::new(),
@@ -2001,6 +2016,7 @@ impl MediaSession {
                 pts_ticks: ticks(pts),
                 dts_ticks: ticks(dts),
                 duration_ticks: ticks(duration),
+                trim_seconds: (0.0, 0.0),
                 time_base,
                 keyframe: flags & 0x0001 != 0,
                 data,
@@ -2531,6 +2547,51 @@ mod tests {
             session.seek_seconds(target).expect("seeks");
             assert_eq!(packet_times(&mut session, 2), times, "after a seek to {target} s");
         }
+    }
+
+    /// The first picture of these files comes after 0.8 s of sound, and its index entry points to it.
+    #[test]
+    fn mkv_seeks_back_to_the_sound_before_the_first_picture() {
+        for name in ["late-picture.mkv", "late-picture-no-index.mkv"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+            let mut session = MediaSession::open(&path).expect("fixture opens");
+            let video = session.streams().iter().find(|stream| stream.kind == StreamKind::Video).unwrap().index;
+            let mut first_times = |target| {
+                session.seek_seconds(target).expect("seeks");
+                let mut firsts = [None; 2];
+                while let [picture, sound] = &mut firsts
+                    && (picture.is_none() || sound.is_none())
+                {
+                    let packet = session.read_packet().expect("a packet");
+                    let first = if packet.stream_index == video { picture } else { sound };
+                    *first = first.or(packet.pts_ticks);
+                }
+                firsts.map(Option::unwrap)
+            };
+            assert_eq!(first_times(2.5)[0], 2000, "{name}");
+            // The sound starts with what the encoder added.
+            assert_eq!(first_times(0.0), [0, -69], "{name}");
+            // Between keyframes it is the keyframe, and its sound is further back.
+            let [picture, sound] = first_times(1.0);
+            assert!(picture == 1000 && sound > 1600, "{name}: the sound starts at {sound}");
+        }
+    }
+
+    /// The size table of this file is damaged: it states one size for all samples, more than the file has, and no count.
+    #[test]
+    fn mp4_with_times_for_samples_that_it_does_not_have_ends() {
+        let mut bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/song.m4a")).expect("fixture reads");
+        let table = bytes.windows(4).position(|name| name == b"stsz").expect("a size table") + 8;
+        bytes[table..table + 8].copy_from_slice(&[0, 0x10, 0, 0, 0, 0, 0, 0]);
+        let path = std::env::temp_dir().join(format!("{}-no-sizes.m4a", std::process::id()));
+        std::fs::write(&path, bytes).expect("writes");
+        let mut session = MediaSession::open(&path).expect("opens");
+        for _ in 0..2 {
+            // The first read can report the damage.
+            while !matches!(session.read_packet(), Err(MediaError::Eof)) {}
+            let _ = session.seek_seconds(0.1);
+        }
+        std::fs::remove_file(&path).expect("cleans up");
     }
 
     /// The index of this file also has the start of each subtitle, at 0.2 and 1.6 s.

@@ -64,6 +64,11 @@ pub trait Mapper: Send + Sync {
         Timestamp::from(absgp as i64)
     }
 
+    /// Get how much is to be discarded at the start of the stream, if its headers say so.
+    fn start_delay(&self) -> Duration {
+        Duration::ZERO
+    }
+
     /// Get the maximum duration between two random access points.
     fn max_rap_period(&self) -> Duration {
         Duration::new(0)

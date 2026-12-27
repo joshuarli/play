@@ -411,14 +411,27 @@ mod tests {
             let mut pipeline = open(&path, rate as u32);
             let channels = pipeline.target_layout().channels();
             let pcm = pipeline.drain_all().expect("drains");
-            // An AAC file starts with the encoder's delay, and isn't exact.
-            let (skipped, limit) = if file == "sound-96k.mp4" { (1024, 0.06) } else { (0, 0.01) };
-            let sound: Vec<f32> = pcm.iter().step_by(channels).skip(skipped).copied().collect();
+            // AAC isn't exact.
+            let limit = if file == "sound-96k.mp4" { 0.06 } else { 0.01 };
+            let sound: Vec<f32> = pcm.iter().step_by(channels).copied().collect();
             assert!(sound.len() >= rate as usize / 50, "{file}: {} samples", sound.len());
             let furthest = (sound.iter().take(rate as usize / 50).enumerate())
                 .map(|(at, sample)| (sample - 0.5 * (std::f32::consts::TAU * 440.0 * at as f32 / rate as f32).sin()).abs())
                 .fold(0.0, f32::max);
             assert!(furthest < limit || channels == 2 && rms(&sound) > 0.2, "{file}: up to {furthest} off");
+        }
+    }
+
+    #[test]
+    fn what_an_encoder_added_is_left_out() {
+        // Each has 440 Hz at half of full scale for 0.3 s. An MKV gives times with 1 ms only.
+        for (file, rounding) in [("song.mp3", 0), ("song.m4a", 0), ("song-itunes.m4a", 0), ("song.opus", 0), ("song.webm", 48)] {
+            let path = format!("{}/../player-media/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
+            let pcm = open(&path, 48_000).drain_all().expect("drains");
+            assert!((14_400..=14_400 + rounding).contains(&pcm.len()), "{file}: {} samples", pcm.len());
+            let tone = (0..14_400).map(|at| 0.5 * (std::f32::consts::TAU * 440.0 * at as f32 / 48_000.0).sin());
+            let furthest = pcm.iter().zip(tone).map(|(sample, tone)| (sample - tone).abs()).fold(0.0, f32::max);
+            assert!(furthest < 0.1, "{file}: up to {furthest} off");
         }
     }
 

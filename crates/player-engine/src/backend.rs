@@ -81,6 +81,7 @@ impl Reader {
                         pts: packet.pts_seconds.filter(|_| !has_damaged_time),
                         pts_ticks: packet.pts_ticks.filter(|_| !has_damaged_time),
                         duration: packet.duration_seconds,
+                        trim: packet.trim_seconds,
                         payload: packet.data,
                         part: packet.part,
                     });
@@ -427,6 +428,7 @@ impl AudioDecoder for EngineAudio {
             pts_ticks: packet.pts_ticks,
             dts_ticks: None,
             duration_ticks: None,
+            trim_seconds: packet.trim,
             time_base: (1, 1),
             keyframe: false,
             data: packet.payload,
@@ -482,9 +484,28 @@ pub struct EngineOutput {
     muted: bool,
     stretch: player_audio::stretch::TimeStretch,
     finishing: bool,
+    /// Another file may go on where this one ends, so the device isn't told of the end.
+    is_followed: bool,
 }
 
 impl EngineOutput {
+    fn new(sink: Box<dyn AudioSink>, start: &StartState) -> Self {
+        EngineOutput {
+            stretch: player_audio::stretch::TimeStretch::new(sink.rate(), sink.channels()),
+            sink,
+            finishing: false,
+            is_followed: false,
+            written: 0,
+            volume: start.volume,
+            muted: start.muted,
+        }
+    }
+
+    /// Whether all is written, and the next file could go on now.
+    fn awaits_follower(&self) -> bool {
+        self.is_followed && self.finishing && self.stretch.finished()
+    }
+
     pub fn queued_seconds(&self) -> f64 {
         seconds(self.sink.queued_frames(), self.sink.rate())
     }
@@ -579,7 +600,7 @@ impl AudioOutput for EngineOutput {
             self.sink.write(&tail)?;
             self.written += (tail.len() / self.sink.channels().max(1)) as u64;
         }
-        if self.stretch.finished() { self.sink.finish()?; }
+        if self.stretch.finished() && !self.is_followed { self.sink.finish()?; }
         Ok(())
     }
 
@@ -600,6 +621,8 @@ pub struct EngineStatus {
     pub ended: bool,
     /// Terminal by failure: the scheduler reached `Error`.
     pub failed: bool,
+    /// The next file goes on where this one ended.
+    pub is_followed: bool,
     pub decoded: u64,
     pub delivered: u64,
     pub dropped_late: u64,
@@ -641,6 +664,7 @@ impl Default for EngineStatus {
             paused: false,
             ended: false,
             failed: false,
+            is_followed: false,
             decoded: 0,
             delivered: 0,
             dropped_late: 0,
@@ -670,7 +694,6 @@ impl Default for EngineStatus {
     }
 }
 
-#[derive(Debug)]
 enum WorkerCommand {
     SetPaused(bool),
     Seek(f64, SeekPrecision, u64),
@@ -685,6 +708,7 @@ enum WorkerCommand {
     SelectSub(Option<usize>),
     AddSub(PathBuf, mpsc::Sender<Result<(), String>>),
     SetSubVisible(bool),
+    Follow(Option<Box<WorkerFile>>),
 }
 
 pub struct SchedulerEngine {
@@ -693,7 +717,19 @@ pub struct SchedulerEngine {
     frames: Option<mpsc::Receiver<PresentedFrame>>,
     drained: AtomicU64,
     seek_generation: AtomicU64,
+    /// A file that follows another one has none before it is taken on its own.
     worker: Option<thread::JoinHandle<()>>,
+    /// The file that was asked for to follow this one.
+    asked_to_follow: Option<(PathBuf, StartState)>,
+    successor: Arc<Mutex<Successor>>,
+}
+
+/// Where the worker leaves the file that it went on with. Only that file can be taken over, whatever was asked for since.
+#[derive(Default)]
+struct Successor {
+    /// Nobody holds the file before any more, so none may go on.
+    is_unwanted: bool,
+    file: Option<(PathBuf, SchedulerEngine)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -740,8 +776,39 @@ impl SchedulerEngine {
         include_video: bool,
         render_video: bool,
     ) -> Result<Self, String> {
-        let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (mut engine, setup, links) = Self::prepare(path, kind, start, include_video, render_video);
+        let announce = Announce::Ready(ready_tx);
+        let worker = thread::Builder::new()
+            .name("player-scheduler".to_string())
+            .spawn(move || {
+                work((setup, links, announce));
+            })
+            .map_err(|err| format!("scheduler worker failed to start: {err}"))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => {
+                engine.worker = Some(worker);
+                Ok(engine)
+            }
+            Ok(Err(message)) => {
+                let _ = worker.join();
+                Err(message)
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err("scheduler worker died before reporting readiness".to_string())
+            }
+        }
+    }
+
+    fn prepare(
+        path: &Path,
+        kind: SinkKind,
+        start: StartState,
+        include_video: bool,
+        render_video: bool,
+    ) -> (Self, WorkerSetup, WorkerLinks) {
+        let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>();
         // Bounded: present blocks when the consumer falls behind instead of
         // buffering frames without limit.
         let (frames_tx, frames_rx) = mpsc::sync_channel(PRESENTED_CHANNEL_DEPTH);
@@ -755,40 +822,48 @@ impl SchedulerEngine {
             paused: start.paused,
             ..EngineStatus::default()
         }));
-        let worker_state = state.clone();
-        let owned_path = path.to_owned();
-        let worker = thread::Builder::new()
-            .name("player-scheduler".to_string())
-            .spawn(move || {
-                run_worker(
-                    WorkerSetup { path: owned_path, kind, start, include_video, render_video },
-                    WorkerLinks {
-                        commands: command_rx,
-                        state: worker_state,
-                        ready: ready_tx,
-                        frames_tx,
-                    },
-                );
-            })
-            .map_err(|err| format!("scheduler worker failed to start: {err}"))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(SchedulerEngine {
-                commands: command_tx,
-                state,
-                frames: Some(frames_rx),
-                drained: AtomicU64::new(0),
-                seek_generation: AtomicU64::new(0),
-                worker: Some(worker),
-            }),
-            Ok(Err(message)) => {
-                let _ = worker.join();
-                Err(message)
-            }
-            Err(_) => {
-                let _ = worker.join();
-                Err("scheduler worker died before reporting readiness".to_string())
-            }
+        let setup = WorkerSetup { path: path.to_owned(), kind, start, include_video, render_video };
+        let links = WorkerLinks { commands: command_rx, state: state.clone(), frames_tx };
+        let engine = SchedulerEngine {
+            commands: command_tx,
+            state,
+            frames: Some(frames_rx),
+            drained: AtomicU64::new(0),
+            seek_generation: AtomicU64::new(0),
+            worker: None,
+            asked_to_follow: None,
+            successor: Arc::default(),
+        };
+        (engine, setup, links)
+    }
+
+    /// Lets this file go on without a gap where the one that plays ends, if both have only sound, and of the same form.
+    pub fn follow_with(&mut self, path: &Path, kind: SinkKind, start: StartState) {
+        if self.asked_to_follow.as_ref().is_some_and(|(asked, with)| asked == path && *with == start) {
+            return;
         }
+        let (engine, setup, links) = Self::prepare(path, kind, start.clone(), true, false);
+        let announce = Announce::Followed(Box::new(Followed {
+            before: self.state.clone(),
+            successor: self.successor.clone(),
+            path: path.to_owned(),
+            engine,
+        }));
+        self.send(WorkerCommand::Follow(Some(Box::new((setup, links, announce)))));
+        self.asked_to_follow = Some((path.to_owned(), start));
+    }
+
+    pub fn unfollow(&mut self) {
+        if self.asked_to_follow.take().is_some() {
+            self.send(WorkerCommand::Follow(None));
+        }
+    }
+
+    /// The file that goes on where this one ended, if one does. What was changed since then still has to be told to it.
+    pub fn into_follower(mut self) -> Option<(PathBuf, Self)> {
+        let (path, mut engine) = lock(&self.successor).file.take()?;
+        engine.worker = self.worker.take();
+        Some((path, engine))
     }
 
     fn send(&self, command: WorkerCommand) {
@@ -883,6 +958,13 @@ impl Drop for SchedulerEngine {
         // a send error instead of hanging the join below.
         drop(self.frames.take());
         let _ = self.commands.send(WorkerCommand::Stop);
+        // The worker may have gone on with another file, or be about to.
+        let next = {
+            let mut successor = lock(&self.successor);
+            successor.is_unwanted = true;
+            successor.file.take()
+        };
+        drop(next);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -898,6 +980,7 @@ type BuiltWorker = (
     u32,
     Option<&'static str>,
     Option<&'static str>,
+    Option<SoundForm>,
 );
 
 struct WorkerSetup {
@@ -911,51 +994,128 @@ struct WorkerSetup {
 struct WorkerLinks {
     commands: mpsc::Receiver<WorkerCommand>,
     state: Arc<Mutex<EngineStatus>>,
-    ready: mpsc::Sender<Result<(), String>>,
     frames_tx: mpsc::SyncSender<PresentedFrame>,
 }
 
-fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
+/// Who is told that a file plays.
+enum Announce {
+    Ready(mpsc::Sender<Result<(), String>>),
+    Followed(Box<Followed>),
+}
+
+/// What is needed to hand a file over to whoever holds the one before.
+struct Followed {
+    before: Arc<Mutex<EngineStatus>>,
+    successor: Arc<Mutex<Successor>>,
+    path: PathBuf,
+    engine: SchedulerEngine,
+}
+
+impl Announce {
+    /// Whether anyone still waits for the file.
+    fn tell(self, outcome: Result<(), String>) -> bool {
+        match self {
+            Announce::Ready(ready) => ready.send(outcome).is_ok(),
+            Announce::Followed(followed) => {
+                let Followed { before, successor, path, engine } = *followed;
+                let mut successor = lock(&successor);
+                if successor.is_unwanted {
+                    return false;
+                }
+                successor.file = Some((path, engine));
+                drop(successor);
+                update(&before, |status| (status.ended, status.is_followed) = (true, true));
+                true
+            }
+        }
+    }
+}
+
+/// The layout and the rate of a file's sound. The device may not take them as they are.
+type SoundForm = (player_audio::mix::Layout, i32);
+
+/// The file that follows, open and ready to go on.
+struct Follow {
+    demux: EngineDemux,
+    audio: EngineAudio,
+    /// With the end of the file before still in it.
+    sink: Box<dyn AudioSink>,
+    form: SoundForm,
+}
+
+/// A file for the worker.
+type WorkerFile = (WorkerSetup, WorkerLinks, Announce);
+
+/// The sound that a file starts with.
+fn sound_form(demux: &EngineDemux, selected: usize) -> Result<(StreamInfo, SoundForm), String> {
+    let info = demux.stream_info(selected).ok_or("no usable audio format")?;
+    let layout = player_audio::decode::target_layout(&info)?;
+    let rate = info.sample_rate;
+    Ok((info, (layout, rate)))
+}
+
+/// Opens a file that can go on without a gap: one with only sound, and of the same form.
+fn open_follower(setup: &WorkerSetup, form: SoundForm, sink: &dyn AudioSink) -> Option<(EngineDemux, EngineAudio)> {
+    let demux = EngineDemux::open_with(&setup.path, setup.include_video, &setup.start.audio_files).ok()?;
+    let selected = demux.selected_audio_stream().filter(|_| demux.selected_video().is_none())?;
+    let (info, next_form) = sound_form(&demux, selected).ok()?;
+    if next_form != form {
+        return None;
+    }
+    let audio = EngineAudio::open(&info, sink.rate(), output_layout(sink).ok()?).ok()?;
+    Some((demux, audio))
+}
+
+fn output_layout(sink: &dyn AudioSink) -> Result<player_audio::mix::Layout, String> {
+    match sink.channels() {
+        1 => Ok(player_audio::mix::Layout::Mono),
+        2 => Ok(player_audio::mix::Layout::Stereo),
+        count => Err(format!("unsupported playback layout with {count} channels")),
+    }
+}
+
+/// Plays a file, and then those that follow it.
+fn work(file: WorkerFile) {
+    let mut next = Some((file, None));
+    while let Some((file, before)) = next {
+        next = run_worker(file, before);
+    }
+}
+
+/// Plays one file. Gives the next one if that goes on where this one ends.
+fn run_worker((setup, links, announce): WorkerFile, before: Option<Follow>) -> Option<(WorkerFile, Option<Follow>)> {
     let WorkerSetup { path, kind, start, include_video, render_video } = setup;
-    let WorkerLinks { commands, state, ready, frames_tx } = links;
+    let WorkerLinks { commands, state, frames_tx } = links;
     let mut guard = PanicGuard {
         state: state.clone(),
         clean: false,
     };
     let build = || -> Result<BuiltWorker, String> {
-        let demux = EngineDemux::open_with(&path, include_video, &start.audio_files)?;
+        let (demux, audio, sink, form) = match before {
+            Some(Follow { demux, audio, sink, form }) => (demux, audio, sink, Some(form)),
+            None => {
+                let demux = EngineDemux::open_with(&path, include_video, &start.audio_files)?;
+                if let Some(selected) = demux.selected_audio_stream() {
+                    let (info, form) = sound_form(&demux, selected).map_err(|error| format!("{}: {error}", path.display()))?;
+                    let (layout, rate) = form;
+                    let open = move |channels, rate| player_audio::open_sink(&kind, channels, rate, layout.channel_mask());
+                    let has_picture = demux.selected_video().is_some();
+                    let sink = SteadySink::open(Box::new(open), layout.channels(), rate.max(1) as u32, has_picture)?;
+                    let audio = EngineAudio::open(&info, sink.rate(), output_layout(&sink)?)?;
+                    (demux, audio, Box::new(sink) as Box<dyn AudioSink>, Some(form))
+                } else {
+                    let open = |channels, rate| Ok(Box::new(NullSink::new(channels, rate)) as Box<dyn AudioSink>);
+                    let sink = SteadySink::open(Box::new(open), 2, 48_000, true)?;
+                    let rate = sink.rate();
+                    (demux, EngineAudio::silent(rate), Box::new(sink) as Box<dyn AudioSink>, None)
+                }
+            }
+        };
         let duration = demux.duration();
-        let (sink, audio) = if let Some(selected) = demux.selected_audio_stream() {
-            let info = demux.stream_info(selected).ok_or_else(|| {
-                format!("{} has no usable audio format", path.display())
-            })?;
-            let layout = player_audio::decode::target_layout(&info)?;
-            let open = move |channels, rate| player_audio::open_sink(&kind, channels, rate, layout.channel_mask());
-            let has_picture = demux.selected_video().is_some();
-            let sink = SteadySink::open(Box::new(open), layout.channels(), info.sample_rate.max(1) as u32, has_picture)?;
-            let output_layout = match sink.channels() {
-                1 => player_audio::mix::Layout::Mono,
-                2 => player_audio::mix::Layout::Stereo,
-                count => return Err(format!("unsupported playback layout with {count} channels")),
-            };
-            let audio = EngineAudio::open(&info, sink.rate(), output_layout)?;
-            (sink, audio)
-        } else {
-            let open = |channels, rate| Ok(Box::new(NullSink::new(channels, rate)) as Box<dyn AudioSink>);
-            let sink = SteadySink::open(Box::new(open), 2, 48_000, true)?;
-            let rate = sink.rate();
-            (sink, EngineAudio::silent(rate))
-        };
+        // Only sound without a picture can go on in the next file.
+        let form = form.filter(|_| demux.selected_video().is_none());
         let audio_output = demux.selected_audio_stream().map(|_| sink.backend_name());
-        let stretch = player_audio::stretch::TimeStretch::new(sink.rate(), sink.channels());
-        let output = EngineOutput {
-            sink: Box::new(sink),
-            stretch,
-            finishing: false,
-            written: 0,
-            volume: start.volume,
-            muted: start.muted,
-        };
+        let output = EngineOutput::new(sink, &start);
         let (video, video_out, video_output) = match demux.selected_video() {
             Some(stream) => {
                 let (decoder, fallback) = EngineVideo::open(demux.session(), stream, start.hwdec)?;
@@ -1023,9 +1183,10 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
             video_height,
             audio_output,
             video_output,
+            form,
         ))
     };
-    let (mut worker, duration, video_width, video_height, audio_output, video_output) =
+    let (mut worker, duration, video_width, video_height, audio_output, video_output, form) =
         match build() {
             Ok((
                 scheduler,
@@ -1034,6 +1195,7 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
                 video_height,
                 audio_output,
                 video_output,
+                form,
             )) => (
                 Worker {
                     scheduler,
@@ -1046,12 +1208,13 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
                 video_height,
                 audio_output,
                 video_output,
+                form,
             ),
             Err(message) => {
                 update(&state, |status| status.error = Some(message.clone()));
-                let _ = ready.send(Err(message));
+                announce.tell(Err(message));
                 guard.clean = true;
-                return;
+                return None;
             }
         };
     update(&state, |status| {
@@ -1062,38 +1225,76 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
         status.video_output = video_output;
         status.tracks = track_list(&worker.scheduler);
     });
-    if ready.send(Ok(())).is_err() {
+    if !announce.tell(Ok(())) {
         guard.clean = true;
-        return;
+        return None;
     }
     let start = Instant::now();
     let mut stopped = false;
+    let mut received = None;
+    let mut follower: Option<Box<WorkerFile>> = None;
+    // The file that follows, if it was opened and then something came first.
+    let mut opened = None;
     let mut published_at = f64::NEG_INFINITY;
     while !stopped {
         let now = start.elapsed().as_secs_f64();
-        while let Ok(command) = commands.try_recv() {
-            if matches!(command, WorkerCommand::Stop) {
-                stopped = true;
-                break;
+        while let Some(command) = received.take().or_else(|| commands.try_recv().ok()) {
+            match command {
+                WorkerCommand::Stop => {
+                    stopped = true;
+                    break;
+                }
+                WorkerCommand::Follow(next) => {
+                    worker.scheduler.audio_output_mut().is_followed = next.is_some() && form.is_some();
+                    if next.as_ref().map(|file| &file.0.path) != follower.as_ref().map(|file| &file.0.path) {
+                        opened = None;
+                    }
+                    follower = next;
+                }
+                command => worker.apply(&state, now, command),
             }
-            worker.apply(&state, now, command);
             published_at = f64::NEG_INFINITY;
         }
         if stopped {
             break;
         }
-        worker.scheduler.step(now);
+        let is_all_written = |worker: &Worker| {
+            worker.scheduler.state() == State::Draining && worker.scheduler.audio_output().awaits_follower()
+        };
+        // If the next file was slow to open, the device has run dry, and a step would end this one.
+        if opened.is_none() || !is_all_written(&worker) {
+            worker.scheduler.step(now);
+        }
+        if is_all_written(&worker)
+            && let (Some(form), Some(next)) = (form, follower.take())
+        {
+            opened = opened.take().or_else(|| open_follower(&next.0, form, &*worker.scheduler.audio_output().sink));
+            #[cfg(test)]
+            tests::during_hand_over(tests::HandOver::Opened);
+            // That can take a while. What was asked for meanwhile, like a pause, is for this file, so it comes first.
+            received = commands.try_recv().ok();
+            if received.is_some() {
+                follower = Some(next);
+                continue;
+            }
+            if let Some((demux, audio)) = opened.take() {
+                #[cfg(test)]
+                tests::during_hand_over(tests::HandOver::Decided);
+                guard.clean = true;
+                let sink = worker.scheduler.into_audio_output().sink;
+                return Some((*next, Some(Follow { demux, audio, sink, form })));
+            }
+            // It is opened again after the end, with all that belongs to a new file.
+            worker.scheduler.audio_output_mut().is_followed = false;
+        }
         let now = start.elapsed().as_secs_f64();
         if now - published_at >= STATUS_PUBLISH_INTERVAL || parked(worker.scheduler.state()) {
             worker.publish(&state, now);
             published_at = now;
         }
         if parked(worker.scheduler.state()) {
-            match commands.recv() {
-                Ok(WorkerCommand::Stop) => stopped = true,
-                Ok(command) => worker.apply(&state, start.elapsed().as_secs_f64(), command),
-                Err(_) => stopped = true,
-            }
+            received = commands.recv().ok();
+            stopped = received.is_none();
             continue;
         }
         let deadline = worker
@@ -1105,16 +1306,13 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
             .min(publish_due)
             .clamp(0.0, MAX_WAIT_SECONDS);
         match commands.recv_timeout(Duration::from_secs_f64(wait)) {
-            Ok(WorkerCommand::Stop) => stopped = true,
-            Ok(command) => {
-                worker.apply(&state, start.elapsed().as_secs_f64(), command);
-                published_at = f64::NEG_INFINITY;
-            }
+            Ok(command) => received = Some(command),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => stopped = true,
         }
     }
     guard.clean = true;
+    None
 }
 
 fn parked(state: State) -> bool {
@@ -1216,7 +1414,7 @@ impl Worker {
             }
             WorkerCommand::SelectAudio(stream) => self.scheduler.send(Command::SwitchAudio(stream)),
             WorkerCommand::DisableAudio => self.scheduler.send(Command::DisableAudio),
-            WorkerCommand::Stop => {}
+            WorkerCommand::Stop | WorkerCommand::Follow(_) => {}
             WorkerCommand::SelectSub(selected) => self.scheduler.select_sub(selected),
             WorkerCommand::AddSub(path, reply) => {
                 let result = EngineSub::open_external(&path)
@@ -1373,6 +1571,10 @@ fn track_list(scheduler: &EngineScheduler) -> Vec<TrackInfo> {
     tracks
 }
 
+fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn update(state: &Arc<Mutex<EngineStatus>>, apply: impl FnOnce(&mut EngineStatus)) {
     if let Ok(mut guard) = state.lock() {
         apply(&mut guard);
@@ -1459,7 +1661,7 @@ mod tests {
         let packet = |pts: f64, value: i16| Packet {
             stream: 0, kind: StreamKind::Audio, pts: Some(pts), pts_ticks: None, duration: Some(0.01),
             payload: (0..441).flat_map(|_| value.to_le_bytes()).collect(),
-            part: None,
+            part: None, trim: (0.0, 0.0),
         };
         let mut audio = EngineAudio::open(&info, 48_000, player_audio::mix::Layout::Mono).unwrap();
         audio.send(packet(1.0, 12_000)).unwrap();
@@ -1478,7 +1680,7 @@ mod tests {
         let input: Vec<f32> = (0..8000).map(|i| (2.0 * std::f32::consts::PI * 200.0 * i as f32 / 8000.0).sin()).collect();
         for speed in [0.5, 1.0, 2.0] {
             let samples = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let mut output = EngineOutput { sink: Box::new(SampleSink(samples.clone())), written: 0, volume: 1.0, muted: false, stretch: player_audio::stretch::TimeStretch::new(8000, 1), finishing: false };
+            let mut output = EngineOutput::new(Box::new(SampleSink(samples.clone())), &StartState::default());
             output.set_speed(speed).unwrap();
             for (index, chunk) in input.chunks(320).enumerate() {
                 output.push(AudioChunk { pts: index as f64 * 0.04, stream: 0, channels: 1, rate: 8000, samples: chunk.to_vec() }).unwrap();
@@ -1512,14 +1714,7 @@ mod tests {
 
     #[test]
     fn flushing_queued_audio_keeps_the_device_position() {
-        let mut output = EngineOutput {
-            sink: Box::new(QueueSink { queued: 0 }),
-            stretch: player_audio::stretch::TimeStretch::new(48_000, 2),
-            finishing: false,
-            written: 0,
-            volume: 1.0,
-            muted: false,
-        };
+        let mut output = EngineOutput::new(Box::new(QueueSink { queued: 0 }), &StartState::default());
         output
             .push(AudioChunk {
                 pts: 0.0,
@@ -1732,6 +1927,306 @@ mod tests {
             assert!(status.error.is_none(), "{status:?}");
             let sound = status.tracks.iter().find(|track| track.kind == TrackKind::Audio).unwrap();
             assert!(sound.external && sound.selected && sound.codec == "mp3", "{sound:?}");
+        }
+    }
+
+    /// Keeps what is written, and counts how often it had run empty before or was told of an end.
+    struct TapeSink {
+        null: NullSink,
+        tape: Arc<Mutex<(Vec<f32>, u32)>>,
+    }
+
+    impl AudioSink for TapeSink {
+        fn write(&mut self, frames: &[f32]) -> Result<(), String> {
+            let mut tape = self.tape.lock().unwrap();
+            tape.1 += u32::from(!tape.0.is_empty() && self.null.queued_frames() == 0);
+            tape.0.extend(frames);
+            self.null.write(frames)
+        }
+        fn channels(&self) -> usize { self.null.channels() }
+        fn rate(&self) -> u32 { self.null.rate() }
+        fn queued_frames(&self) -> u64 { self.null.queued_frames() }
+        fn pause(&mut self) -> Result<(), String> { self.null.pause() }
+        fn resume(&mut self) -> Result<(), String> { self.null.resume() }
+        fn flush(&mut self) -> Result<(), String> { self.null.flush() }
+        fn finish(&mut self) -> Result<(), String> {
+            self.tape.lock().unwrap().1 += 1;
+            Ok(())
+        }
+    }
+
+    /// A mono file with 16 bits.
+    fn write_wav(name: &str, rate: u32, samples: &[i16]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("{}-{name}.wav", std::process::id()));
+        let size = samples.len() as u32 * 2;
+        let mut bytes = [b"RIFF".as_slice(), &(36 + size).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &[1, 0, 1, 0]].concat();
+        bytes.extend([rate.to_le_bytes(), (rate * 2).to_le_bytes()].concat());
+        bytes.extend([&[2, 0, 16, 0], b"data".as_slice(), &size.to_le_bytes()].concat());
+        bytes.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_next_song_follows_without_a_gap() {
+        let music: Vec<i16> = (0..24_000).map(|at| (at * 7 % 30_000 + 1) as i16).collect();
+        let (first, second) = (write_wav("first", 48_000, &music[..14_321]), write_wav("second", 48_000, &music[14_321..]));
+        let (mut engine, setup, links) = SchedulerEngine::prepare(&first, SinkKind::Null, StartState::default(), true, false);
+        let (ready, _is_ready) = mpsc::channel();
+        engine.follow_with(&second, SinkKind::Null, StartState::default());
+        let ending = thread::spawn(move || {
+            let (path, engine) = loop {
+                if engine.snapshot().is_followed {
+                    break engine.into_follower().expect("a file follows");
+                }
+                thread::sleep(StdDuration::from_millis(2));
+            };
+            let status = poll_until(&engine, StdDuration::from_secs(5), |status| status.ended);
+            (path, status)
+        });
+        let demux = EngineDemux::open(&first).unwrap();
+        let (info, form) = sound_form(&demux, demux.selected_audio_stream().unwrap()).unwrap();
+        let tape = Arc::new(Mutex::new((Vec::new(), 0)));
+        let sink = Box::new(TapeSink { null: NullSink::new(1, 48_000), tape: tape.clone() });
+        let audio = EngineAudio::open(&info, 48_000, form.0).unwrap();
+        let follow = Some(Follow { demux, audio, sink, form });
+        let (next, follow) = run_worker((setup, links, Announce::Ready(ready)), follow).expect("the second file follows");
+        assert_eq!(tape.lock().unwrap().1, 0, "the device was told of an end");
+        assert!(run_worker(next, follow).is_none());
+        let (path, status) = ending.join().unwrap();
+        assert_eq!(path, second);
+        assert!((status.position - 9_679.0 / 48_000.0).abs() < 0.02, "the second file ends at {}", status.position);
+        let tape = tape.lock().unwrap();
+        assert_eq!(tape.0.len(), music.len());
+        assert!(tape.0.iter().zip(&music).all(|(heard, sample)| (heard * 32_768.0 - f32::from(*sample)).abs() < 0.01));
+        for path in [first, second] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// The sound of a film that is played from the start, and from `seek` on once it runs.
+    fn heard(film: &Path, seek: Option<f64>) -> Vec<f32> {
+        let (ready, _is_ready) = mpsc::channel();
+        let (engine, setup, links) = SchedulerEngine::prepare(film, SinkKind::Null, StartState::default(), true, false);
+        let demux = EngineDemux::open(film).unwrap();
+        let (info, form) = sound_form(&demux, demux.selected_audio_stream().unwrap()).unwrap();
+        let audio = EngineAudio::open(&info, 48_000, form.0).unwrap();
+        let tape = Arc::new(Mutex::new((Vec::new(), 0)));
+        let sink = Box::new(TapeSink { null: NullSink::new(1, 48_000), tape: tape.clone() });
+        let person = thread::spawn(move || {
+            if let Some(seek) = seek {
+                poll_until(&engine, StdDuration::from_secs(5), |status| status.position > 0.2);
+                engine.seek(seek, SeekPrecision::Exact);
+            }
+            poll_until(&engine, StdDuration::from_secs(10), |status| status.ended)
+        });
+        assert!(run_worker((setup, links, Announce::Ready(ready)), Some(Follow { demux, audio, sink, form })).is_none());
+        let status = person.join().unwrap();
+        assert!(status.error.is_none() && status.damage.is_none(), "{status:?}");
+        std::mem::take(&mut tape.lock().unwrap().0)
+    }
+
+    /// The pictures of two of these are 0.8 s behind their sound in the file, so a keyframe comes after the sound for it.
+    #[test]
+    fn the_sound_after_a_seek_is_whole() {
+        let films = ["chirp.mkv", "late-picture.mkv", "late-picture-no-index.mkv"];
+        let runs = films.map(|film| [None, Some(0.0), Some(1.1), Some(2.2)].map(|seek| (film, seek)));
+        let runs: Vec<_> = runs.into_iter().flatten().map(|(film, seek)| (film, seek, thread::spawn(move || heard(&media_fixture(film), seek)))).collect();
+        let runs: Vec<_> = runs.into_iter().map(|(film, seek, run)| (film, seek, run.join().unwrap())).collect();
+        let whole = &runs[0].2;
+        for (film, seek, tape) in &runs {
+            // The times in an MKV are rounded to 1 ms, so a seek can be off by that.
+            let from = seek.map_or(0, |seek| (seek * 48_000.0).round() as usize + 48);
+            let (end, tail) = (&whole[from..], &tape[tape.len().saturating_sub(whole.len() - from)..]);
+            assert_eq!(tail.len(), end.len(), "{film} {seek:?}");
+            let worst = tail.iter().zip(end).map(|(heard, sound)| (heard - sound).abs()).fold(0.0, f32::max);
+            // An MP3 packet can need the ones before it, so the first ones after a seek are not exact.
+            assert!(worst < 0.02, "{film} {seek:?}: the sound differs by {worst}");
+        }
+    }
+
+    /// Where a file is about to follow another one.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum HandOver {
+        /// The file that follows is open.
+        Opened,
+        /// Nothing can hold it back now, but nobody knows of it yet.
+        Decided,
+    }
+
+    type Interruption = (HandOver, Box<dyn FnOnce()>);
+
+    thread_local! {
+        static INTERRUPTION: std::cell::RefCell<Option<Interruption>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Lets a test act right then, in the thread of the worker.
+    pub(super) fn during_hand_over(at: HandOver) {
+        let interruption = INTERRUPTION.with_borrow_mut(|next| next.take_if(|(when, _)| *when == at));
+        if let Some((_, act)) = interruption {
+            act();
+        }
+    }
+
+    /// The part of the player that asks for the files.
+    struct Person {
+        engine: Option<SchedulerEngine>,
+        start: StartState,
+        next: Option<PathBuf>,
+        is_paused: bool,
+    }
+
+    impl Person {
+        fn ask_for_next(&mut self) {
+            let Some(engine) = &mut self.engine else { return };
+            match self.next.as_ref().filter(|_| !self.is_paused) {
+                Some(next) => engine.follow_with(next, SinkKind::Null, self.start.clone()),
+                None => engine.unfollow(),
+            }
+        }
+
+        fn tell_all(&self) {
+            let Some(engine) = &self.engine else { return };
+            engine.set_volume(self.start.volume);
+            engine.set_muted(self.start.muted);
+            engine.set_paused(self.is_paused);
+        }
+    }
+
+    /// Plays a file that another one is to follow. When that is about to happen, `act` is done. Gives the file that did
+    /// follow, and what it was like at first and at its end.
+    fn interrupted(files: &[PathBuf; 3], at: HandOver, act: fn(&mut Person, &PathBuf)) -> Option<(PathBuf, EngineStatus, EngineStatus)> {
+        let (mut engine, setup, links) = SchedulerEngine::prepare(&files[0], SinkKind::Null, StartState::default(), false, false);
+        engine.follow_with(&files[1], SinkKind::Null, StartState::default());
+        let person = Person { engine: Some(engine), start: StartState::default(), next: Some(files[1].clone()), is_paused: false };
+        let shared = Arc::new(Mutex::new(person));
+        let (ready, _is_ready) = mpsc::channel();
+        let (over, is_over) = mpsc::channel();
+        let (acting, third) = (shared.clone(), files[2].clone());
+        let mut person = shared.lock().unwrap();
+        let worker = thread::spawn(move || {
+            let act = move || {
+                let mut person = acting.lock().unwrap();
+                act(&mut person, &third);
+                person.ask_for_next();
+            };
+            INTERRUPTION.set(Some((at, Box::new(act))));
+            work((setup, links, Announce::Ready(ready)));
+            assert!(INTERRUPTION.take().is_none(), "nothing followed");
+            over.send(()).unwrap();
+        });
+        person.engine.as_mut().unwrap().worker = Some(worker);
+        drop(person);
+        let wait = |what: &str, is_there: &dyn Fn(&EngineStatus) -> bool| {
+            let deadline = Instant::now() + StdDuration::from_secs(5);
+            loop {
+                let mut person = shared.lock().unwrap();
+                let status = person.engine.as_ref()?.snapshot();
+                if is_there(&status) {
+                    return Some(status);
+                }
+                assert!(Instant::now() < deadline, "{what}: {status:?}");
+                if status.paused && person.is_paused {
+                    // It was in time for the first file, whose end is still in the device. The person goes on.
+                    assert!(status.position > 0.0, "{status:?}");
+                    person.is_paused = false;
+                    person.tell_all();
+                }
+                person.ask_for_next();
+                drop(person);
+                thread::sleep(StdDuration::from_millis(1));
+            }
+        };
+        let followed = wait("the first file ends", &|status| status.ended).and_then(|status| {
+            let mut person = shared.lock().unwrap();
+            let next = person.engine.take().unwrap().into_follower();
+            assert_eq!(next.is_some(), status.is_followed);
+            let (path, engine) = next?;
+            person.engine = Some(engine).filter(|_| person.next.as_ref() == Some(&path));
+            person.next = None;
+            person.tell_all();
+            let is_paused = person.is_paused;
+            drop(person);
+            let Some(first) = wait("the second file is as asked for", &|status| status.paused == is_paused && status.seek_generation == 0) else {
+                return Some((path, EngineStatus::default(), EngineStatus::default()));
+            };
+            thread::sleep(StdDuration::from_millis(20));
+            {
+                let mut person = shared.lock().unwrap();
+                assert!(!is_paused || person.engine.as_ref().unwrap().snapshot().position < 0.1);
+                person.is_paused = false;
+                person.tell_all();
+            }
+            let last = wait("the second file ends", &|status| status.ended).unwrap();
+            Some((path, first, last))
+        });
+        shared.lock().unwrap().engine = None;
+        is_over.recv_timeout(StdDuration::from_secs(5)).expect("the worker ends");
+        followed
+    }
+
+    #[test]
+    fn what_is_asked_for_while_a_file_is_about_to_follow_holds() {
+        let files = ["asked-1", "asked-2", "asked-3"].map(|name| write_wav(name, 48_000, &[9; 9_600]));
+        let [_, second, third] = files.clone();
+        let run = |at, act: fn(&mut Person, &PathBuf)| interrupted(&files, at, act);
+        for at in [HandOver::Opened, HandOver::Decided] {
+            let changed = run(at, |person, _| {
+                (person.start.volume, person.start.muted) = (0.5, true);
+                person.tell_all();
+            });
+            let (path, _, last) = changed.expect("a file follows");
+            assert!(path == second && last.volume == 0.5 && last.muted && (last.position - 0.2).abs() < 0.02, "{at:?}: {last:?}");
+
+            let paused = run(at, |person, _| {
+                person.is_paused = true;
+                person.tell_all();
+            });
+            let (path, first, last) = paused.expect("a file follows");
+            assert!(path == second && first.paused == (at == HandOver::Decided) && !last.paused, "{at:?}: {first:?}, {last:?}");
+
+            let sought = run(at, |person, _| person.engine.as_ref().unwrap().seek(0.05, SeekPrecision::Exact));
+            assert!(sought.is_some_and(|(path, ..)| path == second), "{at:?}");
+
+            // Once it is decided, the file that follows isn't the one that was asked for last, so that is opened anew.
+            let other = run(at, |person, third| person.next = Some(third.clone()));
+            assert_eq!(other.map(|(path, ..)| path), Some(if at == HandOver::Opened { &third } else { &second }).cloned(), "{at:?}");
+            let none = run(at, |person, _| person.next = None);
+            assert_eq!(none.map(|(path, ..)| path), Some(&second).filter(|_| at == HandOver::Decided).cloned(), "{at:?}");
+
+            let closed = run(at, |person, _| {
+                // It waits for the worker, which is here.
+                let engine = person.engine.take();
+                thread::spawn(move || drop(engine));
+                thread::sleep(StdDuration::from_millis(50));
+            });
+            assert!(closed.is_none(), "{at:?}");
+        }
+        for path in files {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_of_another_form_does_not_follow() {
+        let (first, other_rate) = (write_wav("form", 48_000, &[9; 9_600]), write_wav("rate", 44_100, &[9; 9_600]));
+        for next in [&other_rate, &PathBuf::from(fixture("h264.mp4")), &PathBuf::from("/nothing.wav")] {
+            let mut engine = SchedulerEngine::load_audio_only(&first, SinkKind::Null, StartState::default()).unwrap();
+            engine.follow_with(next, SinkKind::Null, StartState::default());
+            let status = poll_until(&engine, StdDuration::from_secs(5), |status| status.ended);
+            assert!(!status.is_followed && !status.failed, "{next:?}");
+            assert!((status.position - 0.2).abs() < 0.02, "{next:?}: the file ends at {}", status.position);
+            assert!(engine.into_follower().is_none());
+        }
+        // One that isn't wanted any more doesn't either, and a seek back from the end still works.
+        let mut engine = SchedulerEngine::load_audio_only(&first, SinkKind::Null, StartState::default()).unwrap();
+        engine.follow_with(&first, SinkKind::Null, StartState::default());
+        engine.unfollow();
+        assert!(!poll_until(&engine, StdDuration::from_secs(5), |status| status.ended).is_followed);
+        engine.seek(0.1, SeekPrecision::Exact);
+        assert!(!poll_until(&engine, StdDuration::from_secs(5), |status| !status.ended).failed);
+        for path in [first, other_rate] {
+            std::fs::remove_file(path).unwrap();
         }
     }
 
@@ -2170,14 +2665,7 @@ mod tests {
         let rate = info.sample_rate as u32;
         let audio = EngineAudio::open(&info, rate, player_audio::mix::Layout::Stereo).expect("audio decoder");
         let sound = std::rc::Rc::new(std::cell::Cell::new(0));
-        let output = EngineOutput {
-            sink: Box::new(ListeningSink { null: NullSink::new(2, rate), sound: sound.clone() }),
-            stretch: player_audio::stretch::TimeStretch::new(rate, 2),
-            finishing: false,
-            written: 0,
-            volume: 1.0,
-            muted: false,
-        };
+        let output = EngineOutput::new(Box::new(ListeningSink { null: NullSink::new(2, rate), sound: sound.clone() }), &StartState::default());
         let stream = demux.selected_video().expect("video stream");
         let (video, _) = EngineVideo::open(demux.session(), stream, player_media::HwRequest::None).expect("video decoder");
         let (frames_tx, _frames_rx) = mpsc::sync_channel(PRESENTED_CHANNEL_DEPTH);

@@ -20,6 +20,8 @@ pub struct Packet {
     pub pts: Option<f64>,
     pub pts_ticks: Option<i64>,
     pub duration: Option<f64>,
+    /// How many seconds of its sound aren't to be heard, at the start and at the end.
+    pub trim: (f64, f64),
     pub payload: Vec<u8>,
     pub part: Option<Arc<StreamInfo>>,
 }
@@ -176,6 +178,12 @@ const SEEK_TIME_ROUNDING: f64 = 0.001;
 const STEP_WITHOUT_PICTURE: f64 = 1.0 / 24.0;
 const SEEK_AUDIO_PRIMING: f64 = 0.2;
 const SEEK_PREROLL_CHUNKS: u64 = 8;
+/// How many seconds without sound are left after a seek. A block of sound can hold as many, and another seek takes time.
+const SOUND_LEFT_OUT: f64 = 0.25;
+const SOUND_MARGIN: f64 = 0.5;
+/// How far the sound after a seek is looked for, which costs time if there is none.
+const SOUND_SEARCH_PACKETS: usize = 1024;
+const SOUND_SEARCH_SECONDS: f64 = 5.0;
 const SUBTITLE_PRIME_WINDOW: f64 = 30.0;
 const SUBTITLE_PRIME_PACKETS: usize = 8192;
 /// Frames are stored out of order, so subtitles before the target can follow a frame slightly after it.
@@ -204,10 +212,11 @@ pub struct Scheduler<D, A, V, AO, VO> {
     machine: Machine,
     clock: MasterClock,
     demux: D,
-    /// The sound that was read while looking for video, and then the end if it came. It is handled before anything new
-    /// is read.
+    /// The sound that was read while looking for video, and then the end if it came, or what was read while looking for
+    /// sound. It is handled before anything new is read.
     read_ahead: std::collections::VecDeque<DemuxEvent>,
     read_ahead_bytes: usize,
+    pictures_ahead: usize,
     audio: A,
     video: V,
     audio_out: AO,
@@ -271,6 +280,7 @@ where
             demux,
             read_ahead: std::collections::VecDeque::new(),
             read_ahead_bytes: 0,
+            pictures_ahead: 0,
             audio,
             video,
             audio_out,
@@ -430,6 +440,7 @@ where
         };
         if let DemuxEvent::Packet(packet) = &event {
             self.read_ahead_bytes -= packet.payload.len();
+            self.pictures_ahead -= usize::from(packet.kind == StreamKind::Video);
         }
         event
     }
@@ -442,6 +453,7 @@ where
             && !self.prerolling_video
             && !self.video_finished
             && self.read_ahead_bytes < VIDEO_SEARCH_BYTES
+            && self.pictures_ahead == 0
             && self.pending_frames.len() < AUDIO_SEARCH_FRAMES
             && self.pending_frames.back().is_none_or(|frame| frame.pts < due_by)
     }
@@ -458,8 +470,7 @@ where
             }
             match self.read_demux() {
                 DemuxEvent::Packet(packet) if packet.kind == StreamKind::Audio => {
-                    self.read_ahead_bytes += packet.payload.len();
-                    self.read_ahead.push_back(DemuxEvent::Packet(packet));
+                    self.keep(DemuxEvent::Packet(packet), false);
                 }
                 DemuxEvent::Packet(packet) => {
                     video_packets += usize::from(packet.kind == StreamKind::Video);
@@ -634,6 +645,10 @@ where
 
     pub fn audio_output_mut(&mut self) -> &mut AO {
         &mut self.audio_out
+    }
+
+    pub(crate) fn into_audio_output(self) -> AO {
+        self.audio_out
     }
 
     pub(crate) fn video_decoder(&self) -> &V {
@@ -908,6 +923,10 @@ where
             return true;
         }
         let sought = self.seek_demux(target).is_ok();
+        if sought {
+            self.last_picture = None;
+            self.look_for_sound(target, precision);
+        }
         // Everything after a later target is still to be read, so it is only slower to reach.
         if !sought && target <= self.audio_cursor.max(self.video_cursor) {
             return false;
@@ -944,7 +963,6 @@ where
         self.prerolling_video = false;
         self.output_cursor = target;
         if sought {
-            self.last_picture = None;
             self.audio_cursor = target;
             self.video_cursor = target;
         }
@@ -1000,6 +1018,13 @@ where
                 }
                 DemuxEvent::Eof => {
                     self.eof_seen = true;
+                    match self.audio.finish() {
+                        Ok(chunks) => _ = self.queue_sound_from(target, chunks),
+                        Err(message) => {
+                            self.fail(message);
+                            return;
+                        }
+                    }
                     let frames = self.finish_video();
                     self.queue_from(target, frames);
                     if self.fail_fruitless() {
@@ -1127,6 +1152,88 @@ where
         Ok(())
     }
 
+    /// Some files have the sound for a picture far before it, because the encoder held back the picture. A seek goes to
+    /// a keyframe, so that sound would be missing. If it is, reading starts earlier, and of the picture what comes
+    /// before the keyframe is dropped.
+    fn look_for_sound(&mut self, target: f64, precision: SeekPrecision) {
+        if !self.demux.has_video() || !self.has_active_audio() {
+            return;
+        }
+        let Some((keyframe, sound)) = self.read_to_sound(target) else { return };
+        let start = if precision == SeekPrecision::Keyframe { keyframe } else { target };
+        let missing = sound - start;
+        if missing <= SOUND_LEFT_OUT || self.demux.seek((start - missing - SOUND_MARGIN).max(0.0)).is_err() {
+            return;
+        }
+        self.clear_read_ahead();
+        self.last_picture = None;
+        for _ in 0..SEEK_PUMP_LIMIT {
+            match self.read_demux() {
+                DemuxEvent::Packet(packet) if packet.kind == StreamKind::Video => {
+                    if packet.pts.is_some_and(|pts| pts >= keyframe) {
+                        // First, because it says where playback starts.
+                        self.keep(DemuxEvent::Packet(packet), true);
+                        return;
+                    }
+                }
+                event @ DemuxEvent::Packet(_) => self.keep(event, false),
+                DemuxEvent::Damaged(_) => {}
+                DemuxEvent::Eof | DemuxEvent::Error(_) => break,
+            }
+        }
+        // The keyframe isn't there any more, so this is damaged.
+        self.clear_read_ahead();
+        let _ = self.demux.seek(target);
+    }
+
+    /// Reads on until there is a picture and sound, and keeps it all for playback. Gives their times.
+    fn read_to_sound(&mut self, target: f64) -> Option<(f64, f64)> {
+        let (mut picture, mut sound) = (None, None);
+        let mut has_picture = false;
+        for _ in 0..SOUND_SEARCH_PACKETS {
+            let event = self.read_demux();
+            let mut is_over = !matches!(event, DemuxEvent::Packet(_));
+            if let DemuxEvent::Packet(packet) = &event {
+                match packet.kind {
+                    StreamKind::Video => {
+                        picture = picture.or(packet.pts.filter(|_| !has_picture));
+                        has_picture = true;
+                        is_over = packet.pts.is_some_and(|pts| pts > target + SOUND_SEARCH_SECONDS);
+                    }
+                    StreamKind::Audio if packet.stream == self.demux.selected_audio() => sound = sound.or(packet.pts),
+                    _ => {}
+                }
+            }
+            self.keep(event, false);
+            if is_over || self.read_ahead_bytes > VIDEO_SEARCH_BYTES {
+                break;
+            }
+            if let Some(sound) = sound.filter(|_| has_picture) {
+                return picture.map(|picture| (picture, sound));
+            }
+        }
+        None
+    }
+
+    /// Keeps what was read for later.
+    fn keep(&mut self, event: DemuxEvent, is_first: bool) {
+        if let DemuxEvent::Packet(packet) = &event {
+            self.read_ahead_bytes += packet.payload.len();
+            self.pictures_ahead += usize::from(packet.kind == StreamKind::Video);
+        }
+        if is_first {
+            self.read_ahead.push_front(event);
+        } else {
+            self.read_ahead.push_back(event);
+        }
+    }
+
+    fn clear_read_ahead(&mut self) {
+        self.read_ahead.clear();
+        self.read_ahead_bytes = 0;
+        self.pictures_ahead = 0;
+    }
+
     fn seek_and_drop_read(&mut self, seconds: f64) -> Result<(), String> {
         self.demux.seek(seconds).or_else(|error| {
             // Some readers refuse a time beyond the end. From close to the end, there is little left to read.
@@ -1136,8 +1243,7 @@ where
             }
             self.demux.seek(near_end)
         })?;
-        self.read_ahead.clear();
-        self.read_ahead_bytes = 0;
+        self.clear_read_ahead();
         Ok(())
     }
 
@@ -1160,22 +1266,13 @@ where
                 if let Err(message) = self.audio.send(packet) && self.leave_out(message) {
                     return true;
                 }
-                let chunks = match self.audio.finish() {
-                    Ok(chunks) => chunks,
+                // The packets follow each other, so the decoder joins them, however exact their times are.
+                match self.audio.drain() {
+                    Ok(chunks) => *have_audio |= self.queue_sound_from(target, chunks),
                     Err(message) => {
                         self.fail(message);
                         return true;
                     }
-                };
-                self.has_decoded |= !chunks.is_empty();
-                for chunk in chunks {
-                    let end = chunk.pts + chunk_duration(&chunk);
-                    self.audio_cursor = end;
-                    if end <= target {
-                        continue;
-                    }
-                    *have_audio = true;
-                    self.audio_backlog.push_back(chunk);
                 }
             }
             StreamKind::Subtitle => self.feed_sub(packet),
@@ -1192,6 +1289,21 @@ where
             _ => {}
         }
         *self.machine.state() == State::Error
+    }
+
+    /// Queues what is heard after a seek to `target`. Returns whether that is anything.
+    fn queue_sound_from(&mut self, target: f64, chunks: Vec<AudioChunk>) -> bool {
+        self.has_decoded |= !chunks.is_empty();
+        let mut has_any = false;
+        for chunk in chunks {
+            let end = chunk.pts + chunk_duration(&chunk);
+            self.audio_cursor = end;
+            if end > target {
+                has_any = true;
+                self.audio_backlog.push_back(chunk);
+            }
+        }
+        has_any
     }
 
     /// Queues the frame a seek to `target` lands on and those after it. Returns whether a frame at or after the target

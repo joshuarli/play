@@ -337,7 +337,8 @@ mod builder {
                 }
             }
 
-            let dur = block_dur.saturating_sub(self.trim_start).saturating_sub(self.trim_end);
+            let trim_end = trim_end.min(block_dur.saturating_sub(trim_start));
+            let dur = block_dur.saturating_sub(trim_start).saturating_sub(trim_end);
 
             PacketBuilder { track_id, pts, dur: HasDur(dur), buf, dts, trim_start, trim_end }
         }
@@ -464,5 +465,29 @@ mod tests {
         assert_eq!(pkt_ref.trim_start, Duration::new(20));
         assert_eq!(pkt_ref.trim_end, Duration::new(10));
         assert_eq!(&pkt_ref.data, &[5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn verify_trimmed_dur() {
+        // The time, the length and the end of the stream, and what stays and is trimmed at the start and at the end.
+        for (pts, dur, end, expected) in [
+            (100, 50, None, (50, 0, 0)),
+            (-20, 50, None, (30, 20, 0)),
+            (-60, 50, None, (0, 50, 0)),
+            (100, 50, Some(130), (30, 0, 20)),
+            (100, 50, Some(150), (50, 0, 0)),
+            (100, 50, Some(80), (0, 0, 50)),
+            (-20, 50, Some(10), (10, 20, 20)),
+            (-60, 50, Some(-55), (0, 50, 0)),
+        ] {
+            let pkt = PacketBuilder::new()
+                .track_id(1)
+                .pts(Timestamp::new(pts))
+                .trimmed_dur(Duration::new(dur), end.map(Timestamp::new))
+                .data(vec![])
+                .build();
+            let trimmed = (pkt.dur, pkt.trim_start, pkt.trim_end);
+            assert_eq!(trimmed, (Duration::new(expected.0), Duration::new(expected.1), Duration::new(expected.2)), "{pts} {dur} {end:?}");
+        }
     }
 }

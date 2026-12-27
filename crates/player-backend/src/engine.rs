@@ -1,7 +1,7 @@
 use crate::overlay::{OverlayRenderer, Scene};
-use player_engine::{video::PresentedFrame, EngineStatus, SchedulerEngine, SeekPrecision, TrackKind};
+use player_engine::{video::PresentedFrame, EngineStatus, SchedulerEngine, SeekPrecision, SinkKind, StartState, TrackKind};
 pub use player_overlay::{DisplayList, OverlayImage};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_OSD_DURATION: Duration = Duration::from_millis(1000);
@@ -26,6 +26,20 @@ impl EngineBackend {
             message: None,
             overlay: None,
         }
+    }
+
+    /// Lets this file go on without a gap where the one that plays ends, if both have only sound, and of the same form.
+    pub fn follow_with(&mut self, path: &Path, kind: SinkKind, start: StartState) {
+        self.engine.follow_with(path, kind, start);
+    }
+
+    pub fn unfollow(&mut self) {
+        self.engine.unfollow();
+    }
+
+    /// The file that goes on where this one ended, if it does.
+    pub fn into_follower(self) -> Option<(PathBuf, SchedulerEngine)> {
+        self.engine.into_follower()
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -187,7 +201,6 @@ fn subtitles_selected(status: &EngineStatus) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use player_audio::sink::SinkKind;
 
     fn fixture(name: &str) -> String {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

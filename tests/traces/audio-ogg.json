@@ -7,7 +7,7 @@
   "samplerate": 48000
  },
  "chapters": [],
- "duration": 3.01,
+ "duration": 3.0,
  "eof-reason": "eof",
  "error-bad-seek": "invalid parameter",
  "error-bogus-property": "property not found",

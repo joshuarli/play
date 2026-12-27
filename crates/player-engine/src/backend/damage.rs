@@ -84,14 +84,7 @@ fn play(path: &Path) -> Result<Playback, String> {
         None => EngineAudio::silent(rate),
     };
     let channels = layout.channels();
-    let output = EngineOutput {
-        sink: Box::new(TestSink { speaker: speaker.clone(), channels, rate }),
-        written: 0,
-        volume: 1.0,
-        muted: false,
-        stretch: player_audio::stretch::TimeStretch::new(rate, channels),
-        finishing: false,
-    };
+    let output = EngineOutput::new(Box::new(TestSink { speaker: speaker.clone(), channels, rate }), &StartState::default());
     let (frames_tx, frames_rx) = mpsc::sync_channel(1024);
     let video = match demux.selected_video() {
         Some(stream) => EngineVideo::open(demux.session(), stream, player_media::HwRequest::None)?.0,

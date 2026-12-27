@@ -9,6 +9,7 @@ pub mod tracks;
 pub mod video;
 
 pub use backend::{EngineStatus, SchedulerEngine, StartState};
+pub use player_audio::sink::SinkKind;
 pub use sub::{TrackInfo, TrackKind};
 
 pub use clock::{judge_frame, rescale_to_seconds, ClockMode, FrameVerdict, MasterClock, NOPTS};

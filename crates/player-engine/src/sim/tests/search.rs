@@ -178,6 +178,7 @@ impl Session {
                 duration: Some(end - start),
                 payload: format!("cue {index}").into_bytes(),
                 part: None,
+                trim: (0.0, 0.0),
             });
         }
         // Subtitles come before the frames and sound of the same time. The rest keeps its order.
@@ -301,7 +302,7 @@ fn check(session: &Session) -> Result<(), String> {
         let delivered_before = h.sim.video_output().delivered.len();
         let pushed_before = h.sim.audio_output().log.len();
         let (next_frame, flushes) = (h.storage.borrow().next_id, h.storage.borrow().flushes);
-        let failed_before = h.sim.demux().failed_seeks;
+        let seeks_before = h.sim.demux().failed_seeks.len();
 
         h.sim.audio_output_mut().consume(wait);
         h.sim.step(h.now);
@@ -321,7 +322,10 @@ fn check(session: &Session) -> Result<(), String> {
             return fail("seeks completed out of order");
         }
         completed = stats.seek_completed_generation;
-        if h.sim.demux().failed_seeks > failed_before && target.is_some() {
+        // After one that worked, a second one may look for sound before the keyframe. If that fails, the first one holds.
+        let seeks = &h.sim.demux().failed_seeks[seeks_before..];
+        let was_refused = if restarts == 1 { seeks.first() == Some(&true) } else { seeks.contains(&true) };
+        if was_refused && target.is_some() {
             // Playback goes on where it was, or reads on to the exact target.
             target = (stats.seeks_failed == before.seeks_failed).then_some(exact);
             if target.is_none() && restarts == 1 && batch.len() == 1 {
@@ -336,7 +340,7 @@ fn check(session: &Session) -> Result<(), String> {
             }
         }
         let sought = target.filter(|_| restarts == 1);
-        let reads_on = target.is_some() && h.sim.demux().failed_seeks > failed_before;
+        let reads_on = target.is_some() && was_refused;
         if h.storage.borrow().flushes > flushes || reads_on {
             let from = target.unwrap_or(position_before.min(position));
             shown = Shown { from_delivery: delivered_before, from_frame: if reads_on { 0 } else { next_frame }, from_pts: if is_whole { newest_at(from).unwrap_or(from) } else { f64::NEG_INFINITY } };

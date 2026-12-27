@@ -247,6 +247,8 @@ impl LogicalStream {
                 let page_start_ts_raw = page_end_ts.saturating_sub(total_pkt_dur);
 
                 if is_single_page_stream {
+                    let total_pkt_discard = total_pkt_discard.max(self.mapper.start_delay());
+
                     // In a single-page stream that begins at t = 0, the page end timestamp is the
                     // exact length of valid (no delay or padding) frames. Therefore, the page start
                     // timestamp is known to be equal to -delay frames. All additional frames are
@@ -256,7 +258,7 @@ impl LogicalStream {
                     // whether frames should be discarded from the start or the end of the stream.
                     // Therefore, we assume t = 0 for the remainder.
                     let total_dur_no_padding =
-                        match total_pkt_discard.checked_add((page_end_ts.get() as u64).into()) {
+                        match total_pkt_discard.checked_add((page_end_ts.get().max(0) as u64).into()) {
                             Some(v) => v,
                             None => return decode_error("ogg: duration overflow"),
                         };
@@ -374,6 +376,10 @@ impl LogicalStream {
                 Some(total) => total,
                 _ => return,
             };
+        }
+
+        if page.header.is_last_page {
+            total_pkt_discard = total_pkt_discard.max(self.mapper.start_delay());
         }
 
         // Map the absolute granule position to a timestamp.
@@ -516,10 +522,9 @@ impl LogicalStream {
 
         // If this is the last page, update the codec parameters.
         if page.header.is_last_page {
-            // TODO: What if this is negative?
             // TODO: Bounds are in timestamp units, not number of frames. Fix this up because it
             // only works for audio codecs.
-            let num_frames = bound.ts.get() as u64;
+            let num_frames = u64::try_from(bound.ts.get()).unwrap_or(0);
             let num_padding_frames = bound.discard.get() as u32;
 
             let track = self.mapper.track_mut();
@@ -564,6 +569,8 @@ impl LogicalStream {
                 total_pkt_discard = total_pkt_discard.saturating_add(pkt_discard);
             }
         }
+
+        total_pkt_discard = total_pkt_discard.max(self.mapper.start_delay());
 
         let page_end_ts = self.mapper.absgp_to_ts(page.header.absgp);
 
