@@ -1539,30 +1539,49 @@ impl VideoSession {
         })
     }
 
-    fn mpeg4_frame(decoded: oxideav_mpeg4video::framestore::DecodedFrame, pts_ticks: Option<i64>, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
-        if decoded.bits_per_pixel() != 8 {
-            return Err(format!("unsupported MPEG-4 bit depth {}", decoded.bits_per_pixel()));
+    /// Gives the next times to pictures that the decoder has finished, and cuts them to their size.
+    fn keep_mpeg4_frames(&mut self, frames: Vec<oxideav_mpeg4video::framestore::DecodedFrame>) -> Result<(), String> {
+        let Decoder::Mpeg4(state) = &mut self.decoder else {
+            return Err("mpeg4 session missing decoder".to_string());
+        };
+        let size = state.decoder.vol().map(|vol| (usize::from(vol.width), usize::from(vol.height)));
+        for decoded in frames {
+            if decoded.bits_per_pixel() != 8 {
+                return Err(format!("unsupported MPEG-4 bit depth {}", decoded.bits_per_pixel()));
+            }
+            let pts_ticks = (!state.pts_queue.is_empty()).then(|| state.pts_queue.remove(0));
+            // Pictures are made of blocks of 16x16. What goes beyond the size isn't part of the film.
+            let (full_width, full_height) = (decoded.width(), decoded.height());
+            let (width, height) = size
+                .filter(|(width, height)| (width.next_multiple_of(16), height.next_multiple_of(16)) == (full_width, full_height))
+                .unwrap_or((full_width, full_height));
+            let cut = |samples: &[u8], stride: usize, width: usize, height: usize| {
+                if width == stride {
+                    return samples[..stride * height].to_vec();
+                }
+                samples.chunks_exact(stride).take(height).flat_map(|row| &row[..width]).copied().collect()
+            };
+            let (half_width, half_height) = (width.div_ceil(2), height.div_ceil(2));
+            state.ready.push_back(VideoFrame {
+                frame: ptr::null_mut(),
+                rav1d: None,
+                owned_planes: Some(OwnedPlanes {
+                    y: cut(decoded.luma_samples(), full_width, width, height),
+                    u: cut(decoded.cb_samples(), full_width / 2, half_width, half_height),
+                    v: cut(decoded.cr_samples(), full_width / 2, half_width, half_height),
+                }),
+                vt_buffer: ptr::null_mut(),
+                owned_width: i32::try_from(width).unwrap_or(0),
+                owned_height: i32::try_from(height).unwrap_or(0),
+                owned_format: AV_PIX_FMT_YUV420P,
+                owned_pts: pts_ticks.or_else(|| decoded.pts()).unwrap_or(AV_NOPTS_VALUE),
+                owned_colorspace: self.native_colorspace,
+                owned_color_range: self.native_color_range,
+                hdr: HdrColor::default(),
+                geometry: self.geometry,
+            });
         }
-        let width = i32::try_from(decoded.width()).unwrap_or(0);
-        let height = i32::try_from(decoded.height()).unwrap_or(0);
-        Ok(VideoFrame {
-            frame: ptr::null_mut(),
-            rav1d: None,
-            owned_planes: Some(OwnedPlanes {
-                y: decoded.luma_samples().to_vec(),
-                u: decoded.cb_samples().to_vec(),
-                v: decoded.cr_samples().to_vec(),
-            }),
-            vt_buffer: ptr::null_mut(),
-            owned_width: width,
-            owned_height: height,
-            owned_format: AV_PIX_FMT_YUV420P,
-            owned_pts: pts_ticks.or_else(|| decoded.pts()).unwrap_or(AV_NOPTS_VALUE),
-            owned_colorspace: colorspace,
-            owned_color_range: color_range,
-            hdr: HdrColor::default(),
-            geometry,
-        })
+        Ok(())
     }
 
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
@@ -1584,23 +1603,7 @@ impl VideoSession {
                     format!("mpeg4 decode failed: {error}")
                 })?
             };
-            let mut converted = Vec::new();
-            for frame in frames {
-                let pts = match &mut self.decoder {
-                    Decoder::Mpeg4(state) if !state.pts_queue.is_empty() => Some(state.pts_queue.remove(0)),
-                    _ => None,
-                };
-                converted.push(Self::mpeg4_frame(
-                    frame,
-                    pts,
-                    self.native_colorspace,
-                    self.native_color_range,
-                    self.geometry,
-                )?);
-            }
-            if let Decoder::Mpeg4(state) = &mut self.decoder {
-                state.ready.extend(converted);
-            }
+            self.keep_mpeg4_frames(frames)?;
             return Ok(true);
         }
         if matches!(self.decoder, Decoder::Png { .. }) {
@@ -2150,23 +2153,7 @@ impl VideoSession {
                 };
                 state.decoder.flush()
             };
-            let mut converted = Vec::new();
-            for frame in frames {
-                let pts = match &mut self.decoder {
-                    Decoder::Mpeg4(state) if !state.pts_queue.is_empty() => Some(state.pts_queue.remove(0)),
-                    _ => None,
-                };
-                converted.push(Self::mpeg4_frame(
-                    frame,
-                    pts,
-                    self.native_colorspace,
-                    self.native_color_range,
-                    self.geometry,
-                )?);
-            }
-            if let Decoder::Mpeg4(state) = &mut self.decoder {
-                state.ready.extend(converted);
-            }
+            self.keep_mpeg4_frames(frames)?;
             return Ok(());
         }
         if matches!(self.decoder, Decoder::Mjpeg { .. } | Decoder::Png { .. }) {
@@ -3247,6 +3234,26 @@ mod tests {
         garbage.extend(std::iter::repeat_n(0xFFu8, 64));
         assert!(mpeg4_decoder(&garbage).is_err(), "invalid VOL header must fail priming");
         assert!(mpeg4_decoder(&[]).is_ok(), "empty extradata needs no priming");
+    }
+
+    /// The film is 50x38, in blocks that make 64x48. It is dark on the left and bright on the right.
+    #[test]
+    fn mpeg4_pictures_end_where_the_film_does() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/odd-size.avi");
+        let mut session = MediaSession::open(path).expect("opens");
+        let mut video = VideoSession::open(path, 0, HwRequest::None).expect("opens");
+        video.send_ticks(&session.read_packet().expect("a packet").data, Some(0)).expect("decodes");
+        video.drain().expect("drains");
+        let frame = video.receive().expect("a picture").expect("a picture");
+        assert_eq!((frame.width(), frame.height()), (50, 38));
+        let sizes: Vec<_> = trimmed_planes(&frame).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [50 * 38, 25 * 19, 25 * 19]);
+        for (plane, width, colors) in [(0, 50, [50, 200]), (1, 25, [60, 190])] {
+            for row in trimmed_planes(&frame)[plane].chunks_exact(width) {
+                let edges = [row[0], row[width - 1]];
+                assert!(edges.iter().zip(colors).all(|(got, want): (&u8, u8)| got.abs_diff(want) <= 5), "{edges:?}");
+            }
+        }
     }
 
     #[test]
