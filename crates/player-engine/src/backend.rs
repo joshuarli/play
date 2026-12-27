@@ -111,6 +111,8 @@ struct SoundFile {
     first: usize,
     /// Read ahead, to find out whether the film's next packet comes before it.
     next: Option<DemuxEvent>,
+    /// It was chosen just now, and hasn't been moved to where the film is.
+    is_behind: bool,
 }
 
 pub struct EngineDemux {
@@ -163,7 +165,7 @@ impl EngineDemux {
             audio.extend(streams.iter().map(|stream| first + stream.index));
             let count = stream_count(&session);
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            sounds.push(SoundFile { reader: Reader::new(session), name, first, next: None });
+            sounds.push(SoundFile { reader: Reader::new(session), name, first, next: None, is_behind: false });
             first += count;
         }
         if selected.is_none() && !include_video {
@@ -287,6 +289,11 @@ impl Demuxer for EngineDemux {
             let event = file.reader.read(|stream| (file.first + stream == selected).then_some(StreamKind::Audio));
             match event {
                 DemuxEvent::Packet(packet) => DemuxEvent::Packet(Packet { stream: selected, ..packet }),
+                // Its drive may be gone. The film goes on without it.
+                DemuxEvent::Error(message) => {
+                    file.reader.after_damage = Some(DemuxEvent::Eof);
+                    DemuxEvent::Damaged(format!("{}: {message}", file.name))
+                }
                 other => other,
             }
         });
@@ -308,26 +315,36 @@ impl Demuxer for EngineDemux {
     }
 
     fn seek(&mut self, seconds: f64) -> Result<(), String> {
-        self.film.seek(seconds)?;
-        self.next = None;
-        if let Some(at) = self.selected.and_then(|stream| self.sound_file(stream)) {
-            // The film may go on from an earlier picture, and then the sound does too.
-            let film = self.read_film();
-            let start = match &film {
-                DemuxEvent::Packet(packet) => packet.pts.map_or(seconds, |pts| pts.min(seconds)),
-                _ => seconds,
-            };
-            self.next = Some(film);
-            let file = &mut self.sounds[at];
-            // If this fails, the film goes on without it.
-            file.next = file.reader.seek(start).err().map(|_| DemuxEvent::Eof);
+        let moved = self.film.seek(seconds);
+        if moved.is_ok() {
+            self.next = None;
         }
-        Ok(())
+        let Some(at) = self.selected.and_then(|stream| self.sound_file(stream)) else { return moved };
+        // If the film can't move, the sound that goes with it stays too.
+        if moved.is_err() && !self.sounds[at].is_behind {
+            return moved;
+        }
+        // The film may go on from an earlier picture, and then the sound does too.
+        let film = self.read_film();
+        let start = match &film {
+            DemuxEvent::Packet(packet) if moved.is_ok() => packet.pts.map_or(seconds, |pts| pts.min(seconds)),
+            _ => seconds,
+        };
+        self.next = Some(film);
+        let file = &mut self.sounds[at];
+        file.is_behind = false;
+        // If this fails, the film goes on without it.
+        file.next = file.reader.seek(start).err().map(|_| DemuxEvent::Eof);
+        moved
     }
 
     fn select_audio(&mut self, stream: usize) {
         if self.audio_streams.contains(&stream) {
+            let before = self.selected.and_then(|stream| self.sound_file(stream));
             self.selected = Some(stream);
+            if let Some(at) = self.sound_file(stream).filter(|at| Some(*at) != before) {
+                self.sounds[at].is_behind = true;
+            }
         }
     }
 
@@ -1624,6 +1641,59 @@ mod tests {
             assert!(pictures > 0 && picture > 3.8, "{choice:?}: {pictures} pictures up to {picture}");
             assert!(sound >= sound_end, "{choice:?}: sound up to {sound}");
         }
+    }
+
+    #[test]
+    fn the_sound_of_another_file_starts_where_a_film_is_that_cannot_seek() {
+        let film = std::env::temp_dir().join(format!("gone-{}.mp4", std::process::id()));
+        std::fs::copy(media_fixture("chirp.mp4"), &film).unwrap();
+        let mut demux = EngineDemux::open_with(&film, true, &[media_fixture("chirp.mkv")]).unwrap();
+        let [own, other] = demux.audio_streams().try_into().unwrap();
+        demux.select_audio(own);
+        while !matches!(demux.read(), DemuxEvent::Eof) {}
+        // Only a file that is still there can be read again from an earlier place.
+        std::fs::remove_file(film).unwrap();
+        demux.select_audio(other);
+        assert!(demux.seek(3.0).is_err());
+        let mut times = Vec::new();
+        while let DemuxEvent::Packet(packet) = demux.read() {
+            assert_eq!(packet.stream, other);
+            times.push(packet.pts.unwrap());
+        }
+        assert!((2.8..=3.0).contains(&times[0]) && *times.last().unwrap() > 3.9, "{times:?}");
+        // Without a new choice it stays where it is, as the film does.
+        assert!(demux.seek(1.0).is_err());
+        assert!(matches!(demux.read(), DemuxEvent::Eof));
+    }
+
+    #[test]
+    fn a_film_goes_on_without_a_sound_file_that_cannot_be_read_any_more() {
+        let mut demux = EngineDemux::open_with(&media_fixture("chirp.mp4"), true, &[media_fixture("chirp.mkv")]).unwrap();
+        let (mut sounds, mut pictures, mut told) = (0, 0, Vec::new());
+        loop {
+            match demux.read() {
+                DemuxEvent::Packet(packet) if packet.kind == StreamKind::Video => pictures += 1,
+                DemuxEvent::Packet(_) => {
+                    sounds += 1;
+                    if sounds == 20 {
+                        demux.sounds[0].reader.after_damage = Some(DemuxEvent::Error("the drive is gone".to_owned()));
+                    }
+                }
+                DemuxEvent::Damaged(message) => told.push(message),
+                DemuxEvent::Eof => break,
+                DemuxEvent::Error(message) => panic!("{message}"),
+            }
+        }
+        assert_eq!((sounds, told), (20, vec!["chirp.mkv: the drive is gone".to_owned()]));
+        let mut alone = EngineDemux::open(media_fixture("chirp.mp4")).unwrap();
+        let mut all = 0;
+        loop {
+            match alone.read() {
+                DemuxEvent::Packet(packet) => all += usize::from(packet.kind == StreamKind::Video),
+                _ => break,
+            }
+        }
+        assert_eq!(pictures, all);
     }
 
     #[test]
