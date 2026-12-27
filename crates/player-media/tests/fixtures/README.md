@@ -91,3 +91,27 @@ tone() { ffmpeg -fflags +bitexact -f lavfi -i "sine=f=$1:r=$2:d=1" -ac "$3" -c:a
 tone 440 44100 2 48k 0 1.mp3; tone 880 22050 1 24k 0 2.mp3; tone 1320 48000 2 48k 4 3.mp3
 cat 1.mp3 2.mp3 3.mp3 > joined.mp3
 ```
+
+Three are for lengths and files that end early: `no-length.*` don't say how long they are, and `moov-first.mp4` can be cut short and still has its tables:
+
+```sh
+short=(-fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=10:d=3 -f lavfi -i sine=r=16000:d=3 -c:v libx264 -crf 40 -g 10 -b:a 16k -flags:v +bitexact -flags:a +bitexact)
+ffmpeg "${short[@]}" -c:a aac -movflags +frag_keyframe+empty_moov+default_base_moof no-length.mp4
+ffmpeg "${short[@]}" -c:a libmp3lame -live 1 -cluster_time_limit 1000 -f matroska no-length.mkv
+ffmpeg "${short[@]}" -c:a aac -movflags +faststart moov-first.mp4
+```
+
+`mp3.*` have MP3 sound, which has no settings of its own in either kind of file:
+
+```sh
+mp3=(-fflags +bitexact -f lavfi -i sine=r=22050:d=0.5 -ac 2 -c:a libmp3lame -b:a 16k -flags:a +bitexact)
+ffmpeg "${mp3[@]}" mp3.mp4
+ffmpeg "${mp3[@]}" mp3.mov
+```
+
+`late-sound*.mp4` have sound that starts half a second after the picture, and pictures that are shown in another order than they are decoded in. The second one is written in parts:
+
+```sh
+ffmpeg -fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=10:d=4 -itsoffset 0.5 -f lavfi -i sine=r=16000:d=3 -map 0 -map 1 -c:v libx264 -crf 40 -g 10 -bf 2 -c:a aac -b:a 16k -flags:v +bitexact -flags:a +bitexact late-sound.mp4
+ffmpeg -fflags +bitexact -i late-sound.mp4 -c copy -flags +bitexact -movflags +frag_keyframe+delay_moov+default_base_moof late-sound-parts.mp4
+```

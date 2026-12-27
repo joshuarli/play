@@ -113,17 +113,13 @@ pub fn get(app: &App, name: &str) -> Result<NativeValue, String> {
             app.speed
         ))),
         "time-pos" | "playback-time" => Ok(NativeValue::Double(status.position)),
-        "duration" => Ok(NativeValue::Double(
-            app.probe.as_ref().map_or(status.duration, |probe| probe.duration),
-        )),
-        "percent-pos" => {
+        "duration" | "percent-pos" => {
+            // It is 0 if no file is open or the file doesn't show how long it is.
             let duration = app.probe.as_ref().map_or(status.duration, |probe| probe.duration);
-            let percent = if duration > 0.0 {
-                status.position / duration * 100.0
-            } else {
-                0.0
-            };
-            Ok(NativeValue::Double(percent))
+            if duration <= 0.0 {
+                return Err(unavailable(name));
+            }
+            Ok(NativeValue::Double(if name == "duration" { duration } else { status.position / duration * 100.0 }))
         }
         "volume" => Ok(NativeValue::Double(app.volume)),
         "mute" => Ok(NativeValue::Bool(app.muted)),

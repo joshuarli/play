@@ -496,14 +496,10 @@ impl App {
         }
         match self.options.start {
             Start::Absolute(seconds) => self.seek_absolute(seconds),
-            Start::Percent(percent) => {
-                let duration = self
-                    .probe
-                    .as_ref()
-                    .map(|probe| probe.duration)
-                    .unwrap_or(0.0);
-                self.seek_absolute(duration * percent / 100.0);
-            }
+            Start::Percent(percent) => match self.probe.as_ref().map_or(0.0, |probe| probe.duration) {
+                duration if duration > 0.0 => self.seek_absolute(duration * percent / 100.0),
+                _ => eprintln!("player: --start={percent}% has no effect: the length is unknown"),
+            },
             Start::Relative(seconds) => self.seek_absolute(seconds.max(0.0)),
             Start::Unset => {}
         }
@@ -1700,6 +1696,9 @@ impl App {
                 precision,
             } => {
                 let duration = self.probe.as_ref().map_or(0.0, |probe| probe.duration);
+                if duration <= 0.0 && matches!(mode, SeekMode::AbsolutePercent | SeekMode::RelativePercent) {
+                    return Err("cannot seek to a part of an unknown length".to_owned());
+                }
                 let position = self.status().position;
                 let target = match mode {
                     SeekMode::Absolute => amount,

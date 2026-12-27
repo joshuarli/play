@@ -6,7 +6,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 use symphonia_core::errors::{Error, Result, decode_error};
 
-use crate::atoms::{Co64Atom, MoofAtom, MoovAtom, StcoAtom, TrafAtom, stsz::SampleSize};
+use crate::atoms::{
+    Co64Atom, HandlerType, MoofAtom, MoovAtom, StcoAtom, TrafAtom, TrakAtom, stsz::SampleSize,
+};
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -49,8 +51,9 @@ pub trait StreamSegment: Send + Sync {
     /// `track_num`.
     fn sample_timing(&self, track_num: usize, sample_num: u32) -> Result<Option<SampleTiming>>;
 
-    /// Get the sample number of the sample containing the timestamp indicated by `ts` for track
-    // `track_num`.
+    /// Get the sample number of the sample for track `track_num` that is decoded at or before the
+    /// timestamp indicated by `ts`, or of the first one if they all are decoded later. Returns
+    /// `None` if the timestamp is past the end of the track in this segment.
     fn ts_sample(&self, track_num: usize, ts: u64) -> Result<Option<u32>>;
 
     /// Get the sample number of the last sample in this segment, at or before `sample_num`, from
@@ -86,18 +89,114 @@ struct SequenceInfo {
     traf_idx: Option<usize>,
 }
 
+/// Where the edit list of a track puts its media.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Placement {
+    /// How long nothing is presented at the start.
+    pub delay: u64,
+    /// The media time that is presented first after that.
+    pub media_start: i64,
+}
+
+impl Placement {
+    /// Gets the placement of a track, in the track's time scale. `lead` is how long nothing is
+    /// presented at the start of the movie, which is left out.
+    pub fn new(moov: &MoovAtom, trak: &TrakAtom, lead: u64) -> Placement {
+        let Some((delay, media_start)) = edit_start(moov, trak)
+        else {
+            return Placement::default();
+        };
+        let delay = u128::from(delay.saturating_sub(lead))
+            * u128::from(trak.mdia.mdhd.timescale.get())
+            / u128::from(moov.mvhd.timescale.get());
+
+        Placement { delay: u64::try_from(delay).unwrap_or(0), media_start }
+    }
+
+    /// Gets the times that a sample is presented and decoded at, from its decode time in the media
+    /// and its composition offset.
+    fn present(&self, media_dts: u64, offset: i64) -> (u64, u64) {
+        let dts = media_dts.saturating_add(self.delay);
+        let ts = i64::try_from(dts)
+            .unwrap_or(i64::MAX)
+            .saturating_add(offset)
+            .saturating_sub(self.media_start)
+            .max(0) as u64;
+        (ts, dts)
+    }
+
+    /// Gets the decode time in the media of what is presented at `ts`, apart from its composition
+    /// offset. Returns `None` if that is before the start of the media.
+    fn media_time(&self, ts: u64) -> Option<u64> {
+        ts.checked_add_signed(self.media_start)?.checked_sub(self.delay)
+    }
+}
+
+/// Gets how long nothing is presented at the start of a track, in the movie's time scale, and the
+/// media time that is presented first after that.
+fn edit_start(moov: &MoovAtom, trak: &TrakAtom) -> Option<(u64, i64)> {
+    let (delay, media_start) = trak.edts.as_ref()?.elst.as_ref()?.start()?;
+
+    // A track that starts after the end of the movie, or later than any film goes on, is damaged. The
+    // length of a fragmented movie may not be known.
+    let end = match moov.mvhd.duration {
+        0 => u64::MAX,
+        duration => duration,
+    };
+    let latest = end.min(MAX_DELAY_SECS * u64::from(moov.mvhd.timescale.get()));
+
+    Some((if delay <= latest { delay } else { 0 }, media_start))
+}
+
+/// Gets how long no picture or sound is presented at the start of the movie, in its time scale.
+pub fn movie_lead(moov: &MoovAtom) -> u64 {
+    moov.traks
+        .iter()
+        .filter(|trak| matches!(trak.mdia.hdlr.handler_type, HandlerType::Sound | HandlerType::Video))
+        .map(|trak| edit_start(moov, trak).map_or(0, |(delay, _)| delay))
+        .min()
+        .unwrap_or(0)
+}
+
+/// The longest time that an edit list can put before a track.
+const MAX_DELAY_SECS: u64 = 24 * 60 * 60;
+
+/// The longest gap between two fragments. A fragment that starts later than that, or more than a
+/// second before the last one ended, belongs to another recording or is damaged.
+const MAX_GAP_SECS: u64 = 60 * 60;
+
+/// Get the time at which a fragment of a track starts, where `prev_end` is the end of the last one
+/// and `base_time` the time that the fragment states. `origin` is the stated time of the start.
+fn fragment_start(base_time: u64, prev_end: u64, timescale: u32, origin: &mut i64) -> u64 {
+    let base_time = i64::try_from(base_time).unwrap_or(i64::MAX);
+    let start = base_time.saturating_sub(*origin);
+    let gap = start.saturating_sub(i64::try_from(prev_end).unwrap_or(i64::MAX));
+    let timescale = i64::from(timescale);
+
+    if gap >= -timescale && gap <= timescale.saturating_mul(MAX_GAP_SECS as i64) {
+        return u64::try_from(start).unwrap_or(0);
+    }
+
+    *origin = base_time.saturating_sub_unsigned(prev_end);
+    prev_end
+}
+
 pub struct MoofSegment {
     moof: MoofAtom,
     moov: Arc<MoovAtom>,
     seq: Vec<SequenceInfo>,
+    placements: Arc<[Placement]>,
 }
 
 impl MoofSegment {
-    /// Instantiate a new segment from a `MoofAtom`.
+    /// Instantiate a new segment from a `MoofAtom`. `origins` has the time of each track that the
+    /// fragments state for the start of the stream.
     pub fn new(
         moof: MoofAtom,
         moov: Arc<MoovAtom>,
         prev: &dyn StreamSegment,
+        placements: Arc<[Placement]>,
+        origins: &mut [i64],
     ) -> Result<MoofSegment> {
         let mvex = moov.mvex.as_ref().expect("mvex atom present");
 
@@ -130,6 +229,18 @@ impl MoofSegment {
 
                 info.total_sample_count = traf.total_sample_count;
                 info.traf_idx = Some(traf_idx);
+
+                if let (Some(tfdt), Some(trak), Some(origin)) =
+                    (&traf.tfdt, moov.traks.get(track_num), origins.get_mut(track_num))
+                {
+                    let timescale = trak.mdia.mdhd.timescale.get();
+                    info.first_ts = fragment_start(
+                        tfdt.base_media_decode_time,
+                        info.first_ts,
+                        timescale,
+                        origin,
+                    );
+                }
             }
 
             // The sample numbers and timestamps in this segment can then be added up unchecked.
@@ -142,7 +253,7 @@ impl MoofSegment {
             seq.push(info);
         }
 
-        Ok(MoofSegment { moof, moov, seq })
+        Ok(MoofSegment { moof, moov, seq, placements })
     }
 
     /// Try to get the Track Fragment atom associated with the track identified by `track_num`.
@@ -188,8 +299,10 @@ impl StreamSegment for MoofSegment {
             // If the sample is contained within the this track run, get the timing of of the
             // sample.
             if sample_num_rel < trun.sample_count {
-                let (ts, dur) = trun.sample_timing(sample_num_rel, default_dur);
-                return Ok(Some(SampleTiming { ts: trun_ts_offset + ts, dts: trun_ts_offset + ts, dur }));
+                let (dts, dur) = trun.sample_timing(sample_num_rel, default_dur);
+                let offset = i64::from(trun.composition_offset(sample_num_rel));
+                let (ts, dts) = self.placements[track_num].present(trun_ts_offset + dts, offset);
+                return Ok(Some(SampleTiming { ts, dts, dur }));
             }
 
             let trun_dur = trun.total_duration(default_dur);
@@ -211,9 +324,10 @@ impl StreamSegment for MoofSegment {
         let mut sample_num = self.seq[track_num].first_sample;
         let mut ts_accum = self.seq[track_num].first_ts;
 
-        if ts < ts_accum {
-            return Ok(None);
-        }
+        let ts = match self.placements[track_num].media_time(ts) {
+            Some(ts) if ts >= ts_accum => ts,
+            _ => return Ok((self.seq[track_num].total_sample_count > 0).then_some(sample_num)),
+        };
 
         let mvex = match self.moov.mvex.as_ref() {
             Some(v) => v,
@@ -417,12 +531,13 @@ fn get_chunk_offset(
 
 pub struct MoovSegment {
     moov: Arc<MoovAtom>,
+    placements: Arc<[Placement]>,
 }
 
 impl MoovSegment {
     /// Instantiate a segment from the provide moov atom.
-    pub fn new(moov: Arc<MoovAtom>) -> MoovSegment {
-        MoovSegment { moov }
+    pub fn new(moov: Arc<MoovAtom>, placements: Arc<[Placement]>) -> MoovSegment {
+        MoovSegment { moov, placements }
     }
 }
 
@@ -463,19 +578,7 @@ impl StreamSegment for MoovSegment {
                 .ctts
                 .as_ref()
                 .map_or(0, |ctts| ctts.find_offset_for_sample(sample_num));
-            let shift = trak
-                .edts
-                .as_ref()
-                .and_then(|edts| edts.elst.as_ref())
-                .filter(|elst| elst.entries.len() == 1)
-                .and_then(|elst| elst.entries.first())
-                .filter(|entry| entry.media_rate_int == 1 && entry.media_rate_frac == 0 && entry.media_time >= 0)
-                .map_or(0, |entry| entry.media_time);
-            let ts = i64::try_from(dts)
-                .unwrap_or(i64::MAX)
-                .saturating_add(offset)
-                .saturating_sub(shift)
-                .max(0) as u64;
+            let (ts, dts) = self.placements[track_num].present(dts, offset);
             Ok(Some(SampleTiming { ts, dts, dur }))
         } else {
             Ok(None)
@@ -487,6 +590,11 @@ impl StreamSegment for MoovSegment {
         debug_assert!(track_num < self.moov.traks.len());
 
         let trak = &self.moov.traks[track_num];
+
+        let Some(ts) = self.placements[track_num].media_time(ts)
+        else {
+            return Ok((!self.track_sample_range(track_num).is_empty()).then_some(0));
+        };
 
         // Find the sample timestamp. Note, complexity of O(N).
         Ok(trak.mdia.minf.stbl.stts.find_sample_for_timestamp(ts))

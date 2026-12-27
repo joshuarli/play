@@ -27,6 +27,8 @@ pub struct TrunAtom {
     pub sample_size: Vec<u32>,
     /// Sample flags for each sample in this run.
     pub sample_flags: Vec<u32>,
+    /// How much later than it is decoded each sample in this run is presented.
+    composition_offset: Vec<i32>,
     /// The total size of all samples in this run. 0 if the sample size flag is not set.
     total_sample_size: u64,
     /// The total duration of all samples in this run. 0 if the sample duration flag is not set.
@@ -115,6 +117,12 @@ impl TrunAtom {
             // All samples have the default duration.
             (u64::from(sample_num_rel) * u64::from(default_dur), default_dur)
         }
+    }
+
+    /// Get how much later than it is decoded a sample is presented. The desired sample is specified
+    /// by the trun-relative sample number, `sample_num_rel`.
+    pub fn composition_offset(&self, sample_num_rel: u32) -> i32 {
+        self.composition_offset.get(sample_num_rel as usize).copied().unwrap_or(0)
     }
 
     /// Get the size of a sample. The desired sample is specified by the trun-relative sample
@@ -230,6 +238,7 @@ impl Atom for TrunAtom {
         let mut sample_duration = Vec::new();
         let mut sample_size = Vec::new();
         let mut sample_flags = Vec::new();
+        let mut composition_offset = Vec::new();
 
         let mut total_sample_size = 0;
         let mut total_sample_duration = 0;
@@ -254,11 +263,9 @@ impl Atom for TrunAtom {
                 sample_flags.push(it.read_u32()?);
             }
 
-            // Ignoring composition time for now since it's a video thing...
             if (flags & TrunAtom::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT) != 0 {
-                // For version 0, this is a u32.
-                // For version 1, this is a i32.
-                let _ = it.read_u32()?;
+                // Unsigned in version 0, but some writers store negative offsets in it.
+                composition_offset.push(bits::sign_extend_leq32_to_i32(it.read_u32()?, 32));
             }
         }
 
@@ -270,6 +277,7 @@ impl Atom for TrunAtom {
             sample_duration,
             sample_size,
             sample_flags,
+            composition_offset,
             total_sample_size,
             total_sample_duration,
         })

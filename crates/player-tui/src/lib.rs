@@ -220,7 +220,8 @@ impl Model {
                 .to_owned()
             }
             Control::Seek(delta) => {
-                let target = (self.snapshot.pos + delta as f64).clamp(0.0, self.snapshot.duration);
+                let end = if self.snapshot.duration > 0.0 { self.snapshot.duration } else { f64::INFINITY };
+                let target = (self.snapshot.pos + delta as f64).clamp(0.0, end);
                 format!("SEEK  {}", clock(target))
             }
             Control::Volume(delta) => {
@@ -599,6 +600,16 @@ mod tests {
         assert_eq!(two_lines("日本語のファイル", 5), ("日本", "語のファイル"));
         model.snapshot.failure = None;
         assert_eq!(line(&model.frame(110, 34, ArtMode::Blocks).0, 33), "TRACK");
+    }
+
+    #[test]
+    fn an_unknown_length_does_not_hold_back_what_a_seek_shows() {
+        let mut model = model("Paper Satellites");
+        model.snapshot.duration = 0.0;
+        model.snapshot.pos = 62.0;
+        model.hud(Control::Seek(5));
+        assert_eq!(model.hud.as_ref().unwrap().0, "SEEK  1:07");
+        assert!(model.frame(136, 39, ArtMode::Blocks).0.render(None).contains("--:--"));
     }
 
     #[test]

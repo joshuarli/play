@@ -27,6 +27,24 @@ pub struct ElstAtom {
     pub(crate) entries: Vec<ElstEntry>,
 }
 
+impl ElstAtom {
+    /// Gets how long nothing is presented at the start, in the movie's time scale, and the media
+    /// time that is presented first after that. Returns `None` if there is more than one part of the
+    /// media, or if it isn't presented at its normal rate.
+    pub(crate) fn start(&self) -> Option<(u64, i64)> {
+        let (media, empty) = self.entries.split_last()?;
+        let is_plain = media.media_time >= 0
+            && media.media_rate_int == 1
+            && media.media_rate_frac == 0
+            && empty.iter().all(|entry| entry.media_time == -1);
+
+        is_plain.then(|| {
+            let delay = empty.iter().fold(0u64, |sum, entry| sum.saturating_add(entry.segment_duration));
+            (delay, media.media_time)
+        })
+    }
+}
+
 impl Atom for ElstAtom {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         let (version, _) = it.read_extended_header()?;
