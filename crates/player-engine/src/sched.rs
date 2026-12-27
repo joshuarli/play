@@ -174,6 +174,10 @@ const SUBTITLE_PRIME_MARGIN: f64 = 1.0;
 const LOST_START: f64 = 0.5;
 const AUDIO_LOW_WATER: f64 = AUDIO_HIGH_WATER * 0.5;
 const PREROLL_AUDIO_LIMIT: f64 = 3.0;
+/// The last picture stays for its stated length, but at most this many times as long as the longest one before it, or
+/// this many seconds if that is more.
+const LAST_PICTURE_RATIO: f64 = 4.0;
+const LAST_PICTURE_LIMIT: f64 = 10.0;
 const AUDIO_BACKLOG_LIMIT: f64 = 1.0;
 /// Video frames decoded ahead while looking for more audio. The video decoder keeps 64 frames and pushes out the oldest
 /// beyond that, and up to 16 more can come out of it at the end.
@@ -206,8 +210,10 @@ pub struct Scheduler<D, A, V, AO, VO> {
     audio_cursor: f64,
     output_cursor: f64,
     video_cursor: f64,
-    /// Where the last picture ends, of those that were read.
-    video_end: f64,
+    /// The time and stated length of the last picture that was read since the last seek.
+    last_picture: Option<(f64, f64)>,
+    /// The longest time from one picture to the next.
+    longest_picture: f64,
     eof_seen: bool,
     /// The video decoder was told that no packets follow. A flush takes that back.
     video_finished: bool,
@@ -264,7 +270,8 @@ where
             audio_cursor: 0.0,
             output_cursor: 0.0,
             video_cursor: 0.0,
-            video_end: 0.0,
+            last_picture: None,
+            longest_picture: 0.0,
             eof_seen: false,
             video_finished: false,
             stats: Stats::default(),
@@ -358,10 +365,24 @@ where
 
     fn read_demux(&mut self) -> DemuxEvent {
         let event = self.demux.read();
-        if let DemuxEvent::Packet(Packet { kind: StreamKind::Video, pts: Some(pts), duration: Some(duration), .. }) = &event {
-            self.video_end = self.video_end.max(pts + duration);
+        if let DemuxEvent::Packet(Packet { kind: StreamKind::Video, pts: Some(pts), duration, .. }) = &event
+            && self.last_picture.is_none_or(|(last, _)| last < *pts)
+        {
+            let shown = self.last_picture.map_or(0.0, |(last, _)| pts - last);
+            self.longest_picture = self.longest_picture.max(shown);
+            self.last_picture = Some((*pts, duration.unwrap_or(0.0)));
         }
         event
+    }
+
+    /// Where the last picture ends, of those that were read. A length far beyond that of the others is damage.
+    fn video_end(&self) -> f64 {
+        let limit = if self.longest_picture > 0.0 {
+            (self.longest_picture * LAST_PICTURE_RATIO).max(LAST_PICTURE_LIMIT)
+        } else {
+            f64::INFINITY
+        };
+        self.last_picture.map_or(0.0, |(pts, duration)| pts + duration.min(limit))
     }
 
     fn read(&mut self) -> DemuxEvent {
@@ -796,6 +817,7 @@ where
         self.prerolling_video = false;
         self.output_cursor = target;
         if sought {
+            self.last_picture = None;
             self.audio_cursor = target;
             self.video_cursor = target;
         }
@@ -1169,8 +1191,8 @@ where
         if self.prerolling_video {
             return Some(0.0);
         }
-        if state == State::Draining && self.pending_frames.is_empty() && speed > 0.0 && position < self.video_end {
-            wait = (self.video_end - position) / speed;
+        if state == State::Draining && self.pending_frames.is_empty() && speed > 0.0 && position < self.video_end() {
+            wait = (self.video_end() - position) / speed;
         }
         if state == State::Playing && (self.packets_wanted(now) || self.video_search_wanted(now)) {
             return Some(0.0);
@@ -1368,7 +1390,7 @@ where
             return;
         }
         let audio_drained = self.audio_backlog.is_empty() && self.audio_out.drained();
-        let is_picture_due = self.clock.position(now) < self.video_end;
+        let is_picture_due = self.clock.position(now) < self.video_end();
         if self.clock.is_audio_driven() && audio_drained && (is_picture_due || !self.pending_frames.is_empty()) {
             self.clock.use_system_time(now);
         }
