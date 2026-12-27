@@ -3038,7 +3038,7 @@ mod tests {
         let sizes = whole.windows(4).rposition(|word| word == b"stsz").expect("has sizes") + 8;
         assert_eq!(whole[sizes..sizes + 8], [0, 0, 0, 0, 0, 0, 0, 3]);
         let path = std::env::temp_dir().join(format!("chapter-sizes-{}.m4a", std::process::id()));
-        // The second length is a film of 12 GB, in a file with a hole.
+        // The second length is a film of 12 GB, in a file with a hole. Its zeros aren't looked at either.
         for len in [whole.len() as u64, 12_000_000_000] {
             let mut bytes = whole.clone();
             bytes[sizes..sizes + 4].copy_from_slice(&4_000_000_000u32.to_be_bytes());

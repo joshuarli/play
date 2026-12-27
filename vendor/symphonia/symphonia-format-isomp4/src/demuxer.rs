@@ -375,6 +375,12 @@ impl<'s> IsoMp4Reader<'s> {
                         metadata.push(rev);
                     }
                 }
+                // It goes on to the end of the file. Zeros after the last atom look like that, and there can be
+                // gigabytes of them.
+                _ if header.size().is_none() && moov.is_some() && ftyp.is_some() => {
+                    it.skip_atom()?;
+                    break;
+                }
                 AtomType::Free => (),
                 AtomType::Skip => (),
                 _ => {
