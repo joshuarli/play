@@ -3314,6 +3314,99 @@ mod tests {
         }
     }
 
+    /// Writes one H.264 unit, bit by bit.
+    #[derive(Default)]
+    struct Unit(Vec<bool>);
+
+    impl Unit {
+        fn bits(mut self, count: u32, value: u32) -> Self {
+            self.0.extend((0..count).rev().map(|at| value >> at & 1 == 1));
+            self
+        }
+
+        /// Numbers in Exp-Golomb code.
+        fn codes(self, values: &[u32]) -> Self {
+            values.iter().fold(self, |unit, value| {
+                let length = (value + 1).ilog2();
+                unit.bits(length, 0).bits(length + 1, value + 1)
+            })
+        }
+
+        fn align(mut self) -> Self {
+            self.0.resize(self.0.len().next_multiple_of(8), false);
+            self
+        }
+
+        /// With its length in front, as in an MKV.
+        fn finish(self, kind: u8) -> Vec<u8> {
+            let bits = self.bits(1, 1).align().0;
+            let mut unit = vec![kind];
+            for byte in bits.chunks_exact(8).map(|bits| bits.iter().fold(0, |byte, bit| byte << 1 | u8::from(*bit))) {
+                if byte <= 3 && unit.ends_with(&[0, 0]) {
+                    unit.push(3);
+                }
+                unit.push(byte);
+            }
+            [&u32::try_from(unit.len()).unwrap().to_be_bytes(), unit.as_slice()].concat()
+        }
+    }
+
+    /// The film is 16x32 and coded in fields of 16x16. Its samples are stored as they are.
+    #[test]
+    fn a_field_without_its_partner_is_a_whole_picture() {
+        let settings = Unit::default().bits(24, 0x4d_00_1e).codes(&[0, 0, 0, 4, 2]).bits(1, 0).codes(&[0, 0]).bits(5, 0b00100);
+        let more_settings = Unit::default().codes(&[0, 0]).bits(2, 0).codes(&[0, 0, 0]).bits(3, 0).codes(&[0, 0, 0]).bits(3, 0b100);
+        let start = [settings.finish(0x67), more_settings.finish(0x68)].concat();
+        let field = |frame: u32, bottom: u32, is_first: bool| {
+            let mut unit = Unit::default().codes(&[0, 7, 0]).bits(4, frame).bits(2, 0b10 | bottom);
+            if is_first {
+                unit = unit.codes(&[0]);
+            }
+            unit = unit.bits(8, 2 * frame + bottom).bits(if is_first { 2 } else { 1 }, 0).codes(&[0, 1, 25]).align();
+            let luma = 40 + 10 * frame + 100 * bottom;
+            unit = (0..256).fold(unit, |unit, _| unit.bits(8, luma));
+            unit = (0..128).fold(unit, |unit, _| unit.bits(8, 128));
+            unit.finish(if is_first { 0x65 } else { 0x61 })
+        };
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/size-changes-h264.mkv");
+        let mut video = VideoSession::open(&path, 0, HwRequest::None).expect("opens");
+        for (name, lone) in [("none", 9), ("at the start", 0), ("in the middle", 3), ("at the end", 5)] {
+            for only in [0, 1] {
+                video.reset().expect("resets");
+                let mut pictures = Vec::new();
+                let mut take = |video: &mut VideoSession| {
+                    while let Some(frame) = video.receive().unwrap_or_else(|error| panic!("{name}: {error}")) {
+                        let luma = trimmed_planes(&frame).swap_remove(0);
+                        let rows: Vec<u8> = luma.chunks_exact(16).map(|row| row[0]).collect();
+                        assert!(rows.chunks_exact(2).all(|pair| pair == &rows[..2]), "{name}: {rows:?}");
+                        pictures.push((frame.pts_ticks(), frame.width(), rows.len(), rows[0], rows[1]));
+                    }
+                };
+                let mut data = start.clone();
+                for frame in 0..6 {
+                    let fields = if frame == lone { only..=only } else { 0..=1 };
+                    for (at, bottom) in fields.enumerate() {
+                        data.extend(field(frame, bottom, frame == 0 && at == 0));
+                    }
+                    video.send_ticks(&std::mem::take(&mut data), Some(i64::from(frame))).expect("decodes");
+                    take(&mut video);
+                }
+                video.drain().expect("drains");
+                take(&mut video);
+                let expected: Vec<_> = (0..6u8).map(|frame| {
+                    let (top, bottom) = (40 + 10 * frame, 140 + 10 * frame);
+                    let (even, odd) = match (u32::from(frame) == lone, only) {
+                        (false, _) => (top, bottom),
+                        (true, 0) => (top, top),
+                        (true, _) => (bottom, bottom),
+                    };
+                    (i64::from(frame), 16, 32, even, odd)
+                }).collect();
+                assert_eq!(pictures, expected, "{name}, field {only}");
+            }
+        }
+    }
+
     /// The film is 50x38, in blocks that make 64x48. It is dark on the left and bright on the right.
     #[test]
     fn mpeg4_pictures_end_where_the_film_does() {

@@ -14,4 +14,6 @@ Vendored as plain source for the RUST-7 H.264 software decoder. Local modificati
 
 - Residual-loop context bases hoisted: `sig_flag_ctx_base` / `last_flag_ctx_base` / `abs_level_ctx_base` and the `decode_*_with_base` variants in `cabac_ctx.rs` let `parse_residual_block_cabac` compute each block's ctxIdxOffset + blockCatOffset once instead of per coefficient; the original helpers delegate. Bench: H.264 1080p 323 to 330 fps, 4K neutral (lavc controls flat/drifting); 1200 vendored tests, differentials, corpus and seek pass. (A 32-bit CABAC engine rewrite was also tried and reverted as measured-neutral; see `docs/metrics.md`.)
 
+- A field without its partner comes as a picture of the full height with each row twice. It came at half the height, which is a change of size in the middle of the film (2026-12-27).
+
 `git log -- vendor/oxideav-h264` lists every local change.

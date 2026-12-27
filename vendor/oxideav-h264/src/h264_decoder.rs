@@ -2525,18 +2525,18 @@ impl H264CodecDecoder {
         });
     }
 
-    /// Emit a leftover (unpaired) field as a standalone half-height frame,
-    /// pushed through the §C.4 output DPB in POC order. Used when a field
-    /// cannot be paired (sequence boundary, or a non-complementary
-    /// successor field).
+    /// Emit a leftover (unpaired) field as a frame that has each of its
+    /// rows twice, pushed through the §C.4 output DPB in POC order. Used
+    /// when a field cannot be paired (sequence boundary, or a
+    /// non-complementary successor field). So the size of the pictures
+    /// stays the same.
     fn emit_unpaired_field(&mut self, field: PendingField) {
-        // A lone field is half the frame's height: the vertical
-        // cropping margins shrink with it.
-        let vf = picture_to_video_frame(&field.pic, field.pts, field.crop.for_field());
+        let frame = interleave_fields(&field.pic, &field.pic);
+        let vf = picture_to_video_frame(&frame, field.pts, field.crop);
         let shape = field.traits.shape(
-            field.pic.width_in_samples,
-            field.pic.height_in_samples,
-            field.crop.for_field(),
+            frame.width_in_samples,
+            frame.height_in_samples,
+            field.crop,
         );
         let entry = OutputEntry {
             picture: OutFrame {
@@ -2553,7 +2553,7 @@ impl H264CodecDecoder {
     }
 
     /// §C.4.4 — flush any pending unpaired field (e.g. at IDR / EOF). The
-    /// field is emitted as a standalone half-height frame.
+    /// field is emitted as a frame on its own.
     fn flush_pending_field(&mut self) {
         if let Some(field) = self.pending_field.take() {
             self.emit_unpaired_field(field);
@@ -5111,7 +5111,7 @@ mod tests {
             FrameCropMargins::default(),
             ShapeTraits::default(),
         );
-        // First top field orphaned → one half-height frame queued; the
+        // First top field orphaned → one frame queued; the
         // second top field is now pending.
         assert!(dec.pending_field.is_some());
         dec.eof = true;
@@ -5120,9 +5120,8 @@ mod tests {
             Frame::Video(v) => v,
             other => panic!("expected video, got {other:?}"),
         };
-        // Half-height (4 rows) — an unpaired field is emitted as-is.
-        assert_eq!(vf.planes[0].data.len(), 16 * 4);
-        assert_eq!(vf.planes[0].data[0], 30);
+        // Full height (8 rows): an unpaired field has each row twice.
+        assert_eq!(vf.planes[0].data, vec![30; 16 * 8]);
     }
 
     /// §7.4.2.1.1 — the output frame is the cropping rectangle of the
@@ -5248,11 +5247,11 @@ mod tests {
                 _ => panic!("unexpected frame kind"),
             }
         }
-        // Pair: 8 rows − 4; lone field: 4 rows − 2 — a new output
-        // shape, announced in band right before the lone field.
-        assert_eq!(sizes, vec![(14, 4), (14, 2)]);
-        assert_eq!(events, vec![(Some(14), Some(2), 1)]);
-        assert_eq!(dec.output_params_generation(), 1);
+        // The lone field comes at the size of the pair (8 rows − 4), so
+        // there is no new output shape.
+        assert_eq!(sizes, vec![(14, 4), (14, 4)]);
+        assert_eq!(events, vec![]);
+        assert_eq!(dec.output_params_generation(), 0);
     }
 
     /// Round 430 (2026-07-25 scheduled-fuzz OOM triage) — §8.2.5.2
