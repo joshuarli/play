@@ -8,7 +8,7 @@
 use core::str;
 
 use log::debug;
-use symphonia_core::audio::{Channels, Position};
+use symphonia_core::audio::{ChannelLabel, Channels, Position};
 use symphonia_core::codecs::audio::well_known::CODEC_ID_MP3;
 use symphonia_core::codecs::audio::well_known::{CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE};
 use symphonia_core::codecs::audio::well_known::{CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE};
@@ -32,7 +32,8 @@ use symphonia_core::codecs::{CodecParameters, CodecProfile};
 use symphonia_core::errors::Error;
 
 use crate::atoms::{
-    AlacAtom, Atom, AtomError, AtomHeader, AtomIterator, AtomType, Av1CAtom, AvcCAtom, Dac3Atom,
+    AlacAtom, Atom, AtomError, AtomHeader, AtomIterator, AtomType, Av1CAtom, AvcCAtom, ChanAtom, ChnlAtom,
+    Dac3Atom,
     Dec3Atom, DoviAtom, EndaAtom, EsdsAtom, FlacAtom, HvcCAtom, OpusAtom, PcmCAtom, ReadAtom, Result,
     WaveAtom, decode_error, unsupported_error,
 };
@@ -295,10 +296,19 @@ impl Atom for AudioSampleEntry {
 
         // Samples are big-endian unless an atom says otherwise.
         let mut is_little_endian = false;
+        // The speakers of PCM channels. Other codecs have an order of their own.
+        let mut speakers = None;
 
         while let Some(entry_header) = it.next_header()? {
             match entry_header.atom_type {
                 AtomType::PcmByteOrder => is_little_endian = it.read_atom::<EndaAtom>()?.is_little,
+                AtomType::ChannelLayout if is_pcm_codec => {
+                    // One that is cut short states nothing.
+                    speakers = it.read_atom::<ChanAtom>().ok().and_then(|atom| atom.speakers);
+                }
+                AtomType::ChannelLayoutIso if is_pcm_codec => {
+                    speakers = it.read_atom::<ChnlAtom>().ok().and_then(|atom| atom.speakers);
+                }
                 AtomType::PcmConfig => {
                     let atom = it.read_atom::<PcmCAtom>()?;
                     is_little_endian = atom.is_little;
@@ -348,6 +358,15 @@ impl Atom for AudioSampleEntry {
             entry.bits_per_coded_sample = Some(bits_per_sample);
             entry.frames_per_packet = Some(1);
             entry.channels = Some(pcm_channels(entry.num_channels)?);
+        }
+
+        // One or two channels are always in their usual order.
+        if let Some(speakers) = speakers
+            && entry.num_channels > 2
+            && speakers.len() == entry.num_channels as usize
+            && let Some(channels) = channels_of_speakers(&speakers)
+        {
+            entry.channels = Some(channels);
         }
 
         // A MP3 sample entry has no codec-specific atom.
@@ -502,6 +521,22 @@ fn pcm_channels(num_channels: u32) -> Result<Channels> {
         Some(positions) => Ok(Channels::Positioned(positions)),
         _ => unsupported_error("isomp4: unsupported number of channels"),
     }
+}
+
+/// Gets the audio channels for the speaker of each channel, in the order of the samples.
+fn channels_of_speakers(speakers: &[Position]) -> Option<Channels> {
+    let all = speakers.iter().fold(Position::empty(), |all, speaker| all | *speaker);
+
+    // Two channels for one speaker are not a layout.
+    if all.bits().count_ones() as usize != speakers.len() {
+        return None;
+    }
+
+    if speakers.is_sorted_by_key(|speaker| speaker.bits()) {
+        return Some(Channels::Positioned(all));
+    }
+
+    Some(Channels::Custom(speakers.iter().copied().map(ChannelLabel::Positioned).collect()))
 }
 
 /// Visual sample entry.

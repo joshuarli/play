@@ -310,6 +310,104 @@ mod tests {
     }
 
     #[test]
+    fn channels_of_a_mov_go_where_the_file_says() {
+        // Six channels of 0.05 s with a tone each: 200, 300 and so on to 700 Hz.
+        let fixture = |name: &str| std::fs::read(format!("{}/../player-media/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).expect("reads");
+        let find = |bytes: &[u8], tag: &[u8]| bytes.windows(4).rposition(|part| part == tag).expect("the atom is there");
+        let play = |name: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("channels-{}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).expect("copy writes");
+            let pcm = open(path.to_str().expect("a UTF-8 path"), 8000).drain_all().expect("drains");
+            std::fs::remove_file(&path).expect("copy removes");
+            pcm
+        };
+        // Where each tone is heard: left, right, both (C) or neither, and in lower case at the volume of a surround channel.
+        let heard = |name: &str, bytes: &[u8]| -> String {
+            let pcm = play(name, bytes);
+            let frames = pcm.as_chunks::<2>().0;
+            let loudness = |side: usize, tone: usize| {
+                let turn = std::f32::consts::TAU * (200 + 100 * tone) as f32 / 8000.0;
+                let sum: f32 = frames.iter().enumerate().map(|(at, frame)| frame[side] * (turn * at as f32).sin()).sum();
+                (sum * 40.0 / frames.len() as f32).round() as i32
+            };
+            (0..6)
+                .map(|tone| match (loudness(0, tone), loudness(1, tone)) {
+                    (10, 0) => 'L',
+                    (0, 10) => 'R',
+                    (7, 7) => 'C',
+                    (7, 0) => 'l',
+                    (0, 7) => 'r',
+                    (0, 0) => '-',
+                    _ => '?',
+                })
+                .collect()
+        };
+
+        let mov = fixture("sound-6-channels.mov");
+        assert_eq!(heard("same.mov", &mov), "LRC-lr");
+        let layout = find(&mov, b"chan") + 8;
+        for (tag, expected) in [(121u32, "LRC-lr"), (122, "LRlrC-"), (123, "LCRlr-"), (124, "CLRlr-"), (147, "LRC-lr")] {
+            let mut bytes = mov.clone();
+            bytes[layout..layout + 8].copy_from_slice(&[&(tag << 16 | 6).to_be_bytes()[..], &[0; 4]].concat());
+            assert_eq!(heard("tag.mov", &bytes), expected, "{tag}");
+        }
+
+        // Another length of the atom changes those that it is in. The samples come before them.
+        let resize = |bytes: &mut [u8], entry: &[u8], change: i32| {
+            for name in [&b"moov"[..], b"trak", b"mdia", b"minf", b"stbl", b"stsd", entry] {
+                let at = find(bytes, name) - 4;
+                let size = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+                bytes[at..at + 4].copy_from_slice(&size.saturating_add_signed(change).to_be_bytes());
+            }
+        };
+        for (labels, expected) in [([3u32, 1, 2, 5, 6, 4], "CLRlr-"), ([2, 1, 4, 3, 34, 33], "RL-Crl"), ([1, 1, 2, 2, 3, 3], "LRC-lr")] {
+            let mut bytes = mov.clone();
+            let list = labels.iter().flat_map(|label| [&label.to_be_bytes()[..], &[0; 16]].concat()).collect::<Vec<u8>>();
+            resize(&mut bytes, b"sowt", list.len() as i32);
+            let size = 24 + list.len() as u32;
+            bytes[layout - 12..layout - 8].copy_from_slice(&size.to_be_bytes());
+            bytes[layout..layout + 12].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6]);
+            bytes.splice(layout + 12..layout + 12, list);
+            assert_eq!(heard("labels.mov", &bytes), expected, "{labels:?}");
+        }
+
+        let mp4 = fixture("sound-6-channels.mp4");
+        assert_eq!(heard("same.mp4", &mp4), "LRC-lr");
+        let layout = find(&mp4, b"chnl") + 10;
+        for (positions, expected) in [([2, 0, 1, 4, 5, 3], "CLRlr-"), ([1, 0, 3, 2, 9, 8], "RL-Crl")] {
+            let mut bytes = mp4.clone();
+            bytes[layout..layout + 6].copy_from_slice(&positions);
+            assert_eq!(heard("positions.mp4", &bytes), expected, "{positions:?}");
+        }
+
+        // An atom that is cut short plays as if it weren't there. The list of labels has none of its six. The
+        // lists of positions have three of six, and one with angles that are missing.
+        let cut_list = [&[0u8; 11][..], &[6]].concat();
+        let cuts: [(&[u8], &[u8], &[u8], &[u8]); 3] = [
+            (&mov, b"chan", b"sowt", &cut_list),
+            (&mp4, b"chnl", b"ipcm", &[1, 0, 2, 0, 1]),
+            (&mp4, b"chnl", b"ipcm", &[1, 0, 2, 0, 1, 4, 5, 126]),
+        ];
+        for (file, atom, entry, content) in cuts {
+            for num_channels in [6u8, 2] {
+                let mut bytes = file.to_vec();
+                let channels = find(&bytes, entry) + 21;
+                bytes[channels] = num_channels;
+                let at = find(&bytes, atom);
+                let old_len = u32::from_be_bytes(bytes[at - 4..at].try_into().expect("four bytes"));
+                let cut = [&(12 + content.len() as u32).to_be_bytes()[..], atom, &[0; 4], content].concat();
+                resize(&mut bytes, entry, cut.len() as i32 - old_len as i32);
+                bytes.splice(at - 4..at - 4 + old_len as usize, cut);
+                let mut without = bytes.clone();
+                without[at..at + 4].copy_from_slice(b"none");
+                let sound = play("cut.mov", &bytes);
+                assert!(sound.iter().any(|sample| *sample != 0.0), "{atom:?} with {num_channels} channels");
+                assert_eq!(sound, play("none.mov", &without), "{atom:?} with {num_channels} channels");
+            }
+        }
+    }
+
+    #[test]
     fn wrong_lengths_in_a_file_do_not_hide_its_sound() {
         let play = |name: &str, ext: &str, bytes: &[u8]| {
             let path = std::env::temp_dir().join(format!("wrong-length-{}.{ext}", std::process::id()));

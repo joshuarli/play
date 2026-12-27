@@ -22,6 +22,7 @@ pub mod limits {
 pub(crate) mod alac;
 pub(crate) mod av1c;
 pub(crate) mod avcc;
+pub(crate) mod chan;
 pub(crate) mod co64;
 pub(crate) mod ctts;
 pub(crate) mod dac3;
@@ -72,6 +73,7 @@ pub use self::meta::MetaAtom;
 pub use alac::AlacAtom;
 pub use av1c::Av1CAtom;
 pub use avcc::AvcCAtom;
+pub use chan::{ChanAtom, ChnlAtom};
 pub use co64::Co64Atom;
 #[allow(unused_imports)]
 pub use ctts::CttsAtom;
@@ -151,6 +153,8 @@ pub enum AtomType {
     AvcConfiguration,
     BitRate,
     ChunkOffset,
+    ChannelLayout,
+    ChannelLayoutIso,
     ChunkOffset64,
     CleanAperture,
     CommentTag,
@@ -299,6 +303,8 @@ impl From<[u8; 4]> for AtomType {
             b"avcC" => AtomType::AvcConfiguration,
             b"btrt" => AtomType::BitRate,
             b"ec-3" => AtomType::AudioSampleEntryEc3,
+            b"chan" => AtomType::ChannelLayout,
+            b"chnl" => AtomType::ChannelLayoutIso,
             b"clap" => AtomType::CleanAperture,
             b"co64" => AtomType::ChunkOffset64,
             b"ctts" => AtomType::CompositionTimeToSample,

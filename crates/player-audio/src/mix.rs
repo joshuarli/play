@@ -1,4 +1,4 @@
-use symphonia::core::audio::{Channels, Position};
+use symphonia::core::audio::{ChannelLabel, Channels, Position};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
@@ -49,6 +49,10 @@ fn positions(channels: &Channels) -> Vec<Position> {
     let bits = match channels {
         Channels::Positioned(positions) => positions.bits(),
         Channels::Discrete(count) => Position::usual_for_count(u32::from(*count)).map_or(0, |positions| positions.bits()),
+        Channels::Custom(labels) => {
+            let place = |label: &ChannelLabel| if let ChannelLabel::Positioned(position) = label { Some(*position) } else { None };
+            return labels.iter().map_while(place).collect();
+        }
         _ => 0,
     };
     (0..u64::BITS).map(|shift| 1 << shift).filter(|bit| bits & bit != 0).map(Position::from_bits_retain).collect()
@@ -57,8 +61,8 @@ fn positions(channels: &Channels) -> Vec<Position> {
 /// How much of a channel goes to the left and to the right. The LFE channels are deliberately omitted.
 fn stereo_gains(position: Position) -> (f32, f32) {
     match position {
-        Position::FRONT_LEFT | Position::FRONT_LEFT_CENTER => (1.0, 0.0),
-        Position::FRONT_RIGHT | Position::FRONT_RIGHT_CENTER => (0.0, 1.0),
+        Position::FRONT_LEFT | Position::FRONT_LEFT_CENTER | Position::FRONT_LEFT_WIDE => (1.0, 0.0),
+        Position::FRONT_RIGHT | Position::FRONT_RIGHT_CENTER | Position::FRONT_RIGHT_WIDE => (0.0, 1.0),
         Position::FRONT_CENTER => (CENTRE_MIX, CENTRE_MIX),
         Position::REAR_LEFT | Position::SIDE_LEFT | Position::TOP_FRONT_LEFT | Position::TOP_REAR_LEFT => (CENTRE_MIX, 0.0),
         Position::REAR_RIGHT | Position::SIDE_RIGHT | Position::TOP_FRONT_RIGHT | Position::TOP_REAR_RIGHT => (0.0, CENTRE_MIX),
