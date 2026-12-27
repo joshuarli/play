@@ -1701,6 +1701,60 @@ mod tests {
     }
 
     #[test]
+    fn seeks_from_where_playback_is_add_up() {
+        let by = |offset, generation| Command::SeekBy(offset, SeekPrecision::Exact, generation);
+        let to = |target, generation| Command::Seek(target, SeekPrecision::Exact, generation);
+        for (at_once, commands, wanted) in [
+            (true, vec![by(1.0, 1), by(1.0, 2), by(1.0, 3)], 3.0),
+            (false, vec![by(1.0, 1), by(1.0, 2), by(1.0, 3)], 3.0),
+            (true, vec![to(5.0, 1), by(-1.0, 2)], 4.0),
+            (true, vec![by(1.0, 1), to(5.0, 2)], 5.0),
+            (true, vec![by(1.0, 1), Command::Pause(true), by(-9.0, 2)], 0.0),
+        ] {
+            let mut h = Harness::new(FakeDemux::av(9.0, 25.0, 0.04).with_keyframes(1.0), true);
+            h.run(1, DT, &[]);
+            h.sim.send(Command::Pause(true));
+            h.sim.send(to(0.0, 0));
+            h.step_checked(DT);
+            let seeks = h.stats().seeks_completed;
+            let last = commands.iter().filter(|command| !matches!(command, Command::Pause(_))).count() as u64;
+            for command in commands.clone() {
+                h.sim.send(command);
+                if !at_once {
+                    h.step_checked(DT);
+                }
+            }
+            h.step_checked(DT);
+            assert!((h.sim.clock_position(h.now) - wanted).abs() < 1e-6, "{commands:?}: {}", h.sim.clock_position(h.now));
+            assert_eq!(h.stats().seek_completed_generation, last, "{commands:?}");
+            let is_merged = at_once && commands.len() as u64 == last;
+            assert_eq!(h.stats().seeks_completed - seeks, if is_merged { 1 } else { last }, "{commands:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_shows_the_next_picture_or_the_one_before() {
+        for fps in [15.0, 24000.0 / 1001.0, 25.0, 60.0, 120.0] {
+            let mut h = Harness::new(FakeDemux::av(4.0, fps, 0.04).with_keyframes(1.0), true);
+            h.run(1, DT, &[]);
+            h.sim.send(Command::Pause(true));
+            h.sim.send(Command::Seek(1.5, SeekPrecision::Exact, 1));
+            h.step_checked(DT);
+            let picture = |h: &Harness| h.sim.video_output().delivered.last().unwrap().0;
+            let mut shown = picture(&h);
+            for (at, is_forward) in [[true; 9], [false; 9]].concat().into_iter().enumerate() {
+                h.sim.send(Command::Step { is_forward, generation: at as u64 + 2 });
+                h.step_checked(DT);
+                let wanted = shown + if is_forward { 1.0 / fps } else { -1.0 / fps };
+                shown = picture(&h);
+                assert!((shown - wanted).abs() < 1e-6, "{fps} pictures a second, step {at}: {shown}, not {wanted}");
+                assert!((h.sim.clock_position(h.now) - shown).abs() < 1.0 / fps, "{fps}, step {at}");
+                assert_eq!(h.stats().seek_completed_generation, at as u64 + 2);
+            }
+        }
+    }
+
+    #[test]
     fn timestamp_gaps_and_overlaps_reach_the_sample_timeline() {
         let mut demux = FakeDemux::build(0.3, 0.0, 0.04, 1, false, false);
         demux.script.truncate(3);

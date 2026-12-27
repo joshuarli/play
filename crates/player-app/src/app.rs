@@ -597,17 +597,31 @@ impl App {
     }
 
     pub fn seek_relative(&mut self, seconds: f64) {
-        let position = self.status().position;
-        self.seek_to(position + seconds, EngineSeek::Exact);
+        self.seek_by(seconds, EngineSeek::Exact);
+    }
+
+    fn seek_by(&mut self, seconds: f64, precision: EngineSeek) {
+        self.seek(|backend| backend.seek_by(seconds, precision));
+    }
+
+    /// Pauses, and shows the next picture or the one before.
+    fn step(&mut self, is_forward: bool) -> Result<(), String> {
+        self.set_paused(true)?;
+        self.seek(|backend| backend.step(is_forward));
+        Ok(())
     }
 
     fn seek_to(&mut self, seconds: f64, precision: EngineSeek) {
+        self.seek(|backend| backend.seek_to(seconds.max(0.0), precision));
+    }
+
+    fn seek(&mut self, ask: impl FnOnce(&EngineBackend)) {
         if let Some(completed) = self.unreported_seek_completion() {
             self.seek_restarted = completed;
             self.send_event(ipc::event("playback-restart", Vec::new()));
         }
         if let Some(backend) = &self.backend {
-            backend.seek_to(seconds.max(0.0), precision);
+            ask(backend);
         }
         self.eof_reached = false;
         self.leaving_end |= self.end_sent;
@@ -1459,13 +1473,11 @@ impl App {
                 Ok(NativeValue::None)
             }
             "frame-step" => {
-                self.set_paused(true)?;
-                self.seek_relative(1.0 / 24.0);
+                self.step(true)?;
                 Ok(NativeValue::None)
             }
             "frame-back-step" => {
-                self.set_paused(true)?;
-                self.seek_relative(-1.0 / 24.0);
+                self.step(false)?;
                 Ok(NativeValue::None)
             }
             "observe_property" => {
@@ -1744,22 +1756,19 @@ impl App {
                 if duration <= 0.0 && matches!(mode, SeekMode::AbsolutePercent | SeekMode::RelativePercent) {
                     return Err("cannot seek to a part of an unknown length".to_owned());
                 }
-                let position = self.status().position;
-                let target = match mode {
-                    SeekMode::Absolute => amount,
-                    SeekMode::AbsolutePercent => duration * amount / 100.0,
-                    SeekMode::RelativePercent => position + duration * amount / 100.0,
-                    SeekMode::Relative => position + amount,
-                };
                 let precision = match precision {
                     SeekPrecision::Keyframes => EngineSeek::Keyframe,
                     SeekPrecision::Default | SeekPrecision::Exact => EngineSeek::Exact,
                 };
-                self.seek_to(target, precision);
+                match mode {
+                    SeekMode::Absolute => self.seek_to(amount, precision),
+                    SeekMode::AbsolutePercent => self.seek_to(duration * amount / 100.0, precision),
+                    SeekMode::Relative => self.seek_by(amount, precision),
+                    SeekMode::RelativePercent => self.seek_by(duration * amount / 100.0, precision),
+                }
             }
             CoreCommand::FrameStep(direction) => {
-                self.set_paused(true)?;
-                self.seek_relative(direction as f64 / 24.0);
+                self.step(direction > 0)?;
             }
             CoreCommand::Volume(adjust) => {
                 let volume = match adjust {

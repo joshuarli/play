@@ -661,6 +661,8 @@ impl Default for EngineStatus {
 enum WorkerCommand {
     SetPaused(bool),
     Seek(f64, SeekPrecision, u64),
+    SeekBy(f64, SeekPrecision, u64),
+    Step { is_forward: bool, generation: u64 },
     SetSpeed(f64),
     SetVolume(f32),
     SetMuted(bool),
@@ -785,8 +787,21 @@ impl SchedulerEngine {
     }
 
     pub fn seek(&self, seconds: f64, precision: SeekPrecision) {
-        let generation = self.seek_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.send(WorkerCommand::Seek(seconds.max(0.0), precision, generation));
+        self.send(WorkerCommand::Seek(seconds.max(0.0), precision, self.next_seek()));
+    }
+
+    /// From where playback is after the seeks that were asked for before.
+    pub fn seek_by(&self, seconds: f64, precision: SeekPrecision) {
+        self.send(WorkerCommand::SeekBy(seconds, precision, self.next_seek()));
+    }
+
+    /// To the next picture, or to the one before.
+    pub fn step(&self, is_forward: bool) {
+        self.send(WorkerCommand::Step { is_forward, generation: self.next_seek() });
+    }
+
+    fn next_seek(&self) -> u64 {
+        self.seek_generation.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     pub fn set_speed(&self, speed: f64) {
@@ -1183,6 +1198,10 @@ impl Worker {
             WorkerCommand::Seek(seconds, precision, generation) => {
                 self.scheduler.send(Command::Seek(seconds, precision, generation))
             }
+            WorkerCommand::SeekBy(offset, precision, generation) => {
+                self.scheduler.send(Command::SeekBy(offset, precision, generation))
+            }
+            WorkerCommand::Step { is_forward, generation } => self.scheduler.send(Command::Step { is_forward, generation }),
             WorkerCommand::SetSpeed(speed) => self.scheduler.send(Command::SetSpeed(speed)),
             WorkerCommand::SetVolume(volume) => {
                 self.volume = volume;
