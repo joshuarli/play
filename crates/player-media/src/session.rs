@@ -318,15 +318,11 @@ fn aac_profile_from_extradata(extradata: &[u8]) -> Option<i32> {
 
 struct LocalSource {
     file: LocalFile,
-    len: u64,
 }
 
 impl LocalSource {
     fn open(path: &std::path::Path) -> Result<Self, LocalFileError> {
-        let mut file = LocalFile::open_read(path)?;
-        let len = file.seek(0, SeekWhence::End).unwrap_or(0);
-        let _ = file.seek(0, SeekWhence::Start);
-        Ok(Self { file, len })
+        Ok(Self { file: LocalFile::open_read(path)? })
     }
 }
 
@@ -357,7 +353,8 @@ impl symphonia::core::io::MediaSource for LocalSource {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.len)
+        // A file that is still being copied or downloaded grows.
+        self.file.length().ok()
     }
 }
 
@@ -2644,16 +2641,22 @@ mod tests {
     /// Reads a file to its end. Returns what it says its length is, when the last packet ends, and the errors.
     fn stated_and_real_length(path: &str) -> (Option<f64>, f64, Vec<String>) {
         let mut session = MediaSession::open(path).unwrap_or_else(|err| panic!("{path}: {err}"));
+        let (end, errors) = play_out(&mut session);
+        (session.duration_seconds(), end, errors)
+    }
+
+    /// Where the last packet ends, and the errors on the way.
+    fn play_out(session: &mut MediaSession) -> (f64, Vec<String>) {
         let (mut end, mut errors) = (0.0f64, Vec::new());
         loop {
             match session.read_packet() {
                 Ok(packet) => {
                     end = end.max(packet.pts_seconds.unwrap_or(0.0) + packet.duration_seconds.unwrap_or(0.0));
                 }
-                Err(MediaError::Eof) => return (session.duration_seconds(), end, errors),
+                Err(MediaError::Eof) => return (end, errors),
                 Err(err) => errors.push(err.to_string()),
             }
-            assert!(errors.len() < 3, "{path}: {errors:?}");
+            assert!(errors.len() < 3, "{errors:?}");
         }
     }
 
@@ -2917,6 +2920,45 @@ mod tests {
             std::fs::remove_file(&copy).expect("copy removes");
             assert!((1.7..2.5).contains(&end), "{name} ends at {end}");
             assert!(errors.len() <= 1, "{name}: {errors:?}");
+        }
+    }
+
+    /// The segment of an MKV states its length, which is then more than there is. The index is at the end.
+    #[test]
+    fn an_mkv_that_was_cut_short_plays_and_seeks_up_to_there() {
+        let whole = std::fs::read(small("chirp.mkv")).expect("fixture reads");
+        let (length, full, _) = stated_and_real_length(&small("chirp.mkv"));
+        for percent in [30, 50, 95] {
+            let copy = std::env::temp_dir().join(format!("cut-short-{}-{percent}.mkv", std::process::id()));
+            std::fs::write(&copy, &whole[..whole.len() * percent / 100]).expect("copy writes");
+            let (stated, end, errors) = stated_and_real_length(copy.to_str().expect("a UTF-8 path"));
+            let mut session = MediaSession::open(&copy).expect("opens");
+            session.seek_seconds(end / 2.0).expect("seeks");
+            let packet = session.read_packet().expect("a packet follows");
+            std::fs::remove_file(&copy).expect("copy removes");
+            assert!((end / full - percent as f64 / 100.0).abs() < 0.15, "{percent}% ends at {end} of {full}");
+            assert!(errors.len() <= 1 && stated == length, "{percent}%: {stated:?} {errors:?}");
+            assert!(packet.pts_seconds.is_some_and(|pts| pts <= end / 2.0 + 0.1), "{:?}", packet.pts_seconds);
+        }
+    }
+
+    /// Such as a download that is still going on, or a copy from a camera.
+    #[test]
+    fn a_file_that_grows_plays_to_its_end() {
+        use std::io::Write as _;
+        for name in ["chirp.mkv", "no-length.mkv", "moov-first.mp4", "no-length.mp4"] {
+            let whole = std::fs::read(small(name)).expect("fixture reads");
+            let (_, full, _) = stated_and_real_length(&small(name));
+            let (start, rest) = whole.split_at(whole.len() / 2);
+            let copy = std::env::temp_dir().join(format!("grows-{}-{name}", std::process::id()));
+            let mut file = std::fs::File::create(&copy).expect("copy opens");
+            file.write_all(start).expect("copy writes");
+            let mut session = MediaSession::open(&copy).expect("opens");
+            session.read_packet().expect("a packet");
+            file.write_all(rest).expect("copy writes");
+            let (end, errors) = play_out(&mut session);
+            std::fs::remove_file(&copy).expect("copy removes");
+            assert!(full - end < 0.01 && errors.is_empty(), "{name} ends at {end} of {full}: {errors:?}");
         }
     }
 

@@ -62,7 +62,10 @@ pub type Result<T> = std::result::Result<T, EbmlError>;
 
 /// A super-trait of `ReadBytes` and `SeekBuffered` that all readers of `EbmlIterator` must
 /// implement.
-pub(crate) trait ReadEbml: ReadBytes + SeekBuffered {}
+pub(crate) trait ReadEbml: ReadBytes + SeekBuffered {
+    /// The length of the stream now, if known. A file that is still being written grows.
+    fn len_now(&self) -> Option<u64>;
+}
 
 /// EBML data types.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -516,6 +519,11 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
             }
         }
 
+        // A file that is still being written can have grown since it was opened.
+        if self.len.is_some_and(|len| self.reader.pos() + EbmlElementHeader::<S>::MIN_SIZE > len) {
+            self.len = self.reader.len_now();
+        }
+
         // Get the parent element ID and end position for the current level of iteration. If there
         // is no parent element, then default the values to the document root.
         let (parent_id, parent_end) =
@@ -550,7 +558,13 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         let depth = self.depth();
 
         // Read an EBML element header.
-        let header = EbmlElementHeader::read(&mut self.reader, depth, &self.schema)?;
+        let mut header = EbmlElementHeader::read(&mut self.reader, depth, &self.schema)?;
+
+        // A file that was cut short, such as a stopped download, holds the start of its last root element. That is most
+        // of the file, so it is read as far as it goes.
+        if self.stack.is_empty() && self.len.is_some_and(|len| header.end().is_some_and(|end| end > len)) {
+            header.data_size = None;
+        }
 
         // let indent = 2 * header.depth as usize;
         // log::trace!(
