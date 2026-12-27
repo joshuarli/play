@@ -44,6 +44,8 @@ struct PageInfo {
 #[derive(Default)]
 pub struct InspectState {
     bound: Option<Bound>,
+    /// The end of the last page that has one.
+    last_ts: Option<Timestamp>,
     parser: Option<Box<dyn PacketParser>>,
 }
 
@@ -456,6 +458,11 @@ impl LogicalStream {
         // Map the absolute granule position to a timestamp.
         let page_end_ts = self.mapper.absgp_to_ts(page.header.absgp);
 
+        // A page on which no packet ends has no timestamp.
+        if page.header.absgp != u64::MAX {
+            state.last_ts = Some(page_end_ts);
+        }
+
         // The end delay can only be determined if this is the last page, and the timstamp of the
         // second last page is known, or this is the only page of the stream.
         let end_delay = if page.header.is_last_page {
@@ -529,6 +536,18 @@ impl LogicalStream {
 
         // Update the state's bound.
         state.bound = Some(bound);
+    }
+
+    /// Takes the end of the last page that was examined, if the stream has no page that is marked as
+    /// the last one. A recording that was cut off has none.
+    pub fn inspect_missing_end(&mut self, state: &InspectState) {
+        let end = state.last_ts.filter(|_| self.end_bound.is_none());
+
+        if let Some(num_frames) = end.and_then(|ts| u64::try_from(ts.get()).ok()) {
+            let track = self.mapper.track_mut();
+            track.with_num_frames(num_frames);
+            track.with_duration(Duration::from(num_frames));
+        }
     }
 
     /// Examine a page in isolation and return the start and end timestamps as a tuple.

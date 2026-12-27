@@ -185,6 +185,8 @@ pub struct Packet {
     pub time_base: (i32, i32),
     pub keyframe: bool,
     pub data: Vec<u8>,
+    /// How to decode it, if it is from a later part of a joined file. Each part has its own `Arc`.
+    pub part: Option<std::sync::Arc<StreamInfo>>,
 }
 
 pub struct MediaSession {
@@ -195,7 +197,13 @@ pub struct MediaSession {
     #[allow(dead_code)]
     reader: *mut ReaderState,
     time_bases: Vec<(i32, i32)>,
+    /// Where the media starts, if that is more than a second after 0. Times are given from there.
+    start_seconds: f64,
     left_out: Vec<usize>,
+    /// The streams as they were when the file was opened. A joined file changes them.
+    opened: Vec<StreamInfo>,
+    /// The sound of the part that is read now, if it isn't the first one of a joined file.
+    part: Option<std::sync::Arc<StreamInfo>>,
     symphonia: Option<std::cell::RefCell<Box<dyn symphonia::core::formats::FormatReader>>>,
     symphonia_path: Option<std::path::PathBuf>,
     symphonia_eof: bool,
@@ -506,15 +514,10 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
     use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::TrackFlags;
     let mut out = Vec::new();
+    let start_seconds = track_start_seconds(reader);
     for (index, track) in reader.tracks().iter().enumerate() {
         let time_base = track_time_base(track);
-        let duration_seconds = track.duration.and_then(|duration| {
-            if time_base.1 == 0 {
-                None
-            } else {
-                Some(duration.get() as f64 * time_base.0 as f64 / time_base.1 as f64)
-            }
-        });
+        let duration_seconds = track_length_seconds(track, start_seconds);
         let flags = track.flags;
         let base = StreamInfo {
             index,
@@ -600,14 +603,36 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
     out
 }
 
+/// Where the first sound or picture is, if that is more than a second after 0. A piece of a live
+/// stream keeps the times of the stream.
+fn track_start_seconds(reader: &dyn symphonia::core::formats::FormatReader) -> f64 {
+    use symphonia::core::codecs::CodecParameters;
+    let played = reader.tracks().iter().filter(|track| {
+        matches!(track.codec_params, Some(CodecParameters::Audio(_) | CodecParameters::Video(_)))
+    });
+    let starts = played.map(|track| {
+        let time_base = track_time_base(track);
+        if time_base.1 == 0 { 0.0 } else { track.start_ts.get() as f64 * time_base.0 as f64 / time_base.1 as f64 }
+    });
+    starts.reduce(f64::min).filter(|start| *start > 1.0).unwrap_or(0.0)
+}
+
+/// How long a track goes on after `start_seconds`. A stated length that isn't past the start doesn't
+/// include it.
+fn track_length_seconds(track: &symphonia::core::formats::Track, start_seconds: f64) -> Option<f64> {
+    let time_base = track_time_base(track);
+    let end = track.duration.filter(|_| time_base.1 != 0)?.get() as f64 * time_base.0 as f64 / time_base.1 as f64;
+    Some(if end > start_seconds { end - start_seconds } else { end })
+}
+
 /// Whether decoders and time bases set up for one reader suit the other. Tags and lengths may differ.
-fn same_streams(a: &dyn symphonia::core::formats::FormatReader, b: &dyn symphonia::core::formats::FormatReader) -> bool {
-    let (a, b) = (pilot_streams(a, &[]), pilot_streams(b, &[]));
-    a.len() == b.len()
-        && a.iter().zip(&b).all(|(a, b)| {
-            (a.index, a.kind, &a.codec_name, a.time_base, &a.extradata) == (b.index, b.kind, &b.codec_name, b.time_base, &b.extradata)
-                && (a.width, a.height, a.sample_rate, a.channels) == (b.width, b.height, b.sample_rate, b.channels)
-        })
+fn same_streams(a: &[StreamInfo], b: &[StreamInfo]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_stream(a, b))
+}
+
+fn same_stream(a: &StreamInfo, b: &StreamInfo) -> bool {
+    (a.index, a.kind, &a.codec_name, a.time_base, &a.extradata) == (b.index, b.kind, &b.codec_name, b.time_base, &b.extradata)
+        && (a.width, a.height, a.sample_rate, a.channels) == (b.width, b.height, b.sample_rate, b.channels)
 }
 
 fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
@@ -889,13 +914,17 @@ impl MediaSession {
         };
         if pilot_enabled && let Some(pilot) = symphonia_pilot_open(&local) {
             let time_bases = pilot.tracks().iter().map(track_time_base).collect();
+            let start_seconds = track_start_seconds(&*pilot);
             let is_known = pilot.tracks().iter().any(|track| pilot_track_supported(&track.codec_params));
             let session = Self {
                 context: ptr::null_mut(),
                 io_context: ptr::null_mut(),
                 reader: ptr::null_mut(),
                 time_bases,
+                start_seconds,
                 left_out: Vec::new(),
+                opened: pilot_streams(&*pilot, &[]),
+                part: None,
                 symphonia: Some(std::cell::RefCell::new(pilot)),
                 symphonia_path: Some(local.clone()),
                 symphonia_eof: false,
@@ -913,7 +942,10 @@ impl MediaSession {
                 io_context: ptr::null_mut(),
                 reader: ptr::null_mut(),
                 time_bases,
+                start_seconds: 0.0,
                 left_out: Vec::new(),
+                opened: Vec::new(),
+                part: None,
                 symphonia: None,
                 symphonia_path: None,
                 symphonia_eof: false,
@@ -1037,7 +1069,10 @@ impl MediaSession {
             io_context,
             reader,
             time_bases,
+            start_seconds: 0.0,
             left_out: Vec::new(),
+            opened: Vec::new(),
+            part: None,
             symphonia: None,
             symphonia_path: None,
             symphonia_eof: false,
@@ -1083,7 +1118,14 @@ impl MediaSession {
         if let Some(reader) = &self.symphonia {
             let mut reader = reader.borrow_mut();
             let visuals = pilot_visuals(&mut reader);
-            return pilot_streams(&**reader, &visuals);
+            let mut streams = pilot_streams(&**reader, &visuals);
+            if self.part.is_some() {
+                // A decoder that is opened for the stream starts with the first part.
+                for (stream, opened) in streams.iter_mut().zip(&self.opened) {
+                    *stream = opened.clone();
+                }
+            }
+            return streams;
         }
         #[cfg(feature = "test-oracle")]
         {
@@ -1350,12 +1392,10 @@ impl MediaSession {
         if let Some(reader) = &self.symphonia {
             let reader = reader.borrow();
             let mut best: Option<f64> = None;
-            for (index, (track, time_base)) in reader.tracks().iter().zip(self.time_bases.iter()).enumerate() {
-                if let Some(duration) = track.duration
-                    && time_base.1 != 0
+            for (index, track) in reader.tracks().iter().enumerate() {
+                if let Some(seconds) = track_length_seconds(track, self.start_seconds)
                     && !self.left_out.contains(&index)
                 {
-                    let seconds = duration.get() as f64 * time_base.0 as f64 / time_base.1 as f64;
                     best = Some(best.map_or(seconds, |current: f64| current.max(seconds)));
                 }
             }
@@ -1467,6 +1507,13 @@ impl MediaSession {
             if let Some(group) = reader.chapters() {
                 collect_chapters(group, &mut out);
             }
+            // Chapters of the piece alone start at 0.
+            if out.iter().any(|chapter| chapter.start_seconds >= self.start_seconds) {
+                for chapter in &mut out {
+                    chapter.start_seconds = (chapter.start_seconds - self.start_seconds).max(0.0);
+                    chapter.end_seconds = (chapter.end_seconds - self.start_seconds).max(0.0);
+                }
+            }
             return out;
         }
         #[cfg(feature = "test-oracle")]
@@ -1575,19 +1622,20 @@ impl MediaSession {
     }
 
     fn read_packet_symphonia(&mut self) -> Result<Packet, MediaError> {
-        let Some(reader) = self.symphonia.as_ref() else {
-            unreachable!("read_packet_symphonia requires a symphonia session")
-        };
-        let mut reader = reader.borrow_mut();
-        let packet = match reader.next_packet() {
+        use symphonia::core::errors::Error;
+        let mut next = self.next_symphonia_packet();
+        while matches!(next, Err(Error::ResetRequired)) {
+            // The next part of a joined file starts here.
+            self.find_part(true);
+            next = self.next_symphonia_packet();
+        }
+        let packet = match next {
             Ok(Some(packet)) => packet,
             Ok(None) => {
-                drop(reader);
                 self.symphonia_eof = true;
                 return Err(MediaError::Eof);
             }
             Err(error) => {
-                use symphonia::core::errors::Error;
                 return Err(match &error {
                     Error::DecodeError(_) => MediaError::Damaged(format!("invalid data: {error}")),
                     Error::IoError(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -1597,7 +1645,11 @@ impl MediaSession {
                 });
             }
         };
+        let Some(reader) = &self.symphonia else {
+            unreachable!("a packet was just read from it")
+        };
         let stream_index = reader
+            .borrow()
             .tracks()
             .iter()
             .position(|track| track.id == packet.track_id)
@@ -1610,8 +1662,12 @@ impl MediaSession {
                 Some(ticks as f64 * time_base.0 as f64 / time_base.1 as f64)
             }
         };
-        let pts = packet.pts.get();
-        let dts = packet.dts.get();
+        let start = match time_base {
+            (0, _) | (_, 0) => 0,
+            (num, den) => (self.start_seconds * den as f64 / num as f64).round() as i64,
+        };
+        let pts = packet.pts.get().saturating_sub(start);
+        let dts = packet.dts.get().saturating_sub(start);
         let duration = i64::try_from(packet.dur.get()).unwrap_or(i64::MAX);
         Ok(Packet {
             stream_index,
@@ -1624,7 +1680,30 @@ impl MediaSession {
             time_base,
             keyframe: true,
             data: packet.data.to_vec(),
+            part: self.part.clone().filter(|part| part.index == stream_index),
         })
+    }
+
+    fn next_symphonia_packet(&self) -> symphonia::core::errors::Result<Option<symphonia::core::packet::Packet>> {
+        let Some(reader) = &self.symphonia else {
+            unreachable!("read_packet_symphonia requires a symphonia session")
+        };
+        reader.borrow_mut().next_packet()
+    }
+
+    /// Finds out how the sound of the current part is decoded. The decoder starts anew at a new part, also if
+    /// that is like the one before.
+    fn find_part(&mut self, is_new: bool) {
+        let Some(reader) = &self.symphonia else {
+            return;
+        };
+        let streams = pilot_streams(&**reader.borrow(), &[]);
+        let mut changed = streams.into_iter().zip(&self.opened);
+        let changed = changed.find(|(now, opened)| now.kind == StreamKind::Audio && (is_new || !same_stream(now, opened)));
+        self.part = match (changed, self.part.take()) {
+            (Some((now, _)), Some(part)) if !is_new && same_stream(&now, &part) => Some(part),
+            (changed, _) => changed.map(|(now, _)| std::sync::Arc::new(now)),
+        };
     }
 
     fn read_packet_avi(&mut self) -> Result<Packet, MediaError> {
@@ -1665,6 +1744,7 @@ impl MediaSession {
             time_base,
             keyframe: packet.flags.keyframe,
             data: packet.data,
+            part: None,
         })
     }
 
@@ -1742,6 +1822,7 @@ impl MediaSession {
                 time_base,
                 keyframe: flags & 0x0001 != 0,
                 data: Vec::new(),
+                part: None,
             }
         } else {
             // SAFETY: data has size readable bytes until unref below.
@@ -1757,6 +1838,7 @@ impl MediaSession {
                 time_base,
                 keyframe: flags & 0x0001 != 0,
                 data,
+                part: None,
             }
         };
         // SAFETY: packet is live and owned here.
@@ -1805,7 +1887,7 @@ impl MediaSession {
                 };
                 let reader = symphonia_pilot_open(path)
                     .ok_or_else(|| MediaError::Seek("pilot reopen failed".to_string()))?;
-                if !same_streams(&**current, &*reader) {
+                if !same_streams(&self.opened, &pilot_streams(&*reader, &[])) {
                     return Err(MediaError::Seek("the file has changed".to_string()));
                 }
                 reopened = Some(reader);
@@ -1827,6 +1909,7 @@ impl MediaSession {
             if time_base.1 == 0 || time_base.0 == 0 {
                 return Err(MediaError::Seek("track without time base".to_string()));
             }
+            let seconds = self.start_seconds + seconds;
             let ts = Timestamp::new((seconds * time_base.1 as f64 / time_base.0 as f64).round() as i64);
             reader
                 .seek(SeekMode::Coarse, SeekTo::Timestamp { track_id, ts })
@@ -1835,6 +1918,8 @@ impl MediaSession {
                 *current = reader;
                 self.symphonia_eof = false;
             }
+            drop(current);
+            self.find_part(false);
             return Ok(());
         }
         #[cfg(feature = "test-oracle")]
@@ -2596,33 +2681,44 @@ mod tests {
     #[test]
     fn an_mp3_with_a_changing_bitrate_seeks_to_the_right_frame() {
         const FRAME_SECONDS: f64 = 1152.0 / 44_100.0;
-        // 32, 320 and 128 kbit/s, and each frame has its number after the header and side information.
-        let frame = |number: u32| {
-            let (bitrate, size) = match number {
-                0..1000 => (0x10, 104),
-                1000..4000 => (0xe0, 1044),
-                _ => (0x90, 417),
-            };
-            let mut frame = vec![0; size];
-            frame[..4].copy_from_slice(&[0xff, 0xfb, bitrate, 0]);
-            frame[40..44].copy_from_slice(&number.to_be_bytes());
-            frame
+        // The header's third byte and the size of a frame.
+        const QUIET: (u8, usize) = (0x10, 104);
+        const MIDDLE: (u8, usize) = (0x90, 417);
+        const LOUD: (u8, usize) = (0xe0, 1044);
+
+        // Each frame has its number after the header and side information.
+        let sound = |parts: &[((u8, usize), usize)]| {
+            let frames = parts.iter().flat_map(|(kind, count)| std::iter::repeat_n(*kind, *count));
+            Vec::from_iter((0u32..).zip(frames).flat_map(|(number, (bitrate, size))| {
+                let mut frame = vec![0; size];
+                frame[..4].copy_from_slice(&[0xff, 0xfb, bitrate, 0]);
+                frame[40..44].copy_from_slice(&number.to_be_bytes());
+                frame
+            }))
         };
-        let plain = Vec::from_iter((0..5000).flat_map(frame));
+        let changing = sound(&[(QUIET, 1000), (LOUD, 3000), (MIDDLE, 1000)]);
         let mut tag = vec![0; 417];
         tag[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
         tag[36..48].copy_from_slice(b"Xing\0\0\0\x03\0\0\x13\x88");
-        let size = u32::try_from(plain.len() + tag.len()).unwrap();
+        let size = u32::try_from(changing.len() + tag.len()).unwrap();
         tag[48..52].copy_from_slice(&size.to_be_bytes());
+        // The start and the middles of the last three quarters, where the reader looks for another bitrate.
+        let hidden = [MIDDLE, LOUD, LOUD, MIDDLE, LOUD, MIDDLE, LOUD, MIDDLE];
+        let hidden = hidden.map(|kind| (kind, if kind == LOUD { 399 } else { 1000 }));
 
-        for (name, bytes) in [("plain", plain.clone()), ("tagged", [tag, plain].concat())] {
+        for (name, bytes, length_error) in [
+            ("plain", changing.clone(), 0.05),
+            ("tagged", [tag, changing].concat(), 0.001),
+            ("hidden", sound(&hidden), 0.5),
+        ] {
+            let count: u32 = if name == "hidden" { 4 * 1000 + 4 * 399 } else { 5000 };
             let path = std::env::temp_dir().join(format!("{name}-bitrates-{}.mp3", std::process::id()));
             std::fs::write(&path, bytes).expect("writes");
             let mut session = MediaSession::open(path.to_str().expect("a UTF-8 path")).expect("opens");
             let length = session.duration_seconds().expect("a length");
-            assert!((length / (5000.0 * FRAME_SECONDS) - 1.0).abs() < 0.05, "{name} says {length}");
+            assert!((length / (f64::from(count) * FRAME_SECONDS) - 1.0).abs() < length_error, "{name} says {length}");
 
-            for number in [4990u32, 10, 2500, 999, 4500, 0, 1001] {
+            for number in [2500u32, 10, 4990, count - 1, 999, 4500, 0, 1001] {
                 session.seek_seconds((f64::from(number) + 0.5) * FRAME_SECONDS).expect("seeks");
                 let packet = session.read_packet().expect("a packet");
                 let time = packet.pts_seconds.expect("a time");
@@ -2631,6 +2727,48 @@ mod tests {
             }
             std::fs::remove_file(&path).expect("cleans up");
         }
+    }
+
+    /// A piece of a live stream keeps the times of the stream, and starts at 1000 s here.
+    #[test]
+    fn a_recording_whose_clock_starts_late_plays_from_zero() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        for name in ["late-clock.mkv", "late-clock.ogg"] {
+            let mut session = MediaSession::open(format!("{folder}/{name}")).expect("opens");
+            let length = session.duration_seconds().expect("a length");
+            assert!((length - 2.0).abs() < 0.1, "{name} says {length}");
+            for stream in session.streams() {
+                assert!((stream.duration_seconds.expect("a length") - 2.0).abs() < 0.1, "{name}");
+            }
+
+            let first = session.read_packet().expect("a packet").pts_seconds.expect("a time");
+            assert!(first < 0.1, "{name} starts at {first}");
+            // The picture has a keyframe each second.
+            session.seek_seconds(1.5).expect("seeks");
+            let after = session.read_packet().expect("a packet").pts_seconds.expect("a time");
+            assert!((1.0..1.5).contains(&after), "{name}: 1.5 s is at {after}");
+            session.seek_seconds(0.0).expect("seeks");
+            assert!(session.read_packet().expect("a packet").pts_seconds.is_some_and(|time| time < 0.1), "{name}");
+        }
+
+        let chapters = MediaSession::open(format!("{folder}/late-clock.mkv")).expect("opens").chapters();
+        let chapters = Vec::from_iter(chapters.iter().map(|chapter| (chapter.start_seconds.round(), chapter.end_seconds.round())));
+        assert_eq!(chapters, [(0.0, 1.0), (1.0, 2.0)]);
+    }
+
+    /// Only the last page of an Ogg file is marked as the last one, and a recorder that was cut off
+    /// didn't write it.
+    #[test]
+    fn an_ogg_that_was_cut_short_has_a_length() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/late-clock.ogg")).expect("reads");
+        let path = std::env::temp_dir().join(format!("cut-{}.ogg", std::process::id()));
+        std::fs::write(&path, &bytes[..bytes.len() * 2 / 3]).expect("writes");
+        let mut session = MediaSession::open(&path).expect("opens");
+        let length = session.duration_seconds().expect("a length");
+        assert!((1.0..1.6).contains(&length), "it says {length}");
+        session.seek_seconds(1.0).expect("seeks");
+        assert!(session.read_packet().expect("a packet").pts_seconds.is_some_and(|time| (0.8..1.1).contains(&time)));
+        std::fs::remove_file(&path).expect("cleans up");
     }
 
     /// Only the sample entry counts the channels of MP3 sound.

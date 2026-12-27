@@ -13,6 +13,7 @@ use symphonia::core::codecs::audio::{
 use symphonia::core::errors::Error as CodecError;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::{Duration, Timestamp};
+use std::sync::Arc;
 
 const AAC_HE_PROFILE: i32 = 4;
 const AAC_HE_V2_PROFILE: i32 = 28;
@@ -29,6 +30,10 @@ pub struct DecoderSession {
     stream_index: usize,
     time_base: (i32, i32),
     cursor: Option<u64>,
+    first_part: StreamInfo,
+    /// The part of a joined file that the decoder is for, if it isn't the first one.
+    part: Option<Arc<StreamInfo>>,
+    is_reset: bool,
 }
 
 enum PacketCodec {
@@ -79,8 +84,8 @@ fn codec_id_for_name(name: &str) -> Option<AudioCodecId> {
     }
 }
 
-impl DecoderSession {
-    pub fn open(stream: &StreamInfo) -> Result<Self, String> {
+impl PacketCodec {
+    fn open(stream: &StreamInfo) -> Result<Self, String> {
         if stream.kind != StreamKind::Audio {
             return Err(format!("stream {} is not audio", stream.index));
         }
@@ -107,7 +112,7 @@ impl DecoderSession {
         if !stream.extradata.is_empty() {
             params.with_extra_data(stream.extradata.clone().into_boxed_slice());
         }
-        let decoder = if stream.codec_name == "aac" && matches!(stream.profile, AAC_HE_PROFILE | AAC_HE_V2_PROFILE) {
+        Ok(if stream.codec_name == "aac" && matches!(stream.profile, AAC_HE_PROFILE | AAC_HE_V2_PROFILE) {
             let configuration = parse_he_aac(&stream.extradata)?;
             PacketCodec::HighEfficiency {
                 decoder: Box::new(open_he_aac(configuration.as_deref())),
@@ -118,12 +123,29 @@ impl DecoderSession {
             PacketCodec::Symphonia(symphonia::default::get_codecs()
                 .make_audio_decoder(&params, &AudioDecoderOptions::default())
                 .map_err(|err| err.to_string())?)
-        };
+        })
+    }
+
+    fn reset(&mut self) {
+        match self {
+            PacketCodec::Symphonia(decoder) => decoder.reset(),
+            PacketCodec::HighEfficiency { decoder, configuration, .. } => {
+                **decoder = open_he_aac(configuration.as_deref());
+            }
+        }
+    }
+}
+
+impl DecoderSession {
+    pub fn open(stream: &StreamInfo) -> Result<Self, String> {
         Ok(DecoderSession {
-            decoder,
+            decoder: PacketCodec::open(stream)?,
             stream_index: stream.index,
             time_base: stream.time_base,
             cursor: None,
+            first_part: stream.clone(),
+            part: None,
+            is_reset: false,
         })
     }
 
@@ -136,16 +158,27 @@ impl DecoderSession {
     }
 
     pub fn reset(&mut self) {
-        match &mut self.decoder {
-            PacketCodec::Symphonia(decoder) => decoder.reset(),
-            PacketCodec::HighEfficiency { decoder, configuration, .. } => {
-                **decoder = open_he_aac(configuration.as_deref());
+        self.decoder.reset();
+        self.cursor = None;
+        self.is_reset = true;
+    }
+
+    /// Opens another decoder if the packet is from another part of a joined file.
+    fn go_to_part(&mut self, part: Option<&Arc<StreamInfo>>) -> Result<(), String> {
+        if part.map(Arc::as_ptr) != self.part.as_ref().map(Arc::as_ptr) {
+            self.decoder = PacketCodec::open(part.map_or(&self.first_part, |part| part))?;
+            self.part = part.cloned();
+            // After a seek, the packet isn't the first one of its part.
+            if self.is_reset {
+                self.decoder.reset();
             }
         }
-        self.cursor = None;
+        self.is_reset = false;
+        Ok(())
     }
 
     pub fn decode(&mut self, packet: &player_media::Packet) -> Result<DecodedAudio, String> {
+        self.go_to_part(packet.part.as_ref())?;
         let (num, den) = self.time_base;
         let den = if den == 0 { 1 } else { den };
         let num = if num == 0 { 1 } else { num };
@@ -360,6 +393,146 @@ mod tests {
                 "{file}: decoded {duration:.2}s, expected ~3s"
             );
         }
+    }
+
+    /// An MP4 has the pre-skip and gain of Opus in big-endian, unlike every other container.
+    #[test]
+    fn opus_in_an_mp4_plays_from_its_start_at_its_gain() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opus.mp4");
+        let mut bytes = std::fs::read(file).expect("reads");
+        let atom = bytes.windows(4).position(|name| name == b"dOps").expect("the atom") + 4;
+        assert_eq!(bytes[atom + 2..atom + 4], 312u16.to_be_bytes());
+        // Half as loud, in dB with 8 bits after the point.
+        bytes[atom + 8..atom + 10].copy_from_slice(&(-1541i16).to_be_bytes());
+        let quiet = std::env::temp_dir().join(format!("opus-gain-{}.mp4", std::process::id()));
+        std::fs::write(&quiet, bytes).expect("writes");
+
+        let play = |path: &str| {
+            let mut session = MediaSession::open(path).expect("opens");
+            let mut decoder = DecoderSession::open(&audio_stream(&session)).expect("decoder opens");
+            let mut sound = Vec::new();
+            while let Ok(packet) = session.read_packet() {
+                sound.extend(decoder.decode(&packet).expect("decodes").pcm);
+            }
+            sound
+        };
+        let sound = play(file);
+        let quiet_sound = play(quiet.to_str().expect("a UTF-8 path"));
+        std::fs::remove_file(&quiet).expect("cleans up");
+
+        // 51 packets of 20 ms without the pre-skip.
+        assert_eq!(sound.len(), 51 * 960 - 312);
+        assert_eq!(quiet_sound.len(), sound.len());
+        let peak = |sound: &[f32]| sound.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!((peak(&quiet_sound) / peak(&sound) - 0.5).abs() < 0.001);
+    }
+
+    /// Internet radio recordings look like this. Each part has its own codec, rate and channels.
+    #[test]
+    fn an_ogg_joined_from_parts_plays_and_seeks_in_all_of_them() {
+        let mut session = MediaSession::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/joined.ogg")).expect("opens");
+        let length = session.duration_seconds().expect("a length");
+        assert!((length - 3.0).abs() < 0.03, "it says {length}");
+        let mut decoder = DecoderSession::open(&audio_stream(&session)).expect("decoder opens");
+
+        // The tone for the next `seconds` from a time in the file, as the number of its waves.
+        let mut tone = |session: &mut MediaSession, from: Option<f64>, seconds: f64| {
+            if let Some(from) = from {
+                session.seek_seconds(from).expect("seeks");
+                decoder.reset();
+            }
+            let (mut waves, mut length, mut above, mut start) = (0, 0.0, false, None);
+            while length < seconds {
+                let packet = session.read_packet().expect("a packet");
+                start = start.or(packet.pts_seconds);
+                let audio = decoder.decode(&packet).expect("decodes");
+                for frame in audio.pcm.chunks(audio.channels.count()) {
+                    // Noise around 0 is no wave.
+                    if above && frame[0] < -0.02 || !above && frame[0] > 0.02 {
+                        above = !above;
+                        waves += u32::from(above);
+                    }
+                }
+                length += audio.frames as f64 / f64::from(audio.sample_rate);
+            }
+            (f64::from(waves) / length, start.expect("a time"))
+        };
+
+        for start in [0.0, 1.0, 2.0] {
+            let (pitch, at) = tone(&mut session, None, 0.8);
+            assert!((pitch / (440.0 * (start + 1.0)) - 1.0).abs() < 0.05, "{pitch} Hz from {start}");
+            assert!((at - start).abs() < 0.03, "{start} is at {at}");
+            while start < 2.0 && session.read_packet().expect("a packet").pts_seconds.expect("a time") < start + 0.97 {}
+        }
+
+        for from in [2.4, 0.3, 1.5, 1.1, 0.0, 2.9, 2.05, 1.95] {
+            let (pitch, at) = tone(&mut session, Some(from), 0.1);
+            let part = from.floor();
+            assert!((pitch / (440.0 * (part + 1.0)) - 1.0).abs() < 0.3, "{pitch} Hz at {from}");
+            assert!((from - 0.15..from + 0.01).contains(&at) && at > part - 0.03, "{from} is at {at}");
+        }
+
+        // The file is opened again after its end.
+        while session.read_packet().is_ok() {}
+        let (pitch, _) = tone(&mut session, Some(1.5), 0.2);
+        assert!((pitch / 880.0 - 1.0).abs() < 0.1, "{pitch} Hz at 1.5 after the end");
+    }
+
+    /// The end of a part is found by halving the file, which can end up inside of the last page.
+    #[test]
+    fn the_end_of_a_part_of_an_ogg_is_found_inside_of_its_last_page() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/joined.ogg")).expect("reads");
+        let checksum = |page: &[u8]| {
+            page.iter().fold(0u32, |sum, byte| {
+                (0..8).fold(sum ^ u32::from(*byte) << 24, |sum, _| sum << 1 ^ if sum >> 31 == 1 { 0x04c1_1db7 } else { 0 })
+            })
+        };
+
+        // The pages of the first second, of which those after the headers have a time.
+        let mut pages: Vec<&[u8]> = Vec::new();
+        let mut rest = &bytes[..];
+        while pages.is_empty() || rest[5] & 2 == 0 {
+            let num_segments = usize::from(rest[26]);
+            let size = 27 + num_segments + rest[27..27 + num_segments].iter().map(|size| usize::from(*size)).sum::<usize>();
+            pages.push(&rest[..size]);
+            rest = &rest[size..];
+        }
+        let time = |page: &[u8]| i64::from_le_bytes(page[6..14].try_into().unwrap());
+        let (headers, sound) = pages.split_at(pages.iter().position(|page| time(page) > 0).expect("sound"));
+
+        // The same second over and over, in one stream.
+        let stream = |serial: u32, seconds: i64| {
+            let sound = (0..seconds).flat_map(|second| sound.iter().map(move |page| (second, *page)));
+            let pages = headers.iter().map(|page| (0, *page)).chain(sound);
+            let mut out = Vec::new();
+            for (number, (second, page)) in (0u32..).zip(pages) {
+                let mut page = page.to_vec();
+                if second + 1 < seconds {
+                    page[5] &= !4;
+                }
+                let end = time(&page) + second * 44_100;
+                page[6..14].copy_from_slice(&end.to_le_bytes());
+                page[14..18].copy_from_slice(&serial.to_le_bytes());
+                page[18..22].copy_from_slice(&number.to_le_bytes());
+                page[22..26].fill(0);
+                let sum = checksum(&page);
+                page[22..26].copy_from_slice(&sum.to_le_bytes());
+                out.extend(page);
+            }
+            out
+        };
+        let first = stream(1, 200);
+        let second = stream(2, 200);
+        assert!(first.len() > 100_000, "the parts are too small to be halved");
+
+        let path = std::env::temp_dir().join(format!("two-parts-{}.ogg", std::process::id()));
+        for cut in (0..10_000).step_by(100) {
+            std::fs::write(&path, [&first[..], &second[..second.len() - cut]].concat()).expect("writes");
+            let session = MediaSession::open(&path).expect("opens");
+            let length = session.duration_seconds().expect("a length");
+            assert!((380.0..400.1).contains(&length), "without {cut} bytes, it says {length}");
+        }
+        std::fs::remove_file(&path).expect("cleans up");
     }
 
     #[test]

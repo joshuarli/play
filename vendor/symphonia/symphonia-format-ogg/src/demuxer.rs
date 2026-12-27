@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom};
 
+use symphonia_core::codecs::CodecParameters;
 use symphonia_core::errors::{Error, Result, SeekErrorKind};
 use symphonia_core::errors::{decode_error, reset_error, seek_error, unsupported_error};
 use symphonia_core::formats::prelude::*;
@@ -27,6 +28,67 @@ use super::physical;
 
 const OGG_FORMAT_INFO: FormatInfo =
     FormatInfo { format: FORMAT_ID_OGG, short_name: "ogg", long_name: "Ogg" };
+
+/// How many parts of a chained stream are looked for when it is opened. The later ones are found
+/// when they are read.
+const MAX_KNOWN_PARTS: usize = 1000;
+
+/// A physical stream in a chained one.
+#[derive(Copy, Clone, Debug)]
+struct Part {
+    /// The position of its first page.
+    pos: u64,
+    /// Where it starts, in the time base of the first part.
+    start: i64,
+}
+
+/// A chained stream. One sound track goes on from part to part.
+struct Chain {
+    /// The tracks as the first part has them, but with the length of the whole stream.
+    tracks: Vec<Track>,
+    /// The one that goes on.
+    joined: usize,
+    /// The known parts, in order.
+    parts: Vec<Part>,
+    /// The part that is read now.
+    current: usize,
+    /// The sound track of that part, if it has one.
+    track: Option<Track>,
+}
+
+impl Chain {
+    /// The time in the whole stream of a time in the current part.
+    fn to_whole(&self, track: &Track, ts: i64) -> i64 {
+        let ts = ts.saturating_sub(origin(track));
+        self.parts[self.current].start.saturating_add(rescale(ts, track, &self.tracks[self.joined]))
+    }
+
+    /// The time in the current part of a time in the whole stream.
+    fn to_part(&self, track: &Track, ts: i64) -> i64 {
+        let ts = ts.saturating_sub(self.parts[self.current].start);
+        origin(track).saturating_add(rescale(ts, &self.tracks[self.joined], track))
+    }
+}
+
+/// Where a track starts. What comes before 0 isn't played.
+fn origin(track: &Track) -> i64 {
+    track.start_ts.get().max(0)
+}
+
+/// A time in the time base of one track in that of another one.
+fn rescale(ts: i64, from: &Track, to: &Track) -> i64 {
+    let (Some(from), Some(to)) = (from.time_base, to.time_base)
+    else {
+        return 0;
+    };
+    let numer = i128::from(ts) * i128::from(from.numer.get()) * i128::from(to.denom.get());
+    let denom = i128::from(from.denom.get()) * i128::from(to.numer.get());
+    (numer + denom / 2).div_euclid(denom).clamp(i64::MIN.into(), i64::MAX.into()) as i64
+}
+
+fn find_sound(tracks: &[Track]) -> Option<usize> {
+    tracks.iter().position(|track| matches!(track.codec_params, Some(CodecParameters::Audio(_))))
+}
 
 /// OGG demultiplexer.
 ///
@@ -49,6 +111,12 @@ pub struct OggReader<'s> {
     is_damaged: bool,
     /// The end was reached before the last page of each stream.
     is_cut_short: bool,
+    /// The position of the first page.
+    first_pos: u64,
+    /// Where the last packet ends.
+    end: i64,
+    /// Set once a second physical stream was found.
+    chain: Option<Chain>,
 }
 
 impl<'s> OggReader<'s> {
@@ -56,6 +124,7 @@ impl<'s> OggReader<'s> {
         // A seekback buffer equal to the maximum OGG page size is required for this reader.
         mss.ensure_seekback_buffer(OGG_PAGE_MAX_SIZE);
 
+        let first_pos = mss.pos();
         let pages = PageReader::try_new(&mut mss)?;
 
         if !pages.header().is_first_page {
@@ -74,14 +143,158 @@ impl<'s> OggReader<'s> {
             phys_byte_range_end: None,
             is_damaged: false,
             is_cut_short: false,
+            first_pos,
+            end: 0,
+            chain: None,
         };
 
         ogg.start_new_physical_stream()?;
+        ogg.find_parts()?;
 
         Ok(ogg)
     }
 
+    /// Finds the parts of a chained stream and the length of all of them.
+    fn find_parts(&mut self) -> Result<()> {
+        let (true, Some(total_len), Some(mut end)) =
+            (self.reader.is_seekable(), self.reader.byte_len(), self.phys_byte_range_end)
+        else {
+            return Ok(());
+        };
+
+        if end >= total_len || !self.start_chain() {
+            return Ok(());
+        }
+
+        let mut parts = Vec::new();
+        let first_start = self.tracks.get(find_sound(&self.tracks).unwrap_or(0)).map_or(0, origin);
+        let mut whole_end = self.current_len().map(|len| first_start.saturating_add(len));
+
+        while let Some(start) = whole_end.filter(|_| end < total_len && parts.len() < MAX_KNOWN_PARTS) {
+            self.reader.seek(SeekFrom::Start(end))?;
+
+            // What comes after the last part can be something else.
+            if self.pages.next_page(&mut self.reader).is_err()
+                || !self.pages.header().is_first_page
+                || self.start_new_physical_stream().is_err()
+            {
+                break;
+            }
+
+            parts.push(Part { pos: end, start });
+            whole_end = self.current_len().map(|len| start.saturating_add(len));
+
+            match self.phys_byte_range_end {
+                Some(next) if next > end => end = next,
+                _ => break,
+            }
+        }
+
+        let chain = self.chain.as_mut().expect("the chain was started above");
+        if let Some(num_frames) = whole_end.and_then(|end| u64::try_from(end).ok()) {
+            let track = &mut chain.tracks[chain.joined];
+            track.with_num_frames(num_frames).with_duration(Duration::from(num_frames));
+        }
+        chain.parts.extend(parts);
+
+        self.go_to_part(0)
+    }
+
+    /// How long the sound track of the current physical stream is, in the time base of the first
+    /// one.
+    fn current_len(&self) -> Option<i64> {
+        let chain = self.chain.as_ref()?;
+        // Without a sound track, a part takes no time.
+        let Some(track) = find_sound(&self.tracks).map(|index| &self.tracks[index])
+        else {
+            return Some(0);
+        };
+        let end = i64::try_from(track.num_frames?).ok()?;
+        let first = &chain.tracks[chain.joined];
+        Some(rescale(end.saturating_sub(origin(track)), track, first).max(0))
+    }
+
+    /// Returns false if the first part has no sound track that can go on.
+    fn start_chain(&mut self) -> bool {
+        let Some(joined) = find_sound(&self.tracks)
+        else {
+            return false;
+        };
+        let track = self.tracks[joined].clone();
+        let first = Part { pos: self.first_pos, start: origin(&track) };
+        self.chain = Some(Chain {
+            tracks: self.tracks.clone(),
+            joined,
+            parts: vec![first],
+            current: 0,
+            track: Some(track),
+        });
+        true
+    }
+
+    /// Goes to the start of a known part.
+    fn go_to_part(&mut self, index: usize) -> Result<()> {
+        let Some(part) = self.chain.as_ref().and_then(|chain| chain.parts.get(index).copied())
+        else {
+            return seek_error(SeekErrorKind::Unseekable);
+        };
+
+        self.reader.seek(SeekFrom::Start(part.pos))?;
+        self.pages.next_page(&mut self.reader)?;
+
+        if !self.pages.header().is_first_page {
+            return decode_error("ogg: part doesn't start with a first page");
+        }
+
+        self.start_new_physical_stream()?;
+        self.is_damaged = false;
+        self.is_cut_short = false;
+        self.take_part(index);
+        Ok(())
+    }
+
+    /// Goes on with the physical stream that starts with the current page, which is at `pos`.
+    fn start_next_part(&mut self, pos: u64) -> Result<()> {
+        let is_chain = self.chain.is_some() || self.start_chain();
+
+        self.start_new_physical_stream()?;
+
+        if let Some(chain) = self.chain.as_mut().filter(|_| is_chain) {
+            let index = chain.parts.partition_point(|part| part.pos < pos);
+
+            if chain.parts.get(index).is_none_or(|part| part.pos != pos) {
+                chain.parts.insert(index, Part { pos, start: self.end });
+            }
+
+            self.take_part(index);
+        }
+
+        Ok(())
+    }
+
+    /// Makes the physical stream that was just started a part of the chain.
+    fn take_part(&mut self, index: usize) {
+        if let Some(chain) = self.chain.as_mut() {
+            chain.current = index;
+            chain.track = find_sound(&self.tracks).map(|index| self.tracks[index].clone());
+            self.end = chain.parts[index].start;
+
+            if let Some(next) = chain.parts.get(index + 1) {
+                self.phys_byte_range_end = Some(next.pos);
+            }
+
+            // Everything but how to decode it stays as it was.
+            self.tracks = chain.tracks.clone();
+            if let Some(track) = &chain.track {
+                self.tracks[chain.joined].codec_params = track.codec_params.clone();
+            }
+            self.media_info = MediaInfo::from_tracks(&self.tracks);
+        }
+    }
+
     fn read_page(&mut self) -> Result<()> {
+        let pos = self.reader.pos();
+
         // Try reading pages until a page is successfully read, or an IO error.
         loop {
             match self.pages.try_next_page(&mut self.reader) {
@@ -98,7 +311,7 @@ impl<'s> OggReader<'s> {
 
         // If the page is marked as a first page, then try to start a new physical stream.
         if page.header.is_first_page {
-            self.start_new_physical_stream()?;
+            self.start_next_part(pos)?;
             return reset_error();
         }
 
@@ -316,6 +529,99 @@ impl<'s> OggReader<'s> {
         Ok(SeekedTo { track_id: serial, actual_ts, required_ts })
     }
 
+    /// Seeks in the current physical stream.
+    fn seek_in_part(&mut self, to: SeekTo) -> Result<SeekedTo> {
+        // Get the timestamp of the desired audio frame.
+        let (required_ts, serial) = match to {
+            // Frame timestamp given.
+            SeekTo::Timestamp { ts, track_id } => {
+                // Check if the user provided an invalid track ID.
+                if let Some(stream) = self.streams.get(&track_id) {
+                    let track = stream.track();
+
+                    // Timestamp lower-bound out-of-range.
+                    if ts < track.start_ts {
+                        return seek_error(SeekErrorKind::OutOfRange);
+                    }
+
+                    // Timestamp upper-bound out-of-range.
+                    if let Some(num_frames) = track.num_frames {
+                        let max_ts = track
+                            .start_ts
+                            .checked_add(Duration::from(num_frames))
+                            .ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
+
+                        if ts > max_ts {
+                            return seek_error(SeekErrorKind::OutOfRange);
+                        }
+                    }
+                }
+                else {
+                    return seek_error(SeekErrorKind::InvalidTrack);
+                }
+
+                (ts, track_id)
+            }
+            // Time value given, calculate frame timestamp from sample rate.
+            SeekTo::Time { time, track_id } => {
+                // Get the track serial.
+                let serial = if let Some(serial) = track_id {
+                    serial
+                }
+                else if let Some(first_track) = self.tracks.first() {
+                    first_track.id
+                }
+                else {
+                    // No tracks.
+                    return seek_error(SeekErrorKind::Unseekable);
+                };
+
+                // Convert the time to a timestamp.
+                let ts = if let Some(stream) = self.streams.get(&serial) {
+                    let track = stream.track();
+
+                    // The timebase is required to calculate the timestamp.
+                    let tb = track.time_base.ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
+
+                    // If the timestamp overflows, the seek if out-of-range.
+                    let ts = tb
+                        .calc_timestamp(time)
+                        .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+
+                    // Timestamp lower-bound out-of-range.
+                    if ts < track.start_ts {
+                        return seek_error(SeekErrorKind::OutOfRange);
+                    }
+
+                    // Timestamp upper-bound out-of-range.
+                    if let Some(num_frames) = track.num_frames {
+                        let max_ts = track
+                            .start_ts
+                            .checked_add(Duration::from(num_frames))
+                            .ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
+
+                        if ts > max_ts {
+                            return seek_error(SeekErrorKind::OutOfRange);
+                        }
+                    }
+
+                    ts
+                }
+                else {
+                    // No mapper for track. The user provided a bad track ID.
+                    return seek_error(SeekErrorKind::InvalidTrack);
+                };
+
+                (ts, serial)
+            }
+        };
+
+        debug!("seeking track={serial:#x} to frame_ts={required_ts}");
+
+        // Do the actual seek.
+        self.do_seek(serial, required_ts)
+    }
+
     fn start_new_physical_stream(&mut self) -> Result<()> {
         // The new mapper set.
         let mut streams = BTreeMap::<u32, LogicalStream>::new();
@@ -376,6 +682,11 @@ impl<'s> OggReader<'s> {
                 for data in side_data {
                     match data {
                         SideData::Metadata { rev, side_data } => {
+                            // Those of the first part go for the whole stream.
+                            if self.chain.is_some() {
+                                continue;
+                            }
+
                             self.metadata.push(rev);
 
                             // Process side data.
@@ -489,7 +800,34 @@ impl FormatReader for OggReader<'_> {
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
-        self.next_logical_packet()
+        while let Some(mut packet) = self.next_logical_packet()? {
+            let end = packet.pts.saturating_add(packet.dur).get();
+
+            // The other tracks are not part of the chain.
+            let sound = find_sound(&self.tracks).map(|index| self.tracks[index].id);
+
+            let Some(chain) = self.chain.as_ref().filter(|chain| chain.current > 0)
+            else {
+                if sound == Some(packet.track_id) {
+                    self.end = end;
+                }
+                return Ok(Some(packet));
+            };
+
+            let Some(track) = chain.track.as_ref().filter(|track| track.id == packet.track_id)
+            else {
+                continue;
+            };
+
+            self.end = chain.to_whole(track, end);
+            packet.track_id = chain.tracks[chain.joined].id;
+            packet.pts = Timestamp::new(chain.to_whole(track, packet.pts.get()));
+            packet.dts = Timestamp::new(chain.to_whole(track, packet.dts.get()));
+            packet.dur = Duration::from(self.end.saturating_sub(packet.pts.get()).max(0) as u64);
+            return Ok(Some(packet));
+        }
+
+        Ok(None)
     }
 
     fn metadata(&mut self) -> Metadata<'_> {
@@ -505,95 +843,59 @@ impl FormatReader for OggReader<'_> {
     }
 
     fn seek(&mut self, _mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
-        // Get the timestamp of the desired audio frame.
-        let (required_ts, serial) = match to {
-            // Frame timestamp given.
-            SeekTo::Timestamp { ts, track_id } => {
-                // Check if the user provided an invalid track ID.
-                if let Some(stream) = self.streams.get(&track_id) {
-                    let track = stream.track();
-
-                    // Timestamp lower-bound out-of-range.
-                    if ts < track.start_ts {
-                        return seek_error(SeekErrorKind::OutOfRange);
-                    }
-
-                    // Timestamp upper-bound out-of-range.
-                    if let Some(num_frames) = track.num_frames {
-                        let max_ts = track
-                            .start_ts
-                            .checked_add(Duration::from(num_frames))
-                            .ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
-
-                        if ts > max_ts {
-                            return seek_error(SeekErrorKind::OutOfRange);
-                        }
-                    }
-                }
-                else {
-                    return seek_error(SeekErrorKind::InvalidTrack);
-                }
-
-                (ts, track_id)
-            }
-            // Time value given, calculate frame timestamp from sample rate.
-            SeekTo::Time { time, track_id } => {
-                // Get the track serial.
-                let serial = if let Some(serial) = track_id {
-                    serial
-                }
-                else if let Some(first_track) = self.tracks.first() {
-                    first_track.id
-                }
-                else {
-                    // No tracks.
-                    return seek_error(SeekErrorKind::Unseekable);
-                };
-
-                // Convert the time to a timestamp.
-                let ts = if let Some(stream) = self.streams.get(&serial) {
-                    let track = stream.track();
-
-                    // The timebase is required to calculate the timestamp.
-                    let tb = track.time_base.ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
-
-                    // If the timestamp overflows, the seek if out-of-range.
-                    let ts = tb
-                        .calc_timestamp(time)
-                        .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
-
-                    // Timestamp lower-bound out-of-range.
-                    if ts < track.start_ts {
-                        return seek_error(SeekErrorKind::OutOfRange);
-                    }
-
-                    // Timestamp upper-bound out-of-range.
-                    if let Some(num_frames) = track.num_frames {
-                        let max_ts = track
-                            .start_ts
-                            .checked_add(Duration::from(num_frames))
-                            .ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
-
-                        if ts > max_ts {
-                            return seek_error(SeekErrorKind::OutOfRange);
-                        }
-                    }
-
-                    ts
-                }
-                else {
-                    // No mapper for track. The user provided a bad track ID.
-                    return seek_error(SeekErrorKind::InvalidTrack);
-                };
-
-                (ts, serial)
-            }
+        let Some(chain) = &self.chain
+        else {
+            return self.seek_in_part(to);
         };
 
-        debug!("seeking track={serial:#x} to frame_ts={required_ts}");
+        let whole = &chain.tracks[chain.joined];
+        let track_id = whole.id;
 
-        // Do the actual seek.
-        self.do_seek(serial, required_ts)
+        let required_ts = match to {
+            SeekTo::Timestamp { ts, track_id: id } if id == track_id => ts,
+            SeekTo::Time { time, track_id: id } if id.is_none_or(|id| id == track_id) => whole
+                .time_base
+                .and_then(|time_base| time_base.calc_timestamp(time))
+                .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?,
+            _ => return seek_error(SeekErrorKind::InvalidTrack),
+        };
+
+        let num_before = chain.parts.partition_point(|part| part.start <= required_ts.get());
+        let Some(index) = num_before.checked_sub(1)
+        else {
+            return seek_error(SeekErrorKind::OutOfRange);
+        };
+        let is_last = num_before == chain.parts.len();
+
+        if index != chain.current {
+            self.go_to_part(index)?;
+        }
+
+        let (ts, part_track_id) = {
+            let chain = self.chain.as_ref().expect("the stream is chained");
+            let Some(track) = &chain.track
+            else {
+                return seek_error(SeekErrorKind::Unseekable);
+            };
+            let ts = chain.to_part(track, required_ts.get());
+            // Rounding may have put it after the end.
+            let end = track.num_frames.filter(|_| !is_last).and_then(|end| i64::try_from(end).ok());
+            (Timestamp::new(end.map_or(ts, |end| ts.min(end))), track.id)
+        };
+
+        match self.seek_in_part(SeekTo::Timestamp { ts, track_id: part_track_id }) {
+            Ok(seeked) => {
+                let chain = self.chain.as_ref().expect("the stream is chained");
+                if let Some(track) = &chain.track {
+                    self.end = chain.to_whole(track, seeked.actual_ts.get());
+                }
+            }
+            // It went on to the start of the next part, where the last packet now ends.
+            Err(Error::ResetRequired) => (),
+            Err(err) => return Err(err),
+        }
+
+        Ok(SeekedTo { track_id, required_ts, actual_ts: Timestamp::new(self.end) })
     }
 
     fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>

@@ -115,3 +115,11 @@ ffmpeg "${mp3[@]}" mp3.mov
 ffmpeg -fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=10:d=4 -itsoffset 0.5 -f lavfi -i sine=r=16000:d=3 -map 0 -map 1 -c:v libx264 -crf 40 -g 10 -bf 2 -c:a aac -b:a 16k -flags:v +bitexact -flags:a +bitexact late-sound.mp4
 ffmpeg -fflags +bitexact -i late-sound.mp4 -c copy -flags +bitexact -movflags +frag_keyframe+delay_moov+default_base_moof late-sound-parts.mp4
 ```
+
+`late-clock.*` start at 1000 s, like a piece of a live stream. The first one has chapters at 1000 and 1001 s, from this `chapters.txt`:
+
+```sh
+printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=%s\nEND=%s\ntitle=%s\n[CHAPTER]\nTIMEBASE=1/1\nSTART=%s\nEND=%s\ntitle=%s\n' 1000 1001 one 1001 1002 two > chapters.txt
+ffmpeg -fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=10:d=2 -f lavfi -i sine=r=16000:d=2 -i chapters.txt -map 0 -map 1 -map_chapters 2 -c:v libx264 -crf 40 -g 10 -c:a aac -b:a 16k -flags:v +bitexact -flags:a +bitexact -output_ts_offset 1000 late-clock.mkv
+ffmpeg -fflags +bitexact -f lavfi -i sine=r=48000:d=2 -c:a libopus -b:a 16k -flags:a +bitexact -page_duration 200000 -output_ts_offset 1000 late-clock.ogg
+```

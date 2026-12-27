@@ -183,6 +183,7 @@ impl Demuxer for EngineDemux {
                         pts_ticks: packet.pts_ticks.filter(|_| !has_damaged_time),
                         duration: packet.duration_seconds,
                         payload: packet.data,
+                        part: packet.part,
                     });
                 }
             }
@@ -286,6 +287,7 @@ impl AudioDecoder for EngineAudio {
             time_base: (1, 1),
             keyframe: false,
             data: packet.payload,
+            part: packet.part,
         };
         for ready in core.feed(&media)? {
             self.outbox.push_back(AudioChunk {
@@ -1293,6 +1295,7 @@ mod tests {
         let packet = |pts: f64, value: i16| Packet {
             stream: 0, kind: StreamKind::Audio, pts: Some(pts), pts_ticks: None, duration: Some(0.01),
             payload: (0..441).flat_map(|_| value.to_le_bytes()).collect(),
+            part: None,
         };
         let mut audio = EngineAudio::open(&info, 48_000, player_audio::mix::Layout::Mono).unwrap();
         audio.send(packet(1.0, 12_000)).unwrap();
