@@ -29,6 +29,7 @@ use crate::id3v2::frames::{FrameResult, Id3v2Chapter, Id3v2TableOfContents};
 use crate::id3v2::sub_fields::*;
 use crate::utils::id3v2::get_visual_key_from_picture_type;
 use crate::utils::std_tag::*;
+use crate::utils::windows_1252;
 
 use crate::utils::images::try_get_image_info;
 
@@ -122,10 +123,9 @@ fn decode_id3v2_iso8859_1(buf: &[u8]) -> impl Iterator<Item = char> + '_ {
         match c {
             // C0 control codes excluding line-feed.
             0x00..=0x09 | 0x0b..=0x1f => char::REPLACEMENT_CHARACTER,
-            // C1 control codes.
-            0x80..=0x9f => char::REPLACEMENT_CHARACTER,
-            // All other non-control characters.
-            _ => char::from(c),
+            // All other non-control characters. The C1 control codes are not allowed, and are taken for
+            // the Windows-1252 characters that many programs write.
+            _ => windows_1252::decode_byte(c),
         }
     })
 }
@@ -1002,6 +1002,19 @@ pub fn skip_frame(_: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult
 
 /// Attempt to map the raw tag into one or more standard tags.
 fn map_raw_tag(raw: RawTag, parser: Option<RawTagParser>) -> FrameResult {
+    // Each value of a list is a tag of its own, like the artists of a song. A list can end with empty values as padding.
+    if let (Some(parser), RawValue::StringList(values)) = (parser, &raw.value) {
+        let mut tags = SmallVec::new();
+        for value in values.iter().filter(|value| !value.is_empty()) {
+            match map_raw_tag(RawTag::new(raw.key.as_str(), value.as_str()), Some(parser)) {
+                FrameResult::Tag(tag) => tags.push(tag),
+                FrameResult::MultipleTags(more) => tags.extend(more),
+                _ => (),
+            }
+        }
+        return FrameResult::MultipleTags(tags);
+    }
+
     if let Some(parser) = parser {
         // A parser was provided.
         if let RawValue::String(value) = &raw.value {

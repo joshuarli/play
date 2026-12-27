@@ -53,5 +53,9 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-format-isomp4`: a sample that the size table doesn't count has no time either. Before, a damaged table with more times than sizes was read for ever (2026-12-27).
 - `symphonia-format-ogg`: the times of Opus are without the pre-skip, as RFC 7845 says, and start before 0 by that much. Before, only the first page did, so that a hole of the same length followed it (2026-12-27).
 - `symphonia-format-mkv`: `DiscardPadding` is in `trim_end`. A seek to the first cue point or before it goes to the first cluster, because sound for the first picture can come before the block that the cue points to (2026-12-27).
+- `symphonia-metadata`: the size of an ID3v2.4 frame can be a plain number instead of a syncsafe one, as iTunes wrote it, and FFmpeg for the table of contents. Before, the rest of the tag was lost after the first frame of more than 127 bytes (2026-12-27).
+- `symphonia-metadata`: ID3 text that is stated as ISO/IEC 8859-1, ID3v1 and RIFF INFO text that isn't UTF-8 are read as Windows-1252. Before, a quote or dash of it was U+FFFD, or a control code from ID3v1, and so was each letter above ASCII in RIFF INFO (2026-12-27).
+- `symphonia-metadata`: each value of an ID3v2.4 text frame with several is a tag of its own, such as the artists of a song. Before, it was one tag with a list and no standard meaning (2026-12-27).
+- `symphonia-format-riff`: the tags of a WAV file are in `metadata`. Its `INFO` list was read and then left out, and lists after the sound, and `id3 ` chunks, weren't read (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

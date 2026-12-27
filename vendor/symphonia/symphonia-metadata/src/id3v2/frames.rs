@@ -411,7 +411,7 @@ lazy_static! {
 }
 
 /// Validates that a frame id only contains uppercase letters (A-Z), and digits (0-9).
-fn validate_frame_id(id: &[u8]) -> bool {
+pub fn validate_frame_id(id: &[u8]) -> bool {
     // Only frame IDs with 3 or 4 characters are valid.
     if id.len() != 4 && id.len() != 3 {
         return false;

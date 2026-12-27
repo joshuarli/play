@@ -2587,7 +2587,7 @@ def check_cargo_test(results, name, proc):
 CHANGED_VENDORED_CRATES = (
     "oxideav-avi", "oxideav-h264", "symphonia-bundle-flac", "symphonia-bundle-mp3", "symphonia-codec-aac",
     "symphonia-codec-adpcm", "symphonia-codec-vorbis", "symphonia-common", "symphonia-format-isomp4",
-    "symphonia-format-mkv", "symphonia-format-riff",
+    "symphonia-format-mkv", "symphonia-format-riff", "symphonia-metadata",
 )
 
 

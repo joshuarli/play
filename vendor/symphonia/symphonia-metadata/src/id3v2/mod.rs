@@ -294,6 +294,68 @@ fn read_id3v2_body<B: ReadBytes + FiniteStream>(
         trace!("{:#?}", extended);
     }
 
+    if header.major_version == 4 {
+        // Read as much of the tag as there is, since the file may end before the tag does.
+        let len = usize::try_from(reader.bytes_available()).unwrap_or(usize::MAX);
+        let mut frames = reader.read_boxed_slice(len)?;
+        make_sizes_syncsafe(&mut frames);
+        return read_id3v2_frames(&mut BufReader::new(&frames), header, metadata, side_data);
+    }
+
+    read_id3v2_frames(reader, header, metadata, side_data)
+}
+
+/// iTunes, and FFmpeg for the table of contents, wrote the sizes of ID3v2.4 frames as plain numbers. The two forms differ
+/// from 128 bytes on. This rewrites a size as a syncsafe one if only the plain number leads to another frame, to padding
+/// or to the end of the tag.
+fn make_sizes_syncsafe(frames: &mut [u8]) {
+    const HEADER: usize = 10;
+
+    let leads_on = |at: usize| match frames.get(at..) {
+        Some([]) => true,
+        Some(rest) => {
+            let id = &rest[..rest.len().min(4)];
+            id.iter().all(|&byte| byte == 0) || (id.len() == 4 && validate_frame_id(&[id[0], id[1], id[2], id[3]]))
+        }
+        None => false,
+    };
+
+    let mut plain_sizes = Vec::new();
+    let mut at = 0;
+
+    while let Some(&[a, b, c, d, s0, s1, s2, s3, _, _]) = frames.get(at..at + HEADER) {
+        if !validate_frame_id(&[a, b, c, d]) {
+            break;
+        }
+
+        let size = [s0, s1, s2, s3];
+        let plain = u32::from_be_bytes(size) as usize;
+        let syncsafe = size.iter().fold(0, |sum, &byte| (sum << 7) | usize::from(byte & 0x7f));
+        let is_syncsafe = size.iter().all(|&byte| byte < 0x80);
+        let body = at + HEADER;
+
+        at = if plain != syncsafe && !(is_syncsafe && leads_on(body + syncsafe)) && leads_on(body + plain) {
+            plain_sizes.push((at + 4, plain));
+            body + plain
+        }
+        else {
+            body + syncsafe
+        };
+    }
+
+    for (at, size) in plain_sizes {
+        for (byte, shift) in frames[at..at + 4].iter_mut().zip([21, 14, 7, 0]) {
+            *byte = (size >> shift) as u8 & 0x7f;
+        }
+    }
+}
+
+fn read_id3v2_frames<B: ReadBytes + FiniteStream>(
+    reader: &mut B,
+    header: &Header,
+    metadata: &mut MetadataBuilder,
+    side_data: &mut Vec<MetadataSideData>,
+) -> Result<()> {
     let min_frame_size = min_frame_size(header.major_version);
 
     let mut chap_builder: ChapterGroupBuilder = Default::default();
@@ -700,4 +762,48 @@ pub mod sub_fields {
     // WXXX frames
 
     pub const WXXX_DESCRIPTION: &str = "DESCRIPTION";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(id: &[u8; 4], size: [u8; 4], body: usize) -> Vec<u8> {
+        [&id[..], &size, &[0, 0], &vec![b'x'; body]].concat()
+    }
+
+    fn plain(size: usize) -> [u8; 4] {
+        (size as u32).to_be_bytes()
+    }
+
+    fn syncsafe(size: usize) -> [u8; 4] {
+        [21, 14, 7, 0].map(|shift| (size >> shift) as u8 & 0x7f)
+    }
+
+    #[test]
+    fn plain_frame_sizes_become_syncsafe() {
+        let sizes = [5, 127, 128, 200, 256, 616, 5000, 70_000];
+        for padding in [0, 3, 64] {
+            for write in [plain, syncsafe] {
+                let tag = |write: fn(usize) -> [u8; 4]| {
+                    let mut tag: Vec<u8> =
+                        sizes.iter().flat_map(|&size| frame(b"TIT2", write(size), size)).collect();
+                    tag.resize(tag.len() + padding, 0);
+                    tag
+                };
+                let mut given = tag(write);
+                make_sizes_syncsafe(&mut given);
+                assert!(given == tag(syncsafe), "padding {padding}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_size_that_leads_nowhere_stays() {
+        for size in [plain(256), plain(200), [0xff; 4], [0x7f; 4]] {
+            let mut tag = frame(b"TIT2", size, 40);
+            make_sizes_syncsafe(&mut tag);
+            assert_eq!(tag, frame(b"TIT2", size, 40));
+        }
+    }
 }

@@ -685,6 +685,8 @@ fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
             StandardTag::Composer(_) => "composer",
             StandardTag::Genre(_) => "genre",
             StandardTag::RecordingYear(_) | StandardTag::RecordingDate(_) => "date",
+            // This is the only date of an M4A.
+            StandardTag::ReleaseYear(_) | StandardTag::ReleaseDate(_) => "date",
             StandardTag::TrackNumber(_) => "track",
             StandardTag::DiscNumber(_) => "disc",
             StandardTag::Comment(_) => "comment",
@@ -699,6 +701,16 @@ fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
         return name.to_string();
     }
     tag.raw.key.to_ascii_lowercase()
+}
+
+/// A genre can be a number in the file.
+fn pilot_tag_value(tag: &symphonia::core::meta::Tag) -> Option<String> {
+    use symphonia::core::meta::{RawValue, StandardTag};
+    match (&tag.std, &tag.raw.value) {
+        (Some(StandardTag::Genre(genre)), _) => Some(genre.to_string()),
+        (_, RawValue::String(value)) => Some(value.to_string()),
+        _ => None,
+    }
 }
 
 fn collect_chapters(group: &symphonia::core::meta::ChapterGroup, out: &mut Vec<ChapterInfo>) {
@@ -1436,20 +1448,32 @@ impl MediaSession {
                 // ffmpeg exposes one metadata entry per raw comment.
                 // Symphonia may split one comment into several standard
                 // tags (the totals half of "2/12"); dedup by the raw key
-                // so compound comments surface exactly once.
-                let mut seen = std::collections::HashSet::new();
+                // so compound comments surface exactly once. A song can
+                // have several artists, each in a comment of its own,
+                // which are joined as ffmpeg does it.
+                let mut seen = std::collections::HashMap::new();
                 for tag in &revision.media.tags {
                     let key = pilot_tag_key(tag);
                     if key.is_empty() {
                         // Split-off fragments never consume the raw key.
                         continue;
                     }
-                    if !seen.insert(tag.raw.key.to_ascii_lowercase()) {
+                    let Some(value) = pilot_tag_value(tag) else {
+                        continue;
+                    };
+                    let raw_key = tag.raw.key.to_ascii_lowercase();
+                    if let Some(&at) = seen.get(&raw_key) {
+                        let (key, values): &mut (String, String) = &mut out[at];
+                        if matches!(key.as_str(), "artist" | "album_artist" | "composer" | "genre")
+                            && !values.split(';').any(|known| known == value)
+                        {
+                            *values += ";";
+                            *values += &value;
+                        }
                         continue;
                     }
-                    if let symphonia::core::meta::RawValue::String(value) = &tag.raw.value {
-                        out.push((key, value.to_string()));
-                    }
+                    seen.insert(raw_key, out.len());
+                    out.push((key, value));
                 }
             }
             return out;
@@ -3062,6 +3086,17 @@ mod tests {
         assert_eq!(chapters, [(0.0, 1.0), (1.0, 2.0)]);
     }
 
+    #[test]
+    fn an_mp3_with_many_chapters_has_them_all() {
+        let session = MediaSession::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/many-chapters.mp3")).expect("opens");
+        let chapters = session.chapters();
+        assert_eq!(chapters.len(), 40);
+        for (index, chapter) in chapters.iter().enumerate() {
+            assert_eq!(chapter.title, Some(format!("Part {}", index + 1)));
+            assert!((chapter.start_seconds - index as f64 * 0.05).abs() < 1e-6, "{chapter:?}");
+        }
+    }
+
     /// Only the last page of an Ogg file is marked as the last one, and a recorder that was cut off
     /// didn't write it.
     #[test]
@@ -3315,6 +3350,94 @@ mod tests {
         std::fs::remove_file(&path).expect("cleans up");
         let session = session.expect("opens");
         assert_eq!((kinds(&session), session.track_name(1)), (vec![StreamKind::Video], "track 2 (mp4a)".to_string()));
+    }
+
+    /// The tags of a file with these bytes, the number of its chapters, and its sound.
+    fn tags_of(name: &str, bytes: &[u8]) -> (Vec<(String, String)>, usize, Vec<u8>) {
+        let path = std::env::temp_dir().join(format!("play-tags-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).expect("writes");
+        let session = MediaSession::open(&path);
+        std::fs::remove_file(&path).expect("cleans up");
+        let mut session = session.expect("opens");
+        let mut tags = session.metadata();
+        tags.retain(|(key, _)| key != "encoder");
+        (tags, session.chapters().len(), read_all(&mut session).into_iter().flat_map(|(_, _, data)| data).collect())
+    }
+
+    fn pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
+        tags.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    }
+
+    /// iTunes wrote the sizes of ID3v2.4 frames as plain numbers. Text that is stated as Latin-1 is often Windows-1252.
+    #[test]
+    fn the_tags_of_old_songs_are_read() {
+        let song = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/many-chapters.mp3")).expect("reads");
+        let old_tag = 10 + song[6..10].iter().fold(0, |sum, byte| (sum << 7) | usize::from(*byte));
+        let album = "Album ".repeat(40);
+        let frames: Vec<u8> = [
+            (b"TIT2", b"\0Don\x92t \x96 Caf\xe9".to_vec()),
+            (b"TALB", [b"\0", album.as_bytes()].concat()),
+            (b"TPE1", b"\x03One\0Two\0".to_vec()),
+            (b"TCON", b"\0(17)\0(4)".to_vec()),
+        ]
+        .iter()
+        .flat_map(|(id, body)| [&id[..], &(body.len() as u32).to_be_bytes(), &[0, 0], body].concat())
+        .collect();
+        let size = [21, 14, 7, 0].map(|shift| (frames.len() >> shift) as u8 & 0x7f);
+        let bytes = [b"ID3\x04\0\0", &size[..], &frames, &song[old_tag..]].concat();
+        let (tags, ..) = tags_of("old.mp3", &bytes);
+        let expected = [("title", "Don\u{2019}t \u{2013} Caf\u{e9}"), ("album", &album), ("artist", "One;Two"), ("genre", "Rock;Disco")];
+        assert_eq!(tags, pairs(&expected));
+
+        let mut old = [0; 128];
+        for (at, text) in [(0, &b"TAG"[..]), (3, b"Don\x92t"), (33, b"Bj\xf6rk"), (127, b"\x11")] {
+            old[at..at + text.len()].copy_from_slice(text);
+        }
+        let (tags, ..) = tags_of("older.mp3", &[&song[old_tag..], &old].concat());
+        assert_eq!(tags[..2], pairs(&[("title", "Don\u{2019}t"), ("artist", "Bj\u{f6}rk")]));
+    }
+
+    /// The tags are around the sound, most often after it.
+    #[test]
+    fn the_tags_of_a_wav_are_read() {
+        let chunk = |id: &[u8; 4], body: &[u8]| {
+            let padding = &[0][..body.len() % 2];
+            [&id[..], &(body.len() as u32).to_le_bytes(), body, padding].concat()
+        };
+        let format = chunk(b"fmt ", &[1, 0, 1, 0, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 1, 0, 8, 0]);
+        let sound = chunk(b"data", &[128; 801]);
+        let info = chunk(b"LIST", &[&b"INFO"[..], &chunk(b"INAM", b"Caf\xe9\0\0"), &chunk(b"IART", b"Bj\xc3\xb6rk\0")].concat());
+        // A title, and a chapter with one.
+        let title = |text: &str| [&b"TIT2\0\0\0"[..], &[text.len() as u8 + 1], b"\0\0\0", text.as_bytes()].concat();
+        let part = [&b"one\0\0\0\0\0\0\0\0\x32\xff\xff\xff\xff\xff\xff\xff\xff"[..], &title("Part")].concat();
+        let frames = [title("Song"), [&b"CHAP\0\0\0"[..], &[part.len() as u8], b"\0\0", &part].concat()].concat();
+        let id3 = chunk(b"id3 ", &[&b"ID3\x03\0\0\0\0\0"[..], &[frames.len() as u8], &frames].concat());
+        let cues = chunk(b"cue ", &[0; 4]);
+
+        let named = pairs(&[("title", "Caf\u{e9}"), ("artist", "Bj\u{f6}rk")]);
+        let song = pairs(&[("title", "Song")]);
+        for (order, expected) in [
+            (vec![&format, &info, &sound], (&named, 0)),
+            (vec![&format, &sound, &cues, &info], (&named, 0)),
+            (vec![&format, &id3, &sound], (&song, 1)),
+            (vec![&format, &sound, &id3, &info], (&song, 1)),
+            (vec![&format, &info, &sound, &id3], (&song, 1)),
+            (vec![&format, &sound], (&Vec::new(), 0)),
+        ] {
+            let body = order.into_iter().flatten().copied().collect::<Vec<u8>>();
+            let bytes = [b"RIFF", &(body.len() as u32 + 4).to_le_bytes()[..], b"WAVE", &body].concat();
+            let (tags, chapters, sound) = tags_of("tagged.wav", &bytes);
+            assert_eq!((&tags, chapters), expected);
+            assert_eq!(sound, [128; 801]);
+        }
+    }
+
+    #[test]
+    fn the_date_of_an_m4a_is_its_release() {
+        use symphonia::core::meta::{RawTag, StandardTag, Tag};
+        let date = std::sync::Arc::new("1999".to_string());
+        let tag = Tag::new_std(RawTag::new("\u{a9}day", "1999"), StandardTag::ReleaseDate(date));
+        assert_eq!((pilot_tag_key(&tag), pilot_tag_value(&tag)), ("date".to_string(), Some("1999".to_string())));
     }
 
     #[test]
