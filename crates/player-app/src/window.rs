@@ -1,3 +1,8 @@
+use crate::held::Wheel;
+#[cfg(target_os = "linux")]
+use crate::held::KeyRepeat;
+#[cfg(target_os = "macos")]
+use crate::held::repeats;
 use player_engine::video::PresentedFrame;
 use player_output::{GpuApi, Overlay};
 
@@ -20,6 +25,9 @@ pub struct HostWindow {
     window: Window,
     #[cfg(target_os = "macos")]
     window: MacWindow,
+    #[cfg(target_os = "linux")]
+    keys: KeyRepeat,
+    wheel: Wheel,
     presented: u64,
 }
 
@@ -31,6 +39,8 @@ impl HostWindow {
             let window = Window::open(title, width, height)?;
             Ok(HostWindow {
                 window,
+                keys: KeyRepeat::default(),
+                wheel: Wheel::default(),
                 presented: 0,
             })
         }
@@ -39,6 +49,7 @@ impl HostWindow {
             let window = MacWindow::open(title, width, height, api)?;
             Ok(HostWindow {
                 window,
+                wheel: Wheel::default(),
                 presented: 0,
             })
         }
@@ -76,22 +87,39 @@ impl HostWindow {
     pub fn drain_input(&mut self) -> Result<Vec<HostEvent>, String> {
         #[cfg(target_os = "linux")]
         {
-            let events = self.window.drain_input()?;
-            Ok(events
-                .into_iter()
-                .filter_map(|event| match event {
-                    InputEvent::Key { code, pressed } => gui_key_name(code).map(|name| {
-                        HostEvent::Key { name, pressed }
-                    }),
-                    InputEvent::PointerMotion { x, y } => Some(HostEvent::PointerMotion { x, y }),
-                    InputEvent::PointerButton { button, pressed } => {
-                        (button == BTN_LEFT).then_some(HostEvent::PointerButton { pressed })
+            let now = std::time::Instant::now();
+            let mut events = Vec::new();
+            for event in self.window.drain_input()? {
+                match event {
+                    InputEvent::Key { code, pressed } => {
+                        if let Some(name) = gui_key_name(code) {
+                            if pressed {
+                                self.keys.press(&name, now);
+                            } else {
+                                self.keys.release(&name);
+                            }
+                            events.push(HostEvent::Key { name, pressed });
+                        }
                     }
-                    InputEvent::PointerAxis { vertical, value } => (vertical && value != 0.0)
-                        .then_some(HostEvent::Wheel { up: value < 0.0 }),
-                    InputEvent::PointerLeave => Some(HostEvent::PointerLeave),
-                })
-                .collect())
+                    InputEvent::KeyRepeat { rate, delay } => self.keys.set(rate, delay),
+                    InputEvent::KeyboardLeave => self.keys.release_all(),
+                    InputEvent::PointerMotion { x, y } => events.push(HostEvent::PointerMotion { x, y }),
+                    InputEvent::PointerButton { button: BTN_LEFT, pressed } => events.push(HostEvent::PointerButton { pressed }),
+                    InputEvent::PointerButton { .. } => {}
+                    InputEvent::PointerAxis { vertical, value } => {
+                        if let Some(is_down) = Some(value).filter(|_| vertical).and_then(|value| self.wheel.turn(value)) {
+                            events.push(HostEvent::Wheel { up: !is_down });
+                        }
+                    }
+                    InputEvent::PointerAxisStop => self.wheel.stop(),
+                    InputEvent::PointerLeave => {
+                        self.wheel.stop();
+                        events.push(HostEvent::PointerLeave);
+                    }
+                }
+            }
+            events.extend(self.keys.due(now).map(|name| HostEvent::Key { name, pressed: true }));
+            Ok(events)
         }
         #[cfg(target_os = "macos")]
         {
@@ -99,9 +127,9 @@ impl HostWindow {
             for event in self.window.drain_input() {
                 match event {
                     MacInput::Key {
-                        key_code, pressed, ..
+                        key_code, pressed, repeat, ..
                     } => {
-                        if let Some(name) = gui_key_name(key_code as u32) {
+                        if let Some(name) = gui_key_name(key_code as u32).filter(|name| !repeat || repeats(name)) {
                             events.push(HostEvent::Key { name, pressed });
                         }
                     }
@@ -113,9 +141,15 @@ impl HostWindow {
                         events.push(HostEvent::PointerButton { pressed });
                     }
                     MacInput::Scroll { delta_y } => {
-                        events.push(HostEvent::Wheel { up: delta_y > 0.0 });
+                        // It counts the other way round here.
+                        if let Some(is_down) = self.wheel.turn(-delta_y) {
+                            events.push(HostEvent::Wheel { up: !is_down });
+                        }
                     }
-                    MacInput::PointerLeave => events.push(HostEvent::PointerLeave),
+                    MacInput::PointerLeave => {
+                        self.wheel.stop();
+                        events.push(HostEvent::PointerLeave);
+                    }
                     MacInput::OpenFiles { paths, append } => {
                         events.push(HostEvent::OpenFiles { paths, append });
                     }
@@ -177,6 +211,13 @@ fn gui_key_name(code: u32) -> Option<String> {
         24 => "o",
         36 => "j",
         52 => ".",
+        10 => "9",
+        11 => "0",
+        26 => "[",
+        27 => "]",
+        65 => "F7",
+        66 => "F8",
+        67 => "F9",
         _ => return None,
     };
     Some(name.to_owned())
@@ -198,6 +239,10 @@ fn gui_key_name(code: u32) -> Option<String> {
         31 => "o",
         38 => "j",
         47 => ".",
+        25 => "9",
+        29 => "0",
+        33 => "[",
+        30 => "]",
         98 => "F7",
         100 => "F8",
         101 => "F9",
@@ -206,10 +251,22 @@ fn gui_key_name(code: u32) -> Option<String> {
     Some(name.to_owned())
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Every key that the player tells of has to reach it from the window.
+    #[test]
+    fn every_key_of_the_player_has_a_place_on_the_keyboard() {
+        let names: Vec<String> = (0..256).filter_map(gui_key_name).collect();
+        for key in [
+            "SPACE", "q", "ESCAPE", "f", "m", "o", "j", ".", "9", "0", "[", "]", "LEFT", "RIGHT", "UP", "DOWN", "F7", "F8", "F9",
+        ] {
+            assert_eq!(names.iter().filter(|name| *name == key).count(), 1, "{key}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn media_function_keys_map_to_f7_f8_f9() {
         assert_eq!(gui_key_name(98).as_deref(), Some("F7"));

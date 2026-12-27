@@ -328,7 +328,8 @@ int player_mac_run_main(void (*run)(void *), void *context) {
     }
     player_mac_push_input(self.owner, (struct PlayerMacInputEvent){
         .kind = PLAYER_MAC_EVENT_SCROLL,
-        .y = event.scrollingDeltaY,
+        // A touchpad counts points. Each event of a wheel is a notch, however its delta is scaled.
+        .y = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : copysign(10.0, event.scrollingDeltaY),
     });
 }
 

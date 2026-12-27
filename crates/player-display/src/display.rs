@@ -23,8 +23,13 @@ const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub enum InputEvent {
     Key { code: u32, pressed: bool },
+    /// How a held key repeats: so many a second, after so many milliseconds. The window's owner does it.
+    KeyRepeat { rate: i32, delay: i32 },
+    /// Keys that are held now are let go elsewhere.
+    KeyboardLeave,
     PointerButton { button: u32, pressed: bool },
     PointerAxis { vertical: bool, value: f64 },
+    PointerAxisStop,
     PointerMotion { x: f64, y: f64 },
     PointerLeave,
 }
@@ -147,6 +152,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
             wayland_client::WEnum::Value(capabilities) => capabilities,
             wayland_client::WEnum::Unknown(bits) => wl_seat::Capability::from_bits_truncate(bits),
         };
+        let had_keyboard = state.keyboard.is_some();
         state.keyboard = follow_capability(
             state.keyboard.take(),
             capabilities.contains(wl_seat::Capability::Keyboard),
@@ -157,6 +163,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
                 }
             },
         );
+        if had_keyboard && state.keyboard.is_none() {
+            state.pending.push_back(InputEvent::KeyboardLeave);
+        }
         let had_pointer = state.pointer.is_some();
         state.pointer = follow_capability(
             state.pointer.take(),
@@ -219,6 +228,10 @@ impl App {
                     pressed: translate_key_state(key_state),
                 });
             }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                self.pending.push_back(InputEvent::KeyRepeat { rate, delay });
+            }
+            wl_keyboard::Event::Leave { .. } => self.pending.push_back(InputEvent::KeyboardLeave),
             _ => {}
         }
     }
@@ -250,6 +263,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     value,
                 });
             }
+            wl_pointer::Event::AxisStop { .. } => state.pending.push_back(InputEvent::PointerAxisStop),
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
@@ -729,6 +743,14 @@ mod keyboard_tests {
     use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn the_rate_of_held_keys_arrives() {
+        let mut app = App::new(32, 32);
+        app.keyboard_event(wl_keyboard::Event::RepeatInfo { rate: 30, delay: 400 });
+        assert!(matches!(app.pending.pop_front(), Some(InputEvent::KeyRepeat { rate: 30, delay: 400 })));
+        assert!(app.pending.is_empty());
+    }
 
     #[test]
     fn keymap_event_releases_its_single_descriptor_owner() {
