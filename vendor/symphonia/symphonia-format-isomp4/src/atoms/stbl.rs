@@ -26,6 +26,11 @@ pub struct StblAtom {
     pub stsz: StszAtom,
     pub stco: Option<StcoAtom>,
     pub co64: Option<Co64Atom>,
+    /// The numbers of the samples that others need but that aren't presented themselves, ascending. The file doesn't have
+    /// this. It is set when the tables of a film that was cut are written anew.
+    pub hidden: Vec<u32>,
+    /// The numbers of the samples that follow a cut, ascending, set in the same way.
+    pub after_cuts: Vec<u32>,
 }
 
 impl Atom for StblAtom {
@@ -102,6 +107,6 @@ impl Atom for StblAtom {
             *size = frame_len.max(*size);
         }
 
-        Ok(StblAtom { stsd, stts, ctts, stss, stsc, stsz, stco, co64 })
+        Ok(StblAtom { stsd, stts, ctts, stss, stsc, stsz, stco, co64, hidden: Vec::new(), after_cuts: Vec::new() })
     }
 }

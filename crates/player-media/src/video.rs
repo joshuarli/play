@@ -42,6 +42,19 @@ const AV_CODEC_ID_PNG: c_int = 61;
 
 const AV_NOPTS_VALUE: i64 = i64::MIN;
 
+/// Added to the time of a picture that is decoded for others, but not shown. VideoToolbox works with seconds, so this is
+/// far enough from all other times to be known after that.
+pub(crate) const HIDDEN_TICKS: i64 = i64::MIN / 2;
+
+fn is_hidden(ticks: i64) -> bool {
+    ticks != AV_NOPTS_VALUE && ticks < HIDDEN_TICKS / 2
+}
+
+/// Sorts times as the pictures come. Of those at the start of a part of a film, the hidden ones come first.
+fn picture_order(ticks: i64) -> (i64, bool) {
+    if is_hidden(ticks) { (ticks - HIDDEN_TICKS, false) } else { (ticks, true) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HwRequest {
     None,
@@ -387,6 +400,10 @@ impl VideoFrame {
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).pts }
+    }
+
+    fn is_hidden(&self) -> bool {
+        is_hidden(self.best_effort_ticks())
     }
 
     fn set_ticks(&mut self, ticks: i64) {
@@ -1008,6 +1025,13 @@ fn hevc_annexb(data: &[u8], nal_len: usize) -> Vec<u8> {
         pos += len;
     }
     out
+}
+
+/// An H.264 or HEVC packet after a cut starts with the mark for the end of a sequence. VideoToolbox gets only pictures.
+#[cfg(any(target_os = "macos", test))]
+fn without_sequence_end(data: &[u8]) -> &[u8] {
+    let ends = [&[0, 0, 0, 2, 0x48, 1][..], &[0, 2, 0x48, 1], &[2, 0x48, 1], &[0, 0, 0, 1, 10], &[0, 1, 10], &[1, 10]];
+    ends.iter().find_map(|end| data.strip_prefix(*end)).unwrap_or(data)
 }
 
 fn h264_decoder(extradata: &[u8]) -> Result<oxideav_h264::h264_decoder::H264CodecDecoder, String> {
@@ -1714,7 +1738,7 @@ impl VideoSession {
                     return Err("mpeg4 session missing decoder".to_string());
                 };
                 if let Some(pts) = pts_ticks {
-                    let at = state.pts_queue.partition_point(|&value| value < pts);
+                    let at = state.pts_queue.partition_point(|&value| picture_order(value) < picture_order(pts));
                     state.pts_queue.insert(at, pts);
                 }
                 if state.is_stand_in(data) {
@@ -1775,7 +1799,7 @@ impl VideoSession {
                 let Some(decoder) = state.decoder.as_mut() else {
                     return Err("vt session missing decoder".to_string());
                 };
-                decoder.send(data, seconds)?;
+                decoder.send(without_sequence_end(data), seconds)?;
             }
             self.vt_pull()?;
             return Ok(true);
@@ -2092,6 +2116,9 @@ impl VideoSession {
 
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
         let mut frame = self.receive_decoded()?;
+        while frame.as_ref().is_some_and(VideoFrame::is_hidden) {
+            frame = self.receive_decoded()?;
+        }
         if let Some(frame) = &mut frame {
             frame.hdr = self.hdr.color;
             if self.times.is_needed {
@@ -3449,6 +3476,101 @@ mod tests {
                 session.read_packet().expect("a packet").data
             };
             assert!(packet(1.2) == packet(1.2), "{name}: a second seek gives the settings too");
+        }
+    }
+
+    /// The edit list has the parts from 0.5 to 1.4 s, from 2.6 to 3.2 s after a gap of 0.3 s, and from 0.1 to 0.4 s. The
+    /// second picture of the film is a bit brighter than the first one, and so on.
+    #[test]
+    fn a_film_that_was_cut_shows_and_plays_its_parts() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cut.mov");
+        let open = |path: &Path| {
+            (MediaSession::open(path).expect("opens"), VideoSession::open(path, 0, HwRequest::None).expect("opens"))
+        };
+        // The same media with a single part. The media starts later than at 0, because of the B-frames and of what the
+        // encoder of the sound added.
+        let open_part = |name: &str, from: u32, len: u32| {
+            let mut bytes = std::fs::read(&fixture).expect("fixture reads");
+            let lists: Vec<_> = bytes.windows(4).enumerate().filter(|(_, word)| word == b"elst").map(|(at, _)| at + 8).collect();
+            assert_eq!(lists.len(), 2);
+            for (at, (scale, start)) in lists.into_iter().zip([(10_240, 2048), (32_000, 1024)]) {
+                assert_eq!(bytes[at..at + 4], 4u32.to_be_bytes());
+                bytes[at..at + 12].copy_from_slice(&[1, len, from * scale / 1000 + start].map(u32::to_be_bytes).concat());
+            }
+            let path = std::env::temp_dir().join(format!("play-cut-{}-{name}.mov", std::process::id()));
+            std::fs::write(&path, bytes).expect("writes");
+            let opened = open(&path);
+            std::fs::remove_file(&path).expect("cleans up");
+            opened
+        };
+        // Each picture as its number in the whole film, and each packet of sound, both with their times.
+        type Played = (Vec<(i32, i32)>, Vec<(f64, f64, Vec<u8>)>);
+        let played = |(session, video): &mut (MediaSession, VideoSession), from: Option<f64>| -> Played {
+            if let Some(from) = from {
+                session.seek_seconds(from).expect("seeks");
+                video.reset().expect("resets");
+            }
+            let (mut pictures, mut sound) = (Vec::new(), Vec::new());
+            let mut take = |video: &mut VideoSession| {
+                let (num, den) = video.time_base();
+                while let Some(frame) = video.receive().expect("a picture") {
+                    let time = frame.best_effort_ticks() as f64 * f64::from(num) / f64::from(den);
+                    let brightness = f64::from(trimmed_planes(&frame)[0][0]);
+                    pictures.push(((time * 10.0).round() as i32, ((brightness - 30.0) / 5.0).round() as i32));
+                }
+            };
+            while let Ok(packet) = session.read_packet() {
+                if packet.stream_index == 0 {
+                    video.send_ticks(&packet.data, packet.pts_ticks).expect("decodes");
+                    take(video);
+                } else if packet.duration_ticks > Some(0) {
+                    sound.push((packet.pts_seconds.expect("a time"), packet.duration_seconds.expect("a length"), packet.data));
+                }
+            }
+            video.drain().expect("drains");
+            take(video);
+            (pictures, sound)
+        };
+
+        let mut cut = open(&fixture);
+        let (pictures, sound) = played(&mut cut, None);
+        let expected: Vec<_> = (0..9).map(|at| (at, at + 5)).chain((12..18).map(|at| (at, at + 14))).chain((18..21).map(|at| (at, at - 17))).collect();
+        assert_eq!(pictures, expected);
+        let length = cut.0.streams()[0].duration_seconds.expect("a length");
+        assert!((length - 2.1).abs() < 0.01, "{length}");
+
+        let (whole, whole_sound) = played(&mut open_part("whole", 0, 4000), None);
+        assert_eq!(whole, (0..40).map(|at| (at, at)).collect::<Vec<_>>());
+        let mut end = 0.0;
+        for (time, length, data) in &sound {
+            let is_after_gap = (1.15..1.25).contains(time) && end < 0.95;
+            assert!(is_after_gap || (time - end).abs() < 0.001, "{time} follows {end}");
+            end = time + length;
+            // A packet has 32 ms of sound, and the nearest one is taken. Those at the cuts can belong to either part. The
+            // first one lacks its start, and the last one its end.
+            let near = [(0.0..0.9, 0.5), (1.2..1.8, 1.4), (1.8..2.1, -1.7)].iter().any(|(part, shift)| {
+                (part.start - 0.017..part.end + 0.017).contains(time)
+                    && whole_sound.iter().any(|(at, len, whole)| {
+                        whole == data && ((time + shift - at).abs() < 0.017 || (time + length + shift - at - len).abs() < 0.017)
+                    })
+            });
+            assert!(near, "the sound at {time}");
+        }
+        assert!((end - 2.1).abs() < 0.001, "{end}");
+
+        // A film without its start and its end.
+        let mut middle = open_part("middle", 500, 900);
+        let (pictures, sound) = played(&mut middle, None);
+        assert_eq!(pictures, expected[..9]);
+        let (time, length, _) = sound.last().expect("has sound");
+        assert!((time + length - 0.9).abs() < 0.001 && sound[0].0 == 0.0, "{time} {length}");
+        assert_eq!(middle.0.streams()[0].duration_seconds.map(|length| (length * 1000.0).round()), Some(900.0));
+
+        // A jump lands in the right part.
+        for (from, first) in [(1.95, 15), (1.5, 9), (0.7, 5), (0.1, 0)] {
+            let (pictures, sound) = played(&mut cut, Some(from));
+            assert_eq!(pictures, expected[first..], "from {from}");
+            assert!(sound[0].0 <= from && sound[0].0 > from - 0.1, "from {from}: {}", sound[0].0);
         }
     }
 

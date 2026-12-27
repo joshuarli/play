@@ -16,6 +16,7 @@
 mod atoms;
 mod chapters;
 mod demuxer;
+mod edits;
 mod fp;
 mod stream;
 

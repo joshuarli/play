@@ -70,6 +70,10 @@ const NAL_VPS: u8 = 32;
 const NAL_SPS: u8 = 33;
 /// NAL unit type: picture parameter set.
 const NAL_PPS: u8 = 34;
+/// `nal_unit_type` of the ends of a sequence and of the bitstream
+/// (EOS_NUT and EOB_NUT, Table 7-1).
+const NAL_EOS: u8 = 36;
+const NAL_EOB: u8 = 37;
 
 /// Errors from the whole-bitstream decode driver.
 #[derive(Debug)]
@@ -921,7 +925,16 @@ impl SequenceDecoder {
                 let pps = PicParameterSet::parse(&rbsp)?;
                 self.pps.insert(pps.pps_id, pps);
             }
-            // AUD / EOS / EOB / FD / SEI: nothing to activate.
+            // §8.1.3: the IRAP picture after the end of a sequence has
+            // NoRaslOutputFlag equal to 1, as the first one of all.
+            NAL_EOS | NAL_EOB if header.nuh_layer_id == 0 => {
+                self.finish_picture()?;
+                if self.seen_picture {
+                    self.cvs_index += 1;
+                    self.seen_picture = false;
+                }
+            }
+            // AUD / FD / SEI: nothing to activate.
             _ => {}
         }
         Ok(())

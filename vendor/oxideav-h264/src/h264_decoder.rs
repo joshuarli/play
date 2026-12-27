@@ -825,8 +825,9 @@ impl H264CodecDecoder {
             // picture currently being assembled.
             Event::EndOfSequence | Event::EndOfStream => {
                 self.forward_event_to_scp_subs(&ev)?;
-                self.finalize_in_progress_picture()?;
-                Ok(())
+                let result = self.finalize_in_progress_picture();
+                self.end_sequence();
+                result
             }
             // §7.3.2.9.1 — partition A opens a pending partitioned
             // slice (any previous one was flushed above).
@@ -3599,6 +3600,27 @@ impl H264CodecDecoder {
                 Ok(())
             }
         }
+    }
+
+    /// Outputs all pictures of the sequence that ends, and forgets them.
+    /// The next picture should be an IDR picture (§7.4.1.2.4). Where a
+    /// film was cut it can be another I picture, which is then decoded
+    /// as after a seek (D.2.8).
+    fn end_sequence(&mut self) {
+        self.flush_pending_field();
+        for drained in self.output_dpb.flush() {
+            self.ready.push_back(drained.picture);
+        }
+        self.output_dpb.reset();
+        self.ref_store = RefPicStore::new();
+        self.dpb_entries.clear();
+        self.poc_state = PocState::default();
+        self.prev_had_mmco5 = false;
+        self.prev_reference_top_foc = 0;
+        self.prev_ref_frame_num = None;
+        self.random_access_entry = None;
+        self.recovery_point_pending = None;
+        self.recovery_gate = None;
     }
 
     fn flush_inner(&mut self) -> Result<()> {

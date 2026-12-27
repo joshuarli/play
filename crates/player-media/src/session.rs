@@ -1911,6 +1911,8 @@ impl MediaSession {
         let is_sound = self.opened.get(stream_index).is_some_and(|stream| stream.kind == StreamKind::Audio);
         let has_time = duration > 0 || self.last_time != time || !is_sound;
         self.last_time = time;
+        // Other pictures need this one, but it isn't shown.
+        let is_hidden = !is_sound && duration == 0 && packet.trim_start.get() > 0;
         // Without what comes before the start, sound starts there.
         let heard = if is_sound { pts.max(0) } else { pts };
         Ok(Packet {
@@ -1918,7 +1920,7 @@ impl MediaSession {
             pts_seconds: seconds(heard).filter(|_| has_time),
             dts_seconds: seconds(dts).filter(|_| has_time),
             duration_seconds: seconds(duration),
-            pts_ticks: Some(pts),
+            pts_ticks: Some(if is_hidden { crate::video::HIDDEN_TICKS.saturating_add(pts) } else { pts }),
             dts_ticks: Some(dts),
             duration_ticks: Some(duration),
             trim_seconds,

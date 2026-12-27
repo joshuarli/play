@@ -258,6 +258,8 @@ struct NextSampleInfo {
     time: Time,
     /// The duration of the next sample.
     dur: Duration,
+    /// Whether the sample is only there because others need it.
+    is_hidden: bool,
     /// The segment containing the next sample.
     seg_idx: usize,
 }
@@ -458,6 +460,7 @@ impl<'s> IsoMp4Reader<'s> {
         }
 
         let mut moov = moov.expect("moov is checked for None above");
+        crate::edits::apply(&mut moov);
 
         // The tables have the position of each sample, so the media data can be read without its atom.
         if is_seekable && it.pending().is_none() && !moov.is_fragmented() {
@@ -739,6 +742,7 @@ impl<'s> IsoMp4Reader<'s> {
                                 dts,
                                 time: sample_time,
                                 dur: Duration::from(timing.dur),
+                                is_hidden: timing.is_hidden,
                                 seg_idx: seg_idx_delta + state.cur_seg,
                             });
                         }
@@ -805,7 +809,8 @@ impl<'s> IsoMp4Reader<'s> {
         let index = self.segs[info.seg_idx]
             .sample_desc_index(info.track_num, track.next_sample.saturating_sub(1));
 
-        match self.moov.traks[info.track_num].mdia.minf.stbl.stsd.settings(index) {
+        let stbl = &self.moov.traks[info.track_num].mdia.minf.stbl;
+        match stbl.stsd.settings(index) {
             Settings::Same => Ok(None),
             Settings::InFront(bytes) => {
                 let is_new = track.sample_desc_index.replace(index) != Some(index);
@@ -813,6 +818,14 @@ impl<'s> IsoMp4Reader<'s> {
             }
             Settings::Other => decode_error("isomp4: the sample needs another decoder"),
         }
+    }
+
+    /// The mark that has to be in front of the sample that was just consumed, because it follows a cut.
+    fn sequence_end(&self, info: &NextSampleInfo) -> Option<Box<[u8]>> {
+        let stbl = &self.moov.traks[info.track_num].mdia.minf.stbl;
+        let sample_num = self.track_states[info.track_num].next_sample.checked_sub(1)?;
+        stbl.after_cuts.binary_search(&sample_num).ok()?;
+        stbl.stsd.sequence_end()
     }
 
     /// Returns `true` if the sample is not in the file, and neither is the last one of its track in
@@ -1406,6 +1419,9 @@ impl FormatReader for IsoMp4Reader<'_> {
         if let Some(settings) = settings {
             data = [settings, data].concat().into();
         }
+        if let Some(end) = self.sequence_end(&next_sample_info) {
+            data = [end, data].concat().into();
+        }
 
         let mut packet = Packet::new(
             next_sample_info.track_id,
@@ -1417,6 +1433,10 @@ impl FormatReader for IsoMp4Reader<'_> {
 
         // What the encoder added isn't part of the sound.
         let num = next_sample_info.track_num;
+        if next_sample_info.is_hidden && matches!(self.tracks[num].codec_params, Some(CodecParameters::Video(_))) {
+            packet.trim_start = packet.dur.max(Duration::from(1u8));
+            packet.dur = Duration::ZERO;
+        }
         if matches!(self.tracks[num].codec_params, Some(CodecParameters::Audio(_))) {
             let Placement { delay, media_start, sound_end, filled_sample } = self.placements[num];
             let early = if delay == 0 { media_start.saturating_sub(packet.dts.get()).max(0) } else { 0 };

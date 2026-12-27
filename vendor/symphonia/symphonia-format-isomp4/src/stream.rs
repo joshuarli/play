@@ -32,6 +32,8 @@ pub struct SampleTiming {
     pub dts: u64,
     /// The duration of the sample.
     pub dur: u32,
+    /// Whether the sample is only there because others need it.
+    pub is_hidden: bool,
 }
 
 pub trait StreamSegment: Send + Sync {
@@ -138,6 +140,12 @@ impl Placement {
             .saturating_sub(self.media_start)
             .max(0) as u64;
         (ts, dts)
+    }
+
+    /// Whether a sample ends before the media that is presented starts. A start after the end of the media is damaged.
+    fn is_before_start(&self, media_dts: u64, offset: i64, dur: u32, media_len: u64) -> bool {
+        let end = i64::try_from(media_dts).unwrap_or(i64::MAX).saturating_add(offset).saturating_add(i64::from(dur));
+        self.media_start > 0 && end <= self.media_start && media_len.checked_add_signed(-self.media_start).is_some_and(|rest| rest > 0)
     }
 
     /// Gets the decode time in the media of what is presented at `ts`, apart from its composition
@@ -356,7 +364,7 @@ impl StreamSegment for MoofSegment {
                 let (dts, dur) = trun.sample_timing(sample_num_rel, default_dur);
                 let offset = i64::from(trun.composition_offset(sample_num_rel));
                 let (ts, dts) = self.placements[track_num].present(trun_ts_offset + dts, offset);
-                return Ok(Some(SampleTiming { ts, dts, dur }));
+                return Ok(Some(SampleTiming { ts, dts, dur, is_hidden: false }));
             }
 
             let trun_dur = trun.total_duration(default_dur);
@@ -651,8 +659,11 @@ impl StreamSegment for MoovSegment {
                 .ctts
                 .as_ref()
                 .map_or(0, |ctts| ctts.find_offset_for_sample(sample_num));
-            let (ts, dts) = self.placements[track_num].present(dts, offset);
-            Ok(Some(SampleTiming { ts, dts, dur }))
+            let placement = &self.placements[track_num];
+            let is_hidden = stbl.hidden.binary_search(&sample_num).is_ok()
+                || placement.is_before_start(dts, offset, dur, stbl.stts.total_duration);
+            let (ts, dts) = placement.present(dts, offset);
+            Ok(Some(SampleTiming { ts, dts, dur, is_hidden }))
         } else {
             Ok(None)
         }

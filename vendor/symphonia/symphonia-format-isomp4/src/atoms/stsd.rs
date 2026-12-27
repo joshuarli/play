@@ -197,6 +197,23 @@ impl StsdAtom {
         self.settings.get((number as usize).saturating_sub(1)).unwrap_or(&Settings::Same)
     }
 
+    /// What says that no picture after it needs one before it, as samples have it.
+    pub fn sequence_end(&self) -> Option<Box<[u8]>> {
+        let SampleEntry::Visual(entry) = self.sample_entry()
+        else {
+            return None;
+        };
+        entry.extra_data.iter().find_map(|extra| {
+            // The length, and a NAL unit without content.
+            let (len_size, unit) = match extra.id {
+                VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG => (avc_parameter_sets(&extra.data)?.0, &[0, 0, 0, 1, 0x0a][..]),
+                VIDEO_EXTRA_DATA_ID_HEVC_DECODER_CONFIG => (hevc_parameter_sets(&extra.data)?.0, &[0, 0, 0, 2, 0x48, 1][..]),
+                _ => return None,
+            };
+            Some(unit[4 - len_size..].into())
+        })
+    }
+
     /// The length in bytes of a frame of PCM sound.
     pub fn audio_frame_len(&self) -> Option<u32> {
         let SampleEntry::Audio(entry) = self.sample_entry()

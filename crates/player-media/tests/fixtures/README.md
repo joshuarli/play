@@ -385,3 +385,10 @@ ffmpeg "${small[@]}" h264-b-frames.avi
 ffmpeg "${small[@]}" h264.mkv
 ffmpeg -fflags +bitexact -i h264.mkv -c copy -bsf:v h264_mp4toannexb -fflags +bitexact h264-settings-in-header.avi
 ```
+
+`cut.mov` is a film of four seconds that gets brighter with each picture, cut in three parts with a gap in between. `cut.py` writes the cuts:
+
+```sh
+ffmpeg -fflags +bitexact -bitexact -f lavfi -i "color=s=32x32:r=10:d=4,geq=lum='30+5*N':cb=128:cr=128" -f lavfi -i "sine=440:r=32000:d=4" -c:v libx264 -x264-params keyint=10:bframes=2:b-adapt=0:scenecut=0 -c:a aac -b:a 16k -flags:v +bitexact -flags:a +bitexact whole.mov
+python3 cut.py whole.mov cut.mov 0.5-1.4 0.3 2.6-3.2 0.1-0.4
+```
