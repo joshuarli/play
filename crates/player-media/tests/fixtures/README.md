@@ -362,3 +362,17 @@ ffmpeg "${small[@]}" -g 60 -keyint_min 60 -sc_threshold 0 -frag_duration 2000000
 ffmpeg "${small[@]}" -g 60 -keyint_min 60 -sc_threshold 0 few-keyframes.mkv
 ffmpeg -fflags +bitexact -i few-keyframes.mkv -c copy -cluster_time_limit 1500 -f matroska - | cat > many-clusters.mkv
 ```
+
+The `two-settings-*` films are joined from two clips of other sizes, as editors do it: one track with a sample entry for each clip. `two-settings.py` puts them together from FFmpeg's clips:
+
+```sh
+for size in 64x48 96x54; do
+    small=(-fflags +bitexact -f lavfi -i "testsrc2=s=$size:r=10:d=0.8" -flags:v +bitexact)
+    ffmpeg "${small[@]}" -c:v libx264 -x264-params info=0:keyint=8:bframes=2:b-adapt=0 "h264-$size.mp4"
+    ffmpeg "${small[@]}" -c:v libx265 -x265-params info=0:keyint=8:bframes=2:b-adapt=0 -tag:v hvc1 "hevc-$size.mp4"
+done
+for codec in h264 hevc; do
+    python3 two-settings.py "$codec-64x48.mp4" "$codec-96x54.mp4" "two-settings-$codec.mp4"
+done
+python3 two-settings.py h264-64x48.mp4 h264-96x54.mp4 two-settings-fragments.mp4 fragments
+```

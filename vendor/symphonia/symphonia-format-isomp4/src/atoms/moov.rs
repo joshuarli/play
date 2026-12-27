@@ -85,11 +85,18 @@ impl Atom for MoovAtom {
         // If fragmented, the mvex atom should contain a trex atom for each trak atom in moov.
         if let Some(mvex) = mvex.as_ref() {
             // For each trak, find a matching trex atom using the track id.
-            for trak in traks.iter() {
-                let found = mvex.trexs.iter().any(|trex| trex.track_id == trak.tkhd.id);
+            for trak in traks.iter_mut() {
+                let trex = mvex.trexs.iter().find(|trex| trex.track_id == trak.tkhd.id);
 
-                if !found {
+                let Some(trex) = trex
+                else {
                     warn!("missing trex atom for trak with id={}", trak.tkhd.id);
+                    continue;
+                };
+
+                let stbl = &mut trak.mdia.minf.stbl;
+                if stbl.stsc.entries.is_empty() {
+                    stbl.stsd.select(&[trex.default_sample_desc_idx]);
                 }
             }
         }

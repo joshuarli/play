@@ -13,7 +13,6 @@ pub struct StscEntry {
     pub first_chunk: u32,
     pub first_sample: u32,
     pub samples_per_chunk: u32,
-    #[allow(dead_code)]
     pub sample_desc_index: u32,
 }
 
@@ -50,6 +49,14 @@ impl StscAtom {
         // index will never equal 0 so this is safe. If the table were empty, left == 1, thus calling
         // get with an index of 0, and safely returning None.
         self.entries.get(left - 1)
+    }
+}
+
+impl StscAtom {
+    /// The number of the sample entry that a sample belongs to.
+    pub fn sample_desc_index(&self, sample_num: u32) -> u32 {
+        let next = self.entries.partition_point(|entry| entry.first_sample <= sample_num);
+        next.checked_sub(1).map_or(1, |index| self.entries[index].sample_desc_index)
     }
 }
 

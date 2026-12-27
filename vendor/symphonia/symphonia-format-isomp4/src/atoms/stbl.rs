@@ -74,7 +74,7 @@ impl Atom for StblAtom {
             warn!("missing stco or co64 atom");
         }
 
-        let Some(stsd) = stsd
+        let Some(mut stsd) = stsd
         else {
             return decode_error("isomp4 (stbl): missing stsd atom");
         };
@@ -90,6 +90,10 @@ impl Atom for StblAtom {
         else {
             return decode_error("isomp4 (stbl): missing stsz atom");
         };
+
+        // The samples of a fragmented file aren't here.
+        let used: Vec<u32> = stsc.entries.iter().map(|entry| entry.sample_desc_index).collect();
+        stsd.select(&used);
 
         // Old QuickTime files count each frame of PCM sound as one byte.
         if let SampleSize::Constant(size) = &mut stsz.sample_sizes

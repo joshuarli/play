@@ -3314,6 +3314,52 @@ mod tests {
         }
     }
 
+    /// Each of the two clips has settings of its own, which are not in its pictures.
+    #[test]
+    fn a_film_can_be_joined_from_clips_with_other_settings() {
+        for name in ["two-settings-h264.mp4", "two-settings-hevc.mp4", "two-settings-fragments.mp4"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+            let mut session = MediaSession::open(&path).expect("opens");
+            let mut video = VideoSession::open(&path, 0, HwRequest::None).expect("opens");
+            let mut pictures = |from: Option<f64>, is_new: bool| {
+                if let Some(from) = from {
+                    session.seek_seconds(from).expect("seeks");
+                    video.reset().expect("resets");
+                }
+                if is_new {
+                    video = VideoSession::open(&path, 0, HwRequest::None).expect("opens");
+                }
+                let mut pictures = Vec::new();
+                let mut take = |video: &mut VideoSession| {
+                    while let Some(frame) = video.receive().unwrap_or_else(|error| panic!("{name}: {error}")) {
+                        pictures.push((frame.pts_ticks(), frame.width(), frame.height(), trimmed_planes(&frame)));
+                    }
+                };
+                while let Ok(packet) = session.read_packet() {
+                    video.send_ticks(&packet.data, packet.pts_ticks).unwrap_or_else(|error| panic!("{name}: {error}"));
+                    take(&mut video);
+                }
+                video.drain().expect("drains");
+                take(&mut video);
+                pictures
+            };
+            let all = pictures(None, false);
+            let sizes: Vec<_> = all.iter().map(|(_, width, height, _)| (*width, *height)).collect();
+            assert_eq!(sizes, [vec![(64, 48); 8], vec![(96, 54); 8]].concat(), "{name}");
+            assert!(all.is_sorted_by(|a, b| a.0 < b.0), "{name}");
+            for is_new in [false, true] {
+                for (from, first) in [(1.2, 8), (1.5, 8), (0.3, 0), (0.0, 0)] {
+                    assert!(pictures(Some(from), is_new) == all[first..], "{name}: the same pictures from {from}");
+                }
+            }
+            let mut packet = |from: f64| {
+                session.seek_seconds(from).expect("seeks");
+                session.read_packet().expect("a packet").data
+            };
+            assert!(packet(1.2) == packet(1.2), "{name}: a second seek gives the settings too");
+        }
+    }
+
     /// Writes one H.264 unit, bit by bit.
     #[derive(Default)]
     struct Unit(Vec<bool>);

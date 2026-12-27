@@ -77,6 +77,9 @@ pub trait StreamSegment: Send + Sync {
         sample_num: u32,
         get_offset: bool,
     ) -> Result<SampleDataDesc>;
+
+    /// Get the number of the sample entry that the sample belongs to. The first one has the number 1.
+    fn sample_desc_index(&self, track_num: usize, sample_num: u32) -> u32;
 }
 
 /// Track-to-stream sequencing information.
@@ -519,6 +522,12 @@ impl StreamSegment for MoofSegment {
         decode_error("isomp4: invalid sample index")
     }
 
+    fn sample_desc_index(&self, track_num: usize, _sample_num: u32) -> u32 {
+        let stated = self.try_get_traf(track_num).and_then(|traf| traf.tfhd.sample_desc_idx);
+        let trex = self.moov.mvex.as_ref().and_then(|mvex| mvex.trexs.get(track_num));
+        stated.or(trex.map(|trex| trex.default_sample_desc_idx)).unwrap_or(1)
+    }
+
     fn track_sample_range(&self, track_num: usize) -> Range<u32> {
         debug_assert!(track_num < self.seq.len());
 
@@ -766,6 +775,10 @@ impl StreamSegment for MoovSegment {
         };
 
         Ok(SampleDataDesc { base_pos, size, offset })
+    }
+
+    fn sample_desc_index(&self, track_num: usize, sample_num: u32) -> u32 {
+        self.moov.traks[track_num].mdia.minf.stbl.stsc.sample_desc_index(sample_num)
     }
 
     fn track_sample_range(&self, track_num: usize) -> Range<u32> {

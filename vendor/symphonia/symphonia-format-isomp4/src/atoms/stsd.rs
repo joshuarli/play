@@ -25,8 +25,11 @@ use symphonia_core::codecs::audio::{
 };
 use symphonia_core::codecs::subtitle::SubtitleCodecParameters;
 use symphonia_core::codecs::subtitle::well_known::CODEC_ID_MOV_TEXT;
+use symphonia_core::codecs::video::well_known::extra_data::{
+    VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG, VIDEO_EXTRA_DATA_ID_HEVC_DECODER_CONFIG,
+};
 use symphonia_core::codecs::video::well_known::{
-    CODEC_ID_AV1, CODEC_ID_MJPEG, CODEC_ID_VP8, CODEC_ID_VP9,
+    CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_HEVC, CODEC_ID_MJPEG, CODEC_ID_VP8, CODEC_ID_VP9,
 };
 use symphonia_core::codecs::video::{
     VideoCodecId, VideoCodecParameters, VideoColor, VideoExtraData, VideoLight,
@@ -46,10 +49,25 @@ use crate::fp::FpU16;
 #[allow(dead_code)]
 #[derive(Debug)]
 pub struct StsdAtom {
-    /// Sample entry.
-    sample_entry: SampleEntry,
-    /// The type of the sample entry as it is in the file.
-    tag: [u8; 4],
+    /// The sample entries, and their types as they are in the file. There is at least one.
+    entries: Vec<(SampleEntry, [u8; 4])>,
+    /// The index of the entry that the track is described by.
+    selected: usize,
+    /// Whether one decoder is enough for the track.
+    is_playable: bool,
+    /// What the samples of each entry need, if there are several.
+    settings: Vec<Settings>,
+}
+
+/// What the samples of one of several sample entries need, given the decoder of another one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Settings {
+    /// Nothing.
+    Same,
+    /// These bytes in front of the first one.
+    InFront(Box<[u8]>),
+    /// Another decoder.
+    Other,
 }
 
 impl Atom for StsdAtom {
@@ -62,85 +80,118 @@ impl Atom for StsdAtom {
             return decode_error("isomp4 (stsd): missing sample entry");
         }
 
-        // Read exactly one sample entry atom.
-        let header = match it.next_header()? {
-            Some(header) => header,
-            _ => return decode_error("isomp4 (stsd): missing expected sample entry"),
-        };
+        let mut entries = vec![read_sample_entry(it)?];
 
-        let (atom_type, tag) = (header.atom_type(), header.tag());
-
-        // Only the first of several sample entries would be used, which is wrong for the samples
-        // that belong to another.
-        if num_entries > 1 {
-            return Ok(StsdAtom { sample_entry: SampleEntry::Other, tag });
+        for _ in 1..num_entries {
+            let Ok(entry) = read_sample_entry(it)
+            else {
+                break;
+            };
+            entries.push(entry);
         }
 
-        let sample_entry = match atom_type {
-            AtomType::AudioSampleEntryMp4a
-            | AtomType::AudioSampleEntryAlac
-            | AtomType::AudioSampleEntryAc3
-            | AtomType::AudioSampleEntryEc3
-            | AtomType::AudioSampleEntryFlac
-            | AtomType::AudioSampleEntryOpus
-            | AtomType::AudioSampleEntryMp3
-            | AtomType::AudioSampleEntryLpcm
-            | AtomType::AudioSampleEntryIsoInt
-            | AtomType::AudioSampleEntryIsoFloat
-            | AtomType::AudioSampleEntryQtWave
-            | AtomType::AudioSampleEntryALaw
-            | AtomType::AudioSampleEntryMuLaw
-            | AtomType::AudioSampleEntryU8
-            | AtomType::AudioSampleEntryS16Le
-            | AtomType::AudioSampleEntryS16Be
-            | AtomType::AudioSampleEntryS24
-            | AtomType::AudioSampleEntryS32
-            | AtomType::AudioSampleEntryF32
-            | AtomType::AudioSampleEntryF64 => {
-                it.read_atom::<AudioSampleEntry>().map(SampleEntry::Audio)
-            }
-            AtomType::VisualSampleEntryAv1
-            | AtomType::VisualSampleEntryAvc1
-            | AtomType::VisualSampleEntryDvh1
-            | AtomType::VisualSampleEntryDvhe
-            | AtomType::VisualSampleEntryHev1
-            | AtomType::VisualSampleEntryHvc1
-            | AtomType::VisualSampleEntryJpeg
-            | AtomType::VisualSampleEntryMp4v
-            | AtomType::VisualSampleEntryVp8
-            | AtomType::VisualSampleEntryVp9 => {
-                it.read_atom::<VisualSampleEntry>().map(SampleEntry::Visual)
-            }
-            AtomType::SubtitleSampleEntryText
-            | AtomType::SubtitleSampleEntryTimedText
-            | AtomType::SubtitleSampleEntryXml => {
-                it.read_atom::<SubtitleSampleEntry>().map(SampleEntry::Subtitle)
-            }
-            _ => {
-                // Potentially subtitles, metadata, hints, etc.
-                Ok(SampleEntry::Other)
-            }
-        };
-
-        // An entry that can't be used makes this track unplayable, and no other.
-        let sample_entry = match sample_entry {
-            Err(err @ AtomError::Other(Error::IoError(_))) => return Err(err),
-            other => other.unwrap_or(SampleEntry::Other),
-        };
-
-        Ok(StsdAtom { sample_entry, tag })
+        Ok(StsdAtom { entries, selected: 0, is_playable: true, settings: Vec::new() })
     }
+}
+
+fn read_sample_entry<R: ReadAtom>(it: &mut AtomIterator<R>) -> Result<(SampleEntry, [u8; 4])> {
+    let Some(header) = it.next_header()?
+    else {
+        return decode_error("isomp4 (stsd): missing expected sample entry");
+    };
+
+    let (atom_type, tag) = (header.atom_type(), header.tag());
+
+    let sample_entry = match atom_type {
+        AtomType::AudioSampleEntryMp4a
+        | AtomType::AudioSampleEntryAlac
+        | AtomType::AudioSampleEntryAc3
+        | AtomType::AudioSampleEntryEc3
+        | AtomType::AudioSampleEntryFlac
+        | AtomType::AudioSampleEntryOpus
+        | AtomType::AudioSampleEntryMp3
+        | AtomType::AudioSampleEntryLpcm
+        | AtomType::AudioSampleEntryIsoInt
+        | AtomType::AudioSampleEntryIsoFloat
+        | AtomType::AudioSampleEntryQtWave
+        | AtomType::AudioSampleEntryALaw
+        | AtomType::AudioSampleEntryMuLaw
+        | AtomType::AudioSampleEntryU8
+        | AtomType::AudioSampleEntryS16Le
+        | AtomType::AudioSampleEntryS16Be
+        | AtomType::AudioSampleEntryS24
+        | AtomType::AudioSampleEntryS32
+        | AtomType::AudioSampleEntryF32
+        | AtomType::AudioSampleEntryF64 => {
+            it.read_atom::<AudioSampleEntry>().map(SampleEntry::Audio)
+        }
+        AtomType::VisualSampleEntryAv1
+        | AtomType::VisualSampleEntryAvc1
+        | AtomType::VisualSampleEntryDvh1
+        | AtomType::VisualSampleEntryDvhe
+        | AtomType::VisualSampleEntryHev1
+        | AtomType::VisualSampleEntryHvc1
+        | AtomType::VisualSampleEntryJpeg
+        | AtomType::VisualSampleEntryMp4v
+        | AtomType::VisualSampleEntryVp8
+        | AtomType::VisualSampleEntryVp9 => {
+            it.read_atom::<VisualSampleEntry>().map(SampleEntry::Visual)
+        }
+        AtomType::SubtitleSampleEntryText
+        | AtomType::SubtitleSampleEntryTimedText
+        | AtomType::SubtitleSampleEntryXml => {
+            it.read_atom::<SubtitleSampleEntry>().map(SampleEntry::Subtitle)
+        }
+        _ => {
+            // Potentially subtitles, metadata, hints, etc.
+            Ok(SampleEntry::Other)
+        }
+    };
+
+    // An entry that can't be used makes this track unplayable, and no other.
+    let sample_entry = match sample_entry {
+        Err(err @ AtomError::Other(Error::IoError(_))) => return Err(err),
+        other => other.unwrap_or(SampleEntry::Other),
+    };
+
+    Ok((sample_entry, tag))
 }
 
 impl StsdAtom {
     /// The type of the sample entry.
     pub fn codec_tag(&self) -> String {
-        self.tag.escape_ascii().to_string()
+        self.entries[self.selected].1.escape_ascii().to_string()
+    }
+
+    /// Of several sample entries, take the one of the first sample, given the numbers of those that the samples belong
+    /// to. The first entry has the number 1.
+    pub fn select(&mut self, used: &[u32]) {
+        let index = |number: u32| (number as usize).saturating_sub(1);
+        let Some(&first) = used.first().filter(|&&number| index(number) < self.entries.len())
+        else {
+            return;
+        };
+
+        self.selected = index(first);
+        if self.entries.len() > 1 {
+            let (entry, _) = &self.entries[self.selected];
+            self.settings = self.entries.iter().map(|(other, _)| settings_after(entry, other)).collect();
+        }
+        self.is_playable = !used.iter().any(|&number| *self.settings(number) == Settings::Other);
+    }
+
+    fn sample_entry(&self) -> &SampleEntry {
+        if self.is_playable { &self.entries[self.selected].0 } else { &SampleEntry::Other }
+    }
+
+    /// What the samples of the entry with that number need.
+    pub fn settings(&self, number: u32) -> &Settings {
+        self.settings.get((number as usize).saturating_sub(1)).unwrap_or(&Settings::Same)
     }
 
     /// The length in bytes of a frame of PCM sound.
     pub fn audio_frame_len(&self) -> Option<u32> {
-        let SampleEntry::Audio(entry) = &self.sample_entry
+        let SampleEntry::Audio(entry) = self.sample_entry()
         else {
             return None;
         };
@@ -155,7 +206,7 @@ impl StsdAtom {
     /// Fill the provided `CodecParameters` using the sample entry.
     pub fn make_codec_params(&self) -> Option<CodecParameters> {
         // Audio sample entry.
-        match &self.sample_entry {
+        match self.sample_entry() {
             SampleEntry::Audio(entry) => Some(CodecParameters::Audio(entry.make_codec_params())),
             SampleEntry::Visual(entry) => Some(CodecParameters::Video(entry.make_codec_params())),
             SampleEntry::Subtitle(entry) => {
@@ -164,6 +215,85 @@ impl StsdAtom {
             _ => None,
         }
     }
+}
+
+/// What samples of `other` need in a track that is described by `entry`.
+fn settings_after(entry: &SampleEntry, other: &SampleEntry) -> Settings {
+    match (entry, other) {
+        (SampleEntry::Audio(a), SampleEntry::Audio(b))
+            if (a.codec_id, a.num_channels, a.sample_size, &a.extra_data)
+                == (b.codec_id, b.num_channels, b.sample_size, &b.extra_data)
+                && a.sample_rate == b.sample_rate =>
+        {
+            Settings::Same
+        }
+        (SampleEntry::Visual(a), SampleEntry::Visual(b)) if a.codec_id == b.codec_id => {
+            match a.codec_id {
+                // Their pictures say it all.
+                CODEC_ID_AV1 | CODEC_ID_MJPEG | CODEC_ID_VP8 | CODEC_ID_VP9 => Settings::Same,
+                CODEC_ID_H264 | CODEC_ID_HEVC => {
+                    let sets = |entry: &VisualSampleEntry| {
+                        entry.extra_data.iter().find_map(|extra| match extra.id {
+                            VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG => avc_parameter_sets(&extra.data),
+                            VIDEO_EXTRA_DATA_ID_HEVC_DECODER_CONFIG => hevc_parameter_sets(&extra.data),
+                            _ => None,
+                        })
+                    };
+                    match (sets(a), sets(b)) {
+                        (Some((a_len, _)), Some((b_len, sets))) if a_len == b_len => {
+                            Settings::InFront(sets.into())
+                        }
+                        _ => Settings::Other,
+                    }
+                }
+                _ => Settings::Other,
+            }
+        }
+        (SampleEntry::Subtitle(a), SampleEntry::Subtitle(b))
+            if a.make_codec_params().codec == b.make_codec_params().codec =>
+        {
+            Settings::Same
+        }
+        _ => Settings::Other,
+    }
+}
+
+/// The length of the length of a NAL unit, and the parameter sets, each after its length, as samples have them.
+fn avc_parameter_sets(config: &[u8]) -> Option<(usize, Vec<u8>)> {
+    let len_size = usize::from(config.get(4)? & 0x3) + 1;
+    let mut sets = Vec::new();
+    let rest = copy_nal_units(config.get(6..)?, config.get(5)? & 0x1f, len_size, &mut sets)?;
+    let (&num_pps, rest) = rest.split_first()?;
+    copy_nal_units(rest, num_pps, len_size, &mut sets)?;
+    Some((len_size, sets))
+}
+
+fn hevc_parameter_sets(config: &[u8]) -> Option<(usize, Vec<u8>)> {
+    let len_size = usize::from(config.get(21)? & 0x3) + 1;
+    let mut sets = Vec::new();
+    let mut rest = config.get(23..)?;
+    for _ in 0..*config.get(22)? {
+        let count = u16::from_be_bytes(rest.get(1..3)?.try_into().ok()?);
+        rest = copy_nal_units(&rest[3..], count, len_size, &mut sets)?;
+    }
+    Some((len_size, sets))
+}
+
+/// Copy the NAL units at the start of `from`, whose lengths have two bytes, and return what follows them.
+fn copy_nal_units<'a>(
+    mut from: &'a [u8],
+    count: impl Into<u16>,
+    len_size: usize,
+    to: &mut Vec<u8>,
+) -> Option<&'a [u8]> {
+    for _ in 0..count.into() {
+        let len = u16::from_be_bytes(from.get(..2)?.try_into().ok()?);
+        let unit = from.get(2..2 + usize::from(len))?;
+        to.extend_from_slice(u32::from(len).to_be_bytes().get(4 - len_size..)?);
+        to.extend_from_slice(unit);
+        from = &from[2 + unit.len()..];
+    }
+    Some(from)
 }
 
 /// Polymorphic sample entry atom.

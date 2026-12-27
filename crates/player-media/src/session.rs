@@ -3638,17 +3638,38 @@ mod tests {
         session.seek_seconds(0.2).expect("seeks");
         session.read_packet().expect("a packet follows");
 
-        // A track with two sample descriptions needs both.
-        let mut bytes = std::fs::read(small("time-code.mov")).expect("fixture reads");
-        let entry = bytes.windows(4).position(|word| word == b"mp4a").expect("has sound");
-        assert_eq!(bytes[entry - 8..entry - 4], 1u32.to_be_bytes());
-        bytes[entry - 5] = 2;
-        let path = std::env::temp_dir().join(format!("play-two-entries-{}.mov", std::process::id()));
-        std::fs::write(&path, bytes).expect("writes");
-        let session = MediaSession::open(&path);
-        std::fs::remove_file(&path).expect("cleans up");
-        let session = session.expect("opens");
-        assert_eq!((kinds(&session), session.track_name(1)), (vec![StreamKind::Video], "track 2 (mp4a)".to_string()));
+        // One entry more is stated than there is.
+        let opened = |name: &str, change: &dyn Fn(&mut [u8])| {
+            let mut bytes = std::fs::read(small(name)).expect("fixture reads");
+            change(&mut bytes);
+            let path = std::env::temp_dir().join(format!("play-entries-{}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).expect("writes");
+            let session = MediaSession::open(&path);
+            std::fs::remove_file(&path).expect("cleans up");
+            session
+        };
+        let last = |bytes: &[u8], name: &[u8]| bytes.windows(4).rposition(|word| word == name).expect("is there");
+        let session = opened("time-code.mov", &|bytes| {
+            let entry = bytes.windows(4).position(|word| word == b"mp4a").expect("has sound");
+            assert_eq!(bytes[entry - 8..entry - 4], 1u32.to_be_bytes());
+            bytes[entry - 5] = 2;
+        });
+        assert_eq!(kinds(&session.expect("opens")), [StreamKind::Video, StreamKind::Audio]);
+
+        // The second clip can't be read without its settings, but that is no matter if no sample belongs to it.
+        let other = |bytes: &mut [u8]| {
+            let settings = last(bytes, b"avcC");
+            bytes[settings..settings + 4].copy_from_slice(b"free");
+        };
+        let error = opened("two-settings-h264.mp4", &other).err().expect("can't be read").to_string();
+        assert!(error.contains("cannot read track 1 (avc1)"), "{error}");
+        let session = opened("two-settings-h264.mp4", &|bytes| {
+            other(bytes);
+            let table = last(bytes, b"stsc");
+            assert_eq!(bytes[table + 32..table + 36], 2u32.to_be_bytes());
+            bytes[table + 35] = 1;
+        });
+        assert_eq!(kinds(&session.expect("opens")), [StreamKind::Video]);
     }
 
     /// The tags of a file with these bytes, the number of its chapters, and its sound.

@@ -24,6 +24,7 @@ use std::io::{Seek, SeekFrom};
 use std::num::NonZero;
 use std::sync::Arc;
 
+use crate::atoms::stsd::Settings;
 use crate::atoms::{AtomError, AtomIterator, AtomType, HandlerType, Place, ReadAtom};
 use crate::atoms::{FtypAtom, MetaAtom, MoofAtom, MoovAtom, SidxAtom, TrakAtom};
 use crate::chapters::{MAX_TEXT_LEN, chapters, sample_text};
@@ -51,6 +52,8 @@ pub struct TrackState {
     next_sample_pos: u64,
     /// The base position of the last sample.
     base_pos: Option<u64>,
+    /// The number of the sample entry of the last sample, if nothing was skipped since.
+    sample_desc_index: Option<u32>,
 }
 
 fn gcd(mut a: u64, mut b: u64) -> u64 {
@@ -233,6 +236,7 @@ impl TrackState {
             next_sample: 0,
             next_sample_pos: 0,
             base_pos: None,
+            sample_desc_index: None,
         };
 
         (state, track)
@@ -794,6 +798,23 @@ impl<'s> IsoMp4Reader<'s> {
         Ok(Some(SampleDataInfo { pos, len: sample_data_desc.size }))
     }
 
+    /// What has to be in front of the sample that was just consumed, because it belongs to another sample entry than the
+    /// one before it.
+    fn take_settings(&mut self, info: &NextSampleInfo) -> Result<Option<Box<[u8]>>> {
+        let track = &mut self.track_states[info.track_num];
+        let index = self.segs[info.seg_idx]
+            .sample_desc_index(info.track_num, track.next_sample.saturating_sub(1));
+
+        match self.moov.traks[info.track_num].mdia.minf.stbl.stsd.settings(index) {
+            Settings::Same => Ok(None),
+            Settings::InFront(bytes) => {
+                let is_new = track.sample_desc_index.replace(index) != Some(index);
+                Ok(is_new.then(|| bytes.clone()))
+            }
+            Settings::Other => decode_error("isomp4: the sample needs another decoder"),
+        }
+    }
+
     /// Returns `true` if the sample is not in the file, and neither is the last one of its track in
     /// that segment.
     fn is_cut_off(&mut self, next: &NextSampleInfo, sample: &SampleDataInfo) -> bool {
@@ -1279,6 +1300,7 @@ impl<'s> IsoMp4Reader<'s> {
 
         track.cur_seg = seek_loc.seg_idx;
         track.next_sample = seek_loc.sample_num;
+        track.sample_desc_index = None;
         track.next_sample_pos = sample_pos;
         track.base_pos = Some(data_desc.base_pos);
 
@@ -1378,8 +1400,12 @@ impl FormatReader for IsoMp4Reader<'_> {
             }
         };
 
-        let data =
+        let settings = self.take_settings(&next_sample_info)?;
+        let mut data =
             self.iter.read_raw_boxed_slice_exact(sample_info.pos, sample_info.len as usize)?;
+        if let Some(settings) = settings {
+            data = [settings, data].concat().into();
+        }
 
         let mut packet = Packet::new(
             next_sample_info.track_id,
