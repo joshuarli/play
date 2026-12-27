@@ -129,6 +129,21 @@ fn h264(data: &[u8]) -> Option<Stated> {
     Some(out)
 }
 
+/// Whether an H.264 packet starts anew, or `None` if it has no picture. Each unit has its length in so many bytes in front,
+/// or a start code.
+pub(crate) fn h264_slice_is_idr(data: &[u8], length_size: Option<u8>) -> Option<bool> {
+    use oxideav_h264::nal::{AnnexBSplitter, AvccSplitter};
+    let kind = |nal: &[u8]| match nal.first()? & 0x1f {
+        1 | 2 => Some(false),
+        5 => Some(true),
+        _ => None,
+    };
+    match length_size {
+        Some(size) => AvccSplitter::new(data, size).ok()?.map_while(Result::ok).find_map(kind),
+        None => AnnexBSplitter::new(data).find_map(kind),
+    }
+}
+
 fn hevc(data: &[u8]) -> Option<Stated> {
     use oxideav_h265::{hvcc::{extradata_is_hvcc, parse_hvcc}, nal::NalIter, sps::SeqParameterSet};
     const SPS: u8 = 33;

@@ -389,6 +389,17 @@ impl VideoFrame {
         unsafe { (*self.frame).pts }
     }
 
+    fn set_ticks(&mut self, ticks: i64) {
+        self.owned_pts = ticks;
+        if !self.frame.is_null() {
+            // SAFETY: the frame is live, and nothing else refers to it.
+            unsafe {
+                (*self.frame).pts = ticks;
+                (*self.frame).best_effort_timestamp = ticks;
+            }
+        }
+    }
+
     pub fn color_space(&self) -> c_int {
         if self.rav1d.is_some() || self.owned_planes.is_some() || !self.vt_buffer.is_null() {
             return self.owned_colorspace;
@@ -875,6 +886,57 @@ enum Decoder {
     Vt(VtState),
 }
 
+/// Gives each picture its time, if those of the packets only count them, as in an AVI.
+///
+/// With B-frames, H.264 pictures aren't shown in the order in which they are decoded. The picture that is shown first has
+/// the first time, and so on.
+#[derive(Default)]
+struct ShownTimes {
+    is_needed: bool,
+    /// How many bytes the length of a unit has. Without lengths, there are start codes.
+    length_size: Option<u8>,
+    /// The times that no picture has yet.
+    free: std::collections::BTreeSet<i64>,
+    /// The times of the packets that nothing before them is shown after.
+    starts: std::collections::BTreeSet<i64>,
+}
+
+impl ShownTimes {
+    fn of(info: &StreamInfo) -> Self {
+        Self {
+            // The MPEG-4 decoder does it itself.
+            is_needed: info.times_count_packets && info.codec_name == "h264",
+            length_size: (info.extradata.first() == Some(&1)).then(|| info.extradata.get(4).map_or(4, |byte| (byte & 3) + 1)),
+            ..Self::default()
+        }
+    }
+
+    fn sent(&mut self, data: &[u8], ticks: Option<i64>) {
+        let Some(ticks) = ticks.filter(|_| self.is_needed) else { return };
+        // Some programs write packets without a picture.
+        let Some(is_start) = crate::picture::h264_slice_is_idr(data, self.length_size) else { return };
+        self.free.insert(ticks);
+        if is_start {
+            self.starts.insert(ticks);
+        }
+    }
+
+    /// The time of a picture whose packet had this time.
+    fn take(&mut self, ticks: i64) -> i64 {
+        if self.starts.remove(&ticks) {
+            // Those before it didn't become pictures.
+            self.free = self.free.split_off(&ticks);
+            self.starts = self.starts.split_off(&ticks);
+        }
+        self.free.pop_first().unwrap_or(ticks)
+    }
+
+    fn clear(&mut self) {
+        self.free.clear();
+        self.starts.clear();
+    }
+}
+
 pub struct VideoSession {
     session: Option<MediaSession>,
     stream_index: usize,
@@ -884,6 +946,7 @@ pub struct VideoSession {
     hdr: StreamHdr,
     time_base: (i32, i32),
     geometry: VideoGeometry,
+    times: ShownTimes,
 }
 
 
@@ -943,13 +1006,16 @@ fn hevc_annexb(data: &[u8], nal_len: usize) -> Vec<u8> {
 }
 
 fn h264_decoder(extradata: &[u8]) -> Result<oxideav_h264::h264_decoder::H264CodecDecoder, String> {
-    use oxideav_h264::oxideav_core::CodecId;
+    use oxideav_h264::oxideav_core::{CodecId, Decoder as _, Packet, TimeBase};
     let mut decoder = oxideav_h264::h264_decoder::H264CodecDecoder::new(CodecId::new("h264"));
     decoder.set_threads(thread_count() as usize);
-    if !extradata.is_empty() {
+    if extradata.first() == Some(&1) {
         decoder
             .consume_extradata(extradata)
             .map_err(|error| format!("h264 extradata priming failed: {error}"))?;
+    } else if !extradata.is_empty() {
+        // An AVI can have the parameter sets here, as they are in the pictures. If not, the first picture has them.
+        let _ = decoder.send_packet(&Packet::new(0, TimeBase::new(1, 1), extradata.to_vec()));
     }
     Ok(decoder)
 }
@@ -1109,6 +1175,7 @@ impl VideoSession {
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 hdr: StreamHdr::of(info),
+                times: ShownTimes::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1121,6 +1188,7 @@ impl VideoSession {
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 hdr: StreamHdr::of(info),
+                times: ShownTimes::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1169,6 +1237,7 @@ impl VideoSession {
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
                         hdr: StreamHdr::of(info),
+                        times: ShownTimes::of(info),
                         time_base: info.time_base,
                         geometry,
                     });
@@ -1186,6 +1255,7 @@ impl VideoSession {
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
                         hdr: StreamHdr::of(info),
+                        times: ShownTimes::of(info),
                         time_base: info.time_base,
                         geometry,
                     });
@@ -1201,6 +1271,7 @@ impl VideoSession {
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 hdr: StreamHdr::of(info),
+                times: ShownTimes::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1213,6 +1284,7 @@ impl VideoSession {
                 native_colorspace: 0,
                 native_color_range: 0,
                 hdr: StreamHdr::of(info),
+                times: ShownTimes::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1226,6 +1298,7 @@ impl VideoSession {
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 hdr: StreamHdr::of(info),
+                times: ShownTimes::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1241,6 +1314,7 @@ impl VideoSession {
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
                         hdr: StreamHdr::of(info),
+                        times: ShownTimes::of(info),
                         time_base: info.time_base,
                         geometry,
                     });
@@ -1285,6 +1359,7 @@ impl VideoSession {
             native_colorspace: 0,
             native_color_range: 0,
             hdr: StreamHdr::of(info),
+            times: ShownTimes::of(info),
             time_base: info.time_base,
             geometry,
         })
@@ -1619,6 +1694,14 @@ impl VideoSession {
     }
 
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
+        let is_sent = self.send_to_decoder(data, pts_ticks)?;
+        if is_sent {
+            self.times.sent(data, pts_ticks);
+        }
+        Ok(is_sent)
+    }
+
+    fn send_to_decoder(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
         self.hdr.read_packet(data);
         if matches!(self.decoder, Decoder::Mpeg4(_)) {
             let frames = {
@@ -2006,6 +2089,9 @@ impl VideoSession {
         let mut frame = self.receive_decoded()?;
         if let Some(frame) = &mut frame {
             frame.hdr = self.hdr.color;
+            if self.times.is_needed {
+                frame.set_ticks(self.times.take(frame.pts_ticks()));
+            }
         }
         Ok(frame)
     }
@@ -2219,6 +2305,7 @@ impl VideoSession {
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
+        self.times.clear();
         if matches!(self.decoder, Decoder::Mpeg4(_)) {
             let extradata = match &self.decoder {
                 Decoder::Mpeg4(state) => state.extradata.clone(),
@@ -3494,6 +3581,68 @@ mod tests {
         video.drain().expect("drains");
         take(&mut video);
         assert_eq!(pictures, [(0, 16, 40), (1, 16, 60), (2, 32, 80), (3, 32, 100)]);
+    }
+
+    /// The times in an AVI count the packets, which are in the order of decoding. Each picture is brighter than the one
+    /// before it.
+    #[test]
+    fn h264_pictures_of_an_avi_are_shown_in_their_order() {
+        for name in ["h264-b-frames.avi", "h264-settings-in-header.avi"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+            let mut session = MediaSession::open(&path).expect("opens");
+            let mut video = VideoSession::open(&path, 0, HwRequest::None).expect("opens");
+            let mut pictures = |from: Option<f64>| {
+                if let Some(from) = from {
+                    session.seek_seconds(from).expect("seeks");
+                    video.reset().expect("resets");
+                }
+                let mut pictures = Vec::new();
+                let mut take = |video: &mut VideoSession| {
+                    let (num, den) = video.time_base();
+                    while let Some(frame) = video.receive().unwrap_or_else(|error| panic!("{name}: {error}")) {
+                        let time = frame.best_effort_ticks() as f64 * f64::from(num) / f64::from(den);
+                        let brightness = f64::from(trimmed_planes(&frame)[0][0]);
+                        pictures.push(((time * 10.0).round() as i32, ((brightness - 30.0) / 10.0).round() as i32));
+                    }
+                };
+                while let Ok(packet) = session.read_packet() {
+                    if !packet.data.is_empty() {
+                        video.send_ticks(&packet.data, packet.pts_ticks).unwrap_or_else(|error| panic!("{name}: {error}"));
+                        take(&mut video);
+                    }
+                }
+                video.drain().expect("drains");
+                take(&mut video);
+                pictures
+            };
+            let expected: Vec<_> = (0..20).map(|at| (at, at)).collect();
+            assert_eq!(pictures(None), expected, "{name}");
+            assert_eq!(pictures(Some(1.2)), expected[10..], "{name}");
+            assert_eq!(pictures(Some(0.3)), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_lost_picture_does_not_move_the_ones_after_it() {
+        let info = StreamInfo { codec_name: "h264".to_string(), times_count_packets: true, ..StreamInfo::default() };
+        let mut times = ShownTimes::of(&info);
+        let (start, other, none) = ([0, 0, 1, 0x65, 0x88], [0, 0, 1, 0x41, 0x9a], [0x7f]);
+        times.sent(&start, Some(0));
+        for (at, data) in (1..).zip([&other, &other, &other, &start, &other, &other]) {
+            times.sent(data, Some(at));
+        }
+        // The picture of the last packet before the second start is lost.
+        assert_eq!([0, 2, 1, 4, 6, 5].map(|at| times.take(at)), [0, 1, 2, 4, 5, 6]);
+        // One packet has no picture.
+        times.sent(&other, Some(7));
+        times.sent(&none, Some(8));
+        times.sent(&other, Some(9));
+        times.sent(&other, Some(10));
+        assert_eq!([7, 10, 9].map(|at| times.take(at)), [7, 9, 10]);
+        // The times of an MKV are those at which its pictures are shown.
+        let mut times = ShownTimes::of(&StreamInfo { times_count_packets: false, ..info });
+        times.sent(&start, Some(5));
+        assert!(!times.is_needed && times.free.is_empty());
     }
 
     /// The film is 50x38, in blocks that make 64x48. It is dark on the left and bright on the right.

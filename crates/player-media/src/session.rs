@@ -119,6 +119,8 @@ pub struct StreamInfo {
     pub light: VideoLight,
     pub chroma_location: i32,
     pub video_delay: i32,
+    /// Whether the times of the packets only count them, in the order in which they are decoded.
+    pub times_count_packets: bool,
     pub rotation: i32,
     pub attached: bool,
     pub default: bool,
@@ -159,6 +161,7 @@ impl Default for StreamInfo {
             light: VideoLight::default(),
             chroma_location: 0,
             video_delay: 0,
+            times_count_packets: false,
             rotation: 0,
             attached: false,
             default: false,
@@ -983,6 +986,7 @@ fn avi_pilot_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer) -> Vec<StreamIn
                     )
                 }),
                 extradata: params.extradata.clone(),
+                times_count_packets: true,
                 ..base
             }),
             _ => {}
@@ -1398,6 +1402,7 @@ impl MediaSession {
                 light: VideoLight::default(),
                 chroma_location: params.chroma_location,
                 video_delay: params.video_delay,
+                times_count_packets: false,
                 rotation: 0,
                 // SAFETY: ch_layout is plain data set by the probe.
                 channels,

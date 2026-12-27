@@ -376,3 +376,12 @@ for codec in h264 hevc; do
 done
 python3 two-settings.py h264-64x48.mp4 h264-96x54.mp4 two-settings-fragments.mp4 fragments
 ```
+
+The `h264-*` films get brighter with each picture. The first has its settings only in the pictures. The second comes from an MKV, so it has them in its header:
+
+```sh
+small=(-fflags +bitexact -bitexact -f lavfi -i "color=s=32x32:r=10:d=2,geq=lum='30+10*N':cb=128:cr=128" -c:v libx264 -x264-params keyint=10:bframes=3:b-adapt=0:b-pyramid=normal:scenecut=0 -flags:v +bitexact)
+ffmpeg "${small[@]}" h264-b-frames.avi
+ffmpeg "${small[@]}" h264.mkv
+ffmpeg -fflags +bitexact -i h264.mkv -c copy -bsf:v h264_mp4toannexb -fflags +bitexact h264-settings-in-header.avi
+```
