@@ -182,6 +182,7 @@ pub struct Attachment {
     pub stream_index: usize,
     pub codec_name: String,
     pub data: Vec<u8>,
+    pub front_cover: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1723,6 +1724,14 @@ impl MediaSession {
         Vec::new()
     }
 
+    /// The picture to show for the file: the front cover, or else the first one. A song can have others, such as the
+    /// back.
+    pub fn cover(&self) -> Result<Option<Attachment>, MediaError> {
+        let mut attachments = self.attachments()?;
+        let front = attachments.iter().position(|attachment| attachment.front_cover).unwrap_or(0);
+        Ok((!attachments.is_empty()).then(|| attachments.swap_remove(front)))
+    }
+
     pub fn attachments(&self) -> Result<Vec<Attachment>, MediaError> {
         if self.avi.is_some() {
             return Ok(Vec::new());
@@ -1748,6 +1757,7 @@ impl MediaSession {
                         stream_index: track_count + offset,
                         codec_name: codec_name.to_string(),
                         data: visual.data.to_vec(),
+                        front_cover: visual.usage == Some(symphonia::core::meta::StandardVisualKey::FrontCover),
                     });
                 }
             }
@@ -1777,6 +1787,7 @@ impl MediaSession {
                 stream_index: stream.index,
                 codec_name: stream.codec_name,
                 data,
+                front_cover: false,
             });
         }
         Ok(out)

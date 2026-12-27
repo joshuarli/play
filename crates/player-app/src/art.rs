@@ -5,7 +5,7 @@ use player_tui::{COVER_SIZE, Cover};
 
 pub fn cover_art(path: &Path) -> Option<Cover> {
     let session = MediaSession::open(path).ok()?;
-    let attachment = session.attachments().ok()?.into_iter().next()?;
+    let attachment = session.cover().ok()??;
     let mut decoder = VideoSession::open(path, attachment.stream_index, HwRequest::None).ok()?;
     decoder.send(&attachment.data, Some(0.0)).ok()?;
     let frame = decoder.receive().ok()??;
@@ -15,7 +15,7 @@ pub fn cover_art(path: &Path) -> Option<Cover> {
 
 pub(crate) fn gui_cover(path: impl AsRef<Path>) -> Result<Option<player_engine::video::PresentedFrame>, String> {
     let media = MediaSession::open(path).map_err(|error| error.to_string())?;
-    let Some(attachment) = media.attachments().map_err(|error| error.to_string())?.into_iter().next() else {
+    let Some(attachment) = media.cover().map_err(|error| error.to_string())? else {
         return Ok(None);
     };
     let mut decoder = VideoSession::open_shared(&media, attachment.stream_index, HwRequest::None)?;
@@ -39,6 +39,32 @@ mod tests {
         }
         assert!(gui_cover(root.join("audio-flac.flac").to_str().unwrap()).unwrap().is_none());
     }
+    #[test]
+    fn the_front_cover_is_shown_even_if_another_picture_comes_first() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../player-media/tests/fixtures");
+        let sound = std::fs::read(fixtures.join("joined.mp3")).unwrap();
+        let picture = |usage: u8, kind: &str| {
+            let image = std::fs::read(fixtures.join(format!("cover-{kind}.jpg"))).unwrap();
+            let frame = [&b"\0image/jpeg\0"[..], &[usage, 0], &image].concat();
+            [&b"APIC"[..], &(frame.len() as u32).to_be_bytes(), &[0, 0], &frame].concat()
+        };
+        // 3 is the front cover, 4 the back cover and 6 the disc.
+        for (pictures, is_gray) in [
+            ([(4, "444"), (6, "444"), (3, "gray")], true),
+            ([(4, "gray"), (6, "444"), (5, "444")], true),
+            ([(3, "444"), (4, "gray"), (6, "gray")], false),
+        ] {
+            let tag = pictures.map(|(usage, kind)| picture(usage, kind)).concat();
+            let size = [21, 14, 7, 0].map(|shift| (tag.len() >> shift) as u8 & 0x7f);
+            let path = std::env::temp_dir().join(format!("covers-{}.mp3", std::process::id()));
+            std::fs::write(&path, [&b"ID3\x03\0\0"[..], &size, &tag, &sound].concat()).unwrap();
+            let cover = cover_art(&path);
+            std::fs::remove_file(path).unwrap();
+            let pixels = cover.unwrap().pixels;
+            assert_eq!(pixels.chunks_exact(3).all(|pixel| pixel[0].abs_diff(pixel[2]) < 8), is_gray, "{pictures:?}");
+        }
+    }
+
     /// A cover that is red on the left and blue on the right, in each way that a JPEG can store its colours.
     #[test]
     fn covers_show_whatever_the_kind_of_jpeg() {
