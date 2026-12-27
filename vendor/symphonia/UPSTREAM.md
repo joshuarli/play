@@ -41,5 +41,6 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-format-isomp4`: for PCM of more than two channels, the order of the channels comes from `chan` (a layout tag, a bitmap or a list of labels) or `chnl` (version 0). It is `Channels::Custom` if it isn't the order of the position bits. A layout that isn't known is ignored (2026-12-27).
 - `symphonia-core`, `symphonia-format-isomp4`, `symphonia-format-mkv`: `VideoCodecParameters::color` has what `colr` and `vpcC` atoms or the `Colour` element say. The shape of the pixels comes from `pasp`, and otherwise from a track size that isn't the coded one, or from `DisplayWidth` and `DisplayHeight`, which were not read. The rotation of an MKV comes from its projection. Before, only a WebM of AV1 had the right colours, and wide pixels in an MKV were square (2026-12-27).
 - `symphonia-core`, `symphonia-format-isomp4`, `symphonia-format-mkv`: `VideoCodecParameters::light` has what the `mdcv` and `clli` atoms (`SmDm` and `CoLL` of VP9) or the `MaxCLL`, `MaxFALL` and `MasteringMetadata` elements say (2026-12-27).
+- `symphonia-format-riff`: WAV files that can be longer than 4 GB open. They start with `RF64` or `BW64`, and a `ds64` chunk has their lengths (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.
