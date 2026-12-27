@@ -24,6 +24,10 @@ pub trait AudioSink {
     fn backend_name(&self) -> &'static str {
         "unknown"
     }
+    /// Why nothing is heard, if no device takes the sound.
+    fn silent_because(&self) -> Option<&str> {
+        None
+    }
 }
 
 pub struct NullSink {

@@ -93,6 +93,7 @@ pub struct App {
     pending_failure: Option<String>,
     /// It was said that a part of the current file is left out.
     damage_reported: bool,
+    silence_reported: bool,
     /// How many playlist entries could not be opened.
     unopened: usize,
     /// Why a file did not play, for the terminal player to show, and whether a file has started since.
@@ -160,6 +161,7 @@ impl App {
             idle_sent: false,
             pending_failure: None,
             damage_reported: false,
+            silence_reported: false,
             unopened: 0,
             failure: None,
             on_terminal: false,
@@ -356,6 +358,7 @@ impl App {
         self.probe = None;
         self.sound_files.clear();
         self.damage_reported = false;
+        self.silence_reported = false;
         self.end_sent = false;
         self.leaving_end = false;
         self.eof_reached = false;
@@ -1144,6 +1147,10 @@ impl App {
             self.damage_reported = true;
             self.report_damage(damage);
         }
+        if let Some(cause) = status.silent_because.as_deref().filter(|_| !failed && !self.silence_reported) {
+            self.silence_reported = true;
+            self.report_silence(cause);
+        }
         // Until the last seek is over, this may still be the end that was there before it. Every seek in an open
         // file gets there, unless the engine has failed.
         if !failed && status.seek_completed_generation < status.seek_generation {
@@ -1198,6 +1205,15 @@ impl App {
         }
         self.show_text(&message, LEFT_OUT_DURATION);
         self.failure.get_or_insert((message, false));
+    }
+
+    fn report_silence(&mut self, cause: &str) {
+        let message = printable(&format!("no sound: {cause}"));
+        if !self.on_terminal || !std::io::stderr().is_terminal() {
+            eprintln!("player: {message}");
+        }
+        self.show_text(&message, LEFT_OUT_DURATION);
+        self.failure = Some((message, false));
     }
 
     fn report_damage(&mut self, damage: &str) {
