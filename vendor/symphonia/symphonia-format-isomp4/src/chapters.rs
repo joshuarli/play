@@ -32,6 +32,9 @@ pub(crate) fn chapters(mut starts: Vec<(Time, String)>, end: Option<Time>) -> Op
     (!items.is_empty()).then(|| ChapterGroup { items, tags: vec![], visuals: vec![] })
 }
 
+/// The longest text of a sample, with the two bytes of its length.
+pub(crate) const MAX_TEXT_LEN: u64 = 2 + u16::MAX as u64;
+
 /// Gets the text of a sample of a text track. Its length is in front, and atoms with its style can follow.
 pub(crate) fn sample_text(sample: &[u8]) -> Option<String> {
     let (len, rest) = sample.split_first_chunk::<2>()?;

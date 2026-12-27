@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use crate::atoms::{AtomError, AtomIterator, AtomType, HandlerType, ReadAtom};
 use crate::atoms::{FtypAtom, MetaAtom, MoofAtom, MoovAtom, SidxAtom, TrakAtom};
-use crate::chapters::{chapters, sample_text};
+use crate::chapters::{MAX_TEXT_LEN, chapters, sample_text};
 use crate::stream::*;
 
 use log::{debug, info, trace, warn};
@@ -588,13 +588,13 @@ impl<'s> IsoMp4Reader<'s> {
             let start = time(timing.ts)?;
             end = time(timing.ts.saturating_add(timing.dur.into()));
 
-            // A file that was cut short, or is still being written, can lack titles.
+            // A damaged table can state any size. A file that was cut short, or is still being written, can lack titles.
             let place = self.segs[0].sample_data(num, sample, true).ok().map(|data| {
-                (data.base_pos.saturating_add(data.offset.unwrap_or(0)), data.size)
+                let pos = data.base_pos.saturating_add(data.offset.unwrap_or(0));
+                (pos, u64::from(data.size).min(MAX_TEXT_LEN).min(total_len.saturating_sub(pos)))
             });
             let title = place
-                .filter(|(pos, size)| pos.saturating_add(u64::from(*size)) <= total_len)
-                .and_then(|(pos, size)| self.iter.read_raw_boxed_slice_exact(pos, size as usize).ok())
+                .and_then(|(pos, len)| self.iter.read_raw_boxed_slice_exact(pos, len as usize).ok())
                 .and_then(|sample| sample_text(&sample));
             starts.push((start, title.unwrap_or_default()));
         }

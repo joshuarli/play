@@ -251,8 +251,11 @@ ffmpeg -fflags +bitexact "${small[@]}" -c:v libx265 -tag:v hvc1 -x265-params inf
 ffmpeg -fflags +bitexact "${small[@]}" -c:v libsvtav1 -svtav1-params chroma-sample-position=topleft chroma-av1.mp4
 ```
 
-`chapters.m4a` has three chapters, in a text track and in Nero's list. `chapters.txt` is FFmpeg's text file for metadata, with "Eins" at 0, "Fünf" at 1000 and "Three" from 1500 to 2500, in 1/1000 of a second:
+`chapters.m4a` and `chapters-in-fragments.mp4` have three chapters, in a text track and in Nero's list. `chapters.txt` is FFmpeg's text file for metadata, with "Eins" at 0, "Fünf" at 1000 and "Three" from 1500 to 2500, in 1/1000 of a second:
 
 ```sh
 ffmpeg -fflags +bitexact -bitexact -f lavfi -i "sine=r=8000:d=2.5" -i chapters.txt -map 0:a -map_metadata 1 -c:a aac -b:a 8k -f ipod chapters.m4a
+ffmpeg -fflags +bitexact -bitexact -f lavfi -i testsrc2=s=64x48:r=10:d=2.5 -f lavfi -i "sine=r=8000:d=2.5" -i chapters.txt -map 0 -map 1 -map_metadata 2 -c:v libx264 -crf 40 -g 5 -c:a aac -b:a 8k -movflags +frag_keyframe chapters-in-fragments.mp4
 ```
+
+The second one is a film in fragments. Its titles are in the first part, before the fragments.
