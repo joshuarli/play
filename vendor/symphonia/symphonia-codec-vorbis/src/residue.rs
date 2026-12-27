@@ -186,9 +186,9 @@ impl Residue {
                     let ch1 = iter.next().expect("residue_channels.count() == 2");
 
                     // Get references to the channels.
-                    let (a, b) = channels.split_at_mut(ch0).1.split_at_mut(ch1);
+                    let (a, b) = channels.split_at_mut(ch1);
 
-                    (&mut a[0], &mut b[0])
+                    (&mut a[ch0], &mut b[0])
                 };
 
                 // Deinterleave.
@@ -373,11 +373,16 @@ impl Residue {
 
                         let code = class_book.read_scalar(bs)?;
 
+                        // The last classword may have more classes than there are partitions left.
+                        // They must not reach the classes of the next channel.
+                        let classes =
+                            &mut self.part_classes[i * parts_to_read..(i + 1) * parts_to_read];
+
                         decode_classes(
                             code,
                             parts_per_classword,
                             self.setup.residue_classifications as u32,
-                            &mut self.part_classes[part_first + i * parts_to_read..],
+                            &mut classes[part_first..],
                         );
                     }
                 }
@@ -540,4 +545,35 @@ fn read_residue_partition_format1(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_deinterleave_of_a_pair_after_other_channels() {
+        let setup = ResidueSetup {
+            residue_type: 2,
+            residue_begin: 0,
+            residue_end: 4,
+            residue_partition_size: 4,
+            residue_classifications: 1,
+            residue_classbook: 0,
+            residue_vq_class: Vec::new(),
+            residue_max_pass: 0,
+        };
+        let type2_buf = vec![1.0, 2.0, 3.0, 4.0];
+        let mut residue = Residue { setup, part_classes: Vec::new(), type2_buf };
+        let mut channels: Vec<_> = (0..6).map(|_| DspChannel::new(3, 3)).collect();
+        let mut pair: BitSet256 = Default::default();
+
+        pair.set(2);
+        pair.set(3);
+        residue.deinterleave_2(&pair, &mut channels);
+
+        let first: Vec<_> = channels.iter().map(|channel| channel.residue[..2].to_vec()).collect();
+        let none = [0.0, 0.0];
+        assert_eq!(first, [none, none, [1.0, 3.0], [2.0, 4.0], none, none]);
+    }
 }

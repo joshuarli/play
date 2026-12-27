@@ -278,6 +278,32 @@ mod tests {
     }
 
     #[test]
+    fn each_channel_of_surround_vorbis_is_heard_on_its_side() {
+        // Channel n has a tone of n times 250 Hz at a quarter of full scale. The third file has channels in two pairs.
+        for (count, sides, rate) in [(3, "LRB", 16000), (4, "LRLR", 16000), (6, "LRB-LR", 44100)] {
+            let file = format!("vorbis-{count}-channels.ogg");
+            let path = format!("{}/../player-media/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
+            let pcm = open(&path, rate).drain_all().expect("drains");
+            let (start, length) = (rate as usize / 10, rate as usize / 5);
+            for (channel, side) in sides.char_indices() {
+                let step = std::f32::consts::TAU * 250.0 * (channel + 1) as f32 / rate as f32;
+                let [left, right] = [0, 1].map(|ear| {
+                    let sound = pcm.iter().skip(2 * start + ear).step_by(2).take(length).enumerate();
+                    let (sine, cosine) = sound.fold((0.0, 0.0), |(sine, cosine), (at, sample)| {
+                        let (s, c) = (at as f32 * step).sin_cos();
+                        (sine + s * sample, cosine + c * sample)
+                    });
+                    2.0 * sine.hypot(cosine) / length as f32
+                });
+                let quiet = if channel < 2 { 0.25 } else { 0.25 * std::f32::consts::FRAC_1_SQRT_2 };
+                let expected = [matches!(side, 'L' | 'B'), matches!(side, 'R' | 'B')].map(|on| if on { quiet } else { 0.0 });
+                let off = (left - expected[0]).abs().max((right - expected[1]).abs());
+                assert!(off < 0.03, "channel {channel} of {file}: {left} and {right}, not {expected:?}");
+            }
+        }
+    }
+
+    #[test]
     fn raw_samples_are_read_as_the_file_says() {
         // Each has 440 Hz at half of full scale.
         for (file, rate) in [

@@ -181,6 +181,16 @@ ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc=0.5*sin(2*PI*200*t)|0.5*sin(2*PI*
 ffmpeg -fflags +bitexact -i sound-6-channels.mov -flags:a +bitexact -map_metadata -1 -c:a pcm_s16le sound-6-channels.mp4
 ```
 
+The `vorbis-*-channels.ogg` files have a tone of 250 Hz in the first channel, 500 Hz in the second and so on. The encoder puts one channel in two pairs only at 44.1 or 48 kHz:
+
+```sh
+for kind in 3:2.1:16000 4:quad:16000 6:5.1:44100; do
+  IFS=: read -r count layout rate <<< $kind
+  tones=$(seq 250 250 $((250 * count)) | sed 's/.*/0.25*sin(2*PI*&*t)/' | paste -sd '|')
+  ffmpeg -f lavfi -i "aevalsrc=$tones:s=$rate:d=0.5:c=$layout" -c:a libvorbis -q:a 0 -fflags +bitexact -flags +bitexact vorbis-$count-channels.ogg
+done
+```
+
 The `picture-*` files have pixels of 4:3, and most state colours. `picture-mpeg4.mkv` is turned by 90 degrees too. The encoder of `picture-mpeg4.*` leaves the colours to the container:
 
 ```sh
