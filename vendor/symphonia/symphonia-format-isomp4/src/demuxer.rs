@@ -708,6 +708,10 @@ impl<'s> IsoMp4Reader<'s> {
             Err(_) => return decode_error("sync lost"),
         };
 
+        if self.total_len.is_some() {
+            self.iter.update_len();
+        }
+
         // Continue iterating over atoms until a segment (a moof + mdat atom pair) is found. All
         // other atoms will be ignored.
         loop {

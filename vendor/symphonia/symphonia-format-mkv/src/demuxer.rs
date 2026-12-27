@@ -1356,7 +1356,11 @@ impl Scoreable for MkvReader<'_> {
     }
 }
 
-impl ReadEbml for MediaSourceStream<'_> {}
+impl ReadEbml for MediaSourceStream<'_> {
+    fn len_now(&self) -> Option<u64> {
+        self.byte_len()
+    }
+}
 
 impl From<EbmlError> for Error {
     fn from(value: EbmlError) -> Self {

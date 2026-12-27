@@ -158,18 +158,7 @@ pub fn get(app: &App, name: &str) -> Result<NativeValue, String> {
                 })
                 .unwrap_or_default(),
         )),
-        "media-title" => Ok(NativeValue::String(
-            app.playlist
-                .current_entry()
-                .and_then(|entry| {
-                    entry.title.clone().or_else(|| {
-                        entry.path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                    })
-                })
-                .unwrap_or_default(),
-        )),
+        "media-title" => Ok(NativeValue::String(app.media_title().unwrap_or_default())),
         "metadata" => Ok(metadata(&app.probe)),
         "chapter-list" => Ok(chapters(&app.probe)),
         "chapter" => Ok(NativeValue::Int(chapter_at(app, status.position))),

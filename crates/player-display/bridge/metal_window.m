@@ -499,6 +499,13 @@ int player_mac_window_fullscreen(void *handle) {
     return fullscreen;
 }
 
+void player_mac_window_set_title(void *handle, const char *title) {
+    struct PlayerMacWindow *win = (struct PlayerMacWindow *)handle;
+    player_mac_on_main(^{
+      [win->window setTitle:[NSString stringWithUTF8String:title]];
+    });
+}
+
 void player_mac_window_set_fullscreen(void *handle, int fullscreen) {
     struct PlayerMacWindow *win = (struct PlayerMacWindow *)handle;
     player_mac_on_main(^{

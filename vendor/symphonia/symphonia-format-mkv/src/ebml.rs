@@ -62,7 +62,10 @@ pub type Result<T> = std::result::Result<T, EbmlError>;
 
 /// A super-trait of `ReadBytes` and `SeekBuffered` that all readers of `EbmlIterator` must
 /// implement.
-pub(crate) trait ReadEbml: ReadBytes + SeekBuffered {}
+pub(crate) trait ReadEbml: ReadBytes + SeekBuffered {
+    /// The length of the stream now, if known. A file that is still being written grows.
+    fn len_now(&self) -> Option<u64>;
+}
 
 /// EBML data types.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -456,32 +459,47 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         Ok(())
     }
 
-    /// Find the next place, before `end` if it is given, where `accept` takes the bytes that follow.
+    /// Find the next place, before `end` if it is given, where `accept` takes the bytes that follow. The reader is then
+    /// anywhere after that place.
     pub(crate) fn scan(
         &mut self,
         end: Option<u64>,
         mut accept: impl FnMut(u64, &[u8; SCAN_LEN]) -> bool,
     ) -> Result<Option<u64>> {
+        const CHUNK_LEN: usize = 32 * 1024;
+        const ZEROS: [u8; CHUNK_LEN] = [0; CHUNK_LEN];
+
         self.current = None;
-        let mut bytes = 0u128;
+        let mut chunk = vec![0; CHUNK_LEN];
+        // The number of bytes at the start of the chunk that are left from the last one.
+        let mut held = 0;
 
-        for count in 1.. {
-            if end.is_some_and(|end| self.reader.pos() >= end) {
-                break;
-            }
-            match self.reader.read_byte() {
-                Ok(byte) => bytes = (bytes << 8) | u128::from(byte),
-                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+        loop {
+            let rest = end.map_or(u64::MAX, |end| end.saturating_sub(self.reader.pos()));
+            let want = rest.min((CHUNK_LEN - held) as u64) as usize;
+            let pos = self.reader.pos() - held as u64;
+            let read = match self.reader.read_buf(&mut chunk[held..held + want]) {
+                Ok(0) => return Ok(None),
+                Ok(read) => read,
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(err) => return Err(err.into()),
+            };
+            let bytes = &chunk[..held + read];
+
+            // A download that has the whole size from the start can have gigabytes of zeros.
+            if bytes != &ZEROS[..bytes.len()] {
+                for (index, window) in bytes.windows(SCAN_LEN).enumerate() {
+                    let window = window.try_into().expect("a window has that length");
+                    if accept(pos + index as u64, window) {
+                        return Ok(Some(pos + index as u64));
+                    }
+                }
             }
 
-            let pos = self.reader.pos() - SCAN_LEN as u64;
-            if count >= SCAN_LEN && accept(pos, &bytes.to_be_bytes()) {
-                return Ok(Some(pos));
-            }
+            let len = bytes.len();
+            held = len.min(SCAN_LEN - 1);
+            chunk.copy_within(len - held..len, 0);
         }
-
-        Ok(None)
     }
 
     /// Read the next master element.
@@ -514,6 +532,11 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
                     // unread data.
                 }
             }
+        }
+
+        // A file that is still being written can have grown since it was opened.
+        if self.len.is_some_and(|len| self.reader.pos() + EbmlElementHeader::<S>::MIN_SIZE > len) {
+            self.len = self.reader.len_now();
         }
 
         // Get the parent element ID and end position for the current level of iteration. If there
@@ -550,7 +573,13 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         let depth = self.depth();
 
         // Read an EBML element header.
-        let header = EbmlElementHeader::read(&mut self.reader, depth, &self.schema)?;
+        let mut header = EbmlElementHeader::read(&mut self.reader, depth, &self.schema)?;
+
+        // A file that was cut short, such as a stopped download, holds the start of its last root element. That is most
+        // of the file, so it is read as far as it goes.
+        if self.stack.is_empty() && self.len.is_some_and(|len| header.end().is_some_and(|end| end > len)) {
+            header.data_size = None;
+        }
 
         // let indent = 2 * header.depth as usize;
         // log::trace!(

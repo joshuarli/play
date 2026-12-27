@@ -79,6 +79,10 @@ pub struct App {
     osd_error: Option<String>,
     gui: bool,
     applied_fullscreen: bool,
+    /// Whether the window was full screen at the last look.
+    seen_fullscreen: bool,
+    /// The window shows black, because there is no picture.
+    is_black: bool,
     presented_size: (i32, i32),
     gate_ready_at: Option<Instant>,
     last_gate_report: Instant,
@@ -149,6 +153,8 @@ impl App {
             osd_error: None,
             gui: false,
             applied_fullscreen: fullscreen,
+            seen_fullscreen: false,
+            is_black: false,
             presented_size: (0, 0),
             gate_ready_at: None,
             last_gate_report: Instant::now(),
@@ -421,6 +427,11 @@ impl App {
         {
             self.open_window().map_err(LoadError::Player)?;
             self.gui = true;
+        } else {
+            let title = self.window_title();
+            if let Some(window) = &mut self.window {
+                window.set_title(&title);
+            }
         }
         let sink = if self.options.null_audio || self.options.no_audio {
             SinkKind::Null
@@ -867,13 +878,21 @@ impl App {
         self.play_first(0..self.playlist.count())
     }
 
+    /// The title that a playlist gives the file, or its name.
+    pub(crate) fn media_title(&self) -> Option<String> {
+        let entry = self.playlist.current_entry()?;
+        entry.title.clone().or_else(|| Some(entry.path.file_name()?.to_string_lossy().into_owned()))
+    }
+
+    /// A playlist can hold any text, and Wayland takes no nul byte and no title of 4 KiB.
+    fn window_title(&self) -> String {
+        let title: String = self.media_title().unwrap_or_default().chars().filter(|c| !c.is_control()).take(500).collect();
+        if title.is_empty() { "player".to_owned() } else { title }
+    }
+
     fn open_window(&mut self) -> Result<(), String> {
         let (width, height) = self.options.geometry.unwrap_or((1280, 720));
-        let title = self
-            .playlist
-            .current_entry()
-            .and_then(|entry| entry.path.file_name())
-            .map_or("player".into(), |name| name.to_string_lossy());
+        let title = self.window_title();
         let mut window = HostWindow::open(&title, width.max(64), height.max(64), self.options.gpu_api)?;
         let fullscreen = self
             .options
@@ -947,6 +966,9 @@ impl App {
         if let Some(window) = &mut self.window {
             window.keep_awake(plays_film);
         }
+        if let Some(is_fullscreen) = self.window.as_ref().map(HostWindow::fullscreen) {
+            self.follow_fullscreen(is_fullscreen);
+        }
         let wanted = self.fullscreen;
         if wanted != self.applied_fullscreen
             && let Some(window) = self.window.as_mut()
@@ -983,8 +1005,9 @@ impl App {
             self.set_display(width as u32, height as u32);
         }
         let osd_changed = self.render_window_overlay(width as u32, height as u32);
-        if let Some(frame) = self.last_frame.as_ref()
-            && (new_frames || osd_changed || size != self.presented_size)
+        let wants_black = self.wants_black();
+        if self.last_frame.is_some() && (new_frames || osd_changed || size != self.presented_size)
+            || wants_black && (!self.is_black || osd_changed || size != self.presented_size)
         {
             let overlay = self.osd.as_ref().map(|image| Overlay {
                 data: &image.rgba,
@@ -999,8 +1022,12 @@ impl App {
                 },
             });
             if let Some(window) = self.window.as_mut() {
-                window.present(frame, overlay.as_ref())?;
-                if new_frames {
+                match &self.last_frame {
+                    Some(frame) => window.present(frame, overlay.as_ref())?,
+                    None => window.present_black(overlay.as_ref())?,
+                }
+                self.is_black = wants_black;
+                if new_frames && !wants_black {
                     self.shown += 1;
                 }
                 self.presented_serial = self.frame_serial;
@@ -1011,6 +1038,26 @@ impl App {
             self.gui_gate(width, height)?;
         }
         Ok(())
+    }
+
+    /// The system has its own ways into full screen and out of it. A change that the player asked for comes later, so
+    /// only a change in the window counts.
+    fn follow_fullscreen(&mut self, is_fullscreen: bool) {
+        if is_fullscreen != self.seen_fullscreen {
+            self.seen_fullscreen = is_fullscreen;
+            self.fullscreen = is_fullscreen;
+            self.applied_fullscreen = is_fullscreen;
+        }
+    }
+
+    /// Whether the window has nothing to show, as for music without a cover, or once nothing plays any more. Between
+    /// two films the last picture stays.
+    fn wants_black(&self) -> bool {
+        self.last_frame.is_none()
+            && match &self.probe {
+                Some(probe) => !probe.displays_video(),
+                None => self.backend.is_none() && self.options.idle,
+            }
     }
 
     fn render_window_overlay(&mut self, width: u32, height: u32) -> bool {
@@ -2270,6 +2317,60 @@ mod tests {
         app.unload();
         assert!(app.last_frame.is_none());
         assert!(app.write_screenshot(None).is_err());
+    }
+
+    #[test]
+    fn a_window_is_black_only_when_there_is_no_picture_to_come() {
+        let mut app = App::new(Options { null_audio: true, null_video: true, quiet: true, idle: true, ..Options::default() });
+        assert!(app.wants_black(), "nothing plays");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/fixtures");
+        for (name, is_black) in [("audio-flac.flac", true), ("audio-cover.flac", false), ("h264.mp4", false), ("audio-wav.wav", true)] {
+            app.playlist = playlist::Playlist::default();
+            app.playlist.push(playlist::Entry { path: root.join(name), title: None });
+            app.playlist.set_current(Some(0));
+            app.probe = Some(properties::probe(&root.join(name)).unwrap());
+            app.last_frame = crate::art::gui_cover(root.join(name)).unwrap();
+            assert_eq!(app.wants_black(), is_black, "{name}");
+            app.unload();
+        }
+        app.options.idle = false;
+        assert!(!app.wants_black(), "the last picture stays between two files");
+    }
+
+    #[test]
+    fn a_window_has_the_title_of_what_plays() {
+        let mut app = App::new(Options::default());
+        assert_eq!(app.window_title(), "player");
+        for (index, (title, wanted)) in [
+            (None, "film.mkv".to_owned()),
+            (Some("Der Film \u{e9}".to_owned()), "Der Film \u{e9}".to_owned()),
+            (Some("a\0b\n".to_owned()), "ab".to_owned()),
+            (Some("\u{1f600}".repeat(5000)), "\u{1f600}".repeat(500)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.playlist.push(playlist::Entry { path: "/films/film.mkv".into(), title });
+            app.playlist.set_current(Some(index));
+            assert_eq!(app.window_title(), wanted);
+        }
+    }
+
+    #[test]
+    fn full_screen_follows_the_window() {
+        let mut app = App::new(Options::default());
+        // The key asks for it, and the window follows a little later.
+        (app.fullscreen, app.applied_fullscreen) = (true, true);
+        app.follow_fullscreen(false);
+        assert!(app.fullscreen, "not there yet");
+        app.follow_fullscreen(true);
+        assert!(app.fullscreen);
+        // The system ends it.
+        app.follow_fullscreen(false);
+        assert_eq!((app.fullscreen, app.applied_fullscreen), (false, false));
+        // The system starts it.
+        app.follow_fullscreen(true);
+        assert_eq!((app.fullscreen, app.applied_fullscreen), (true, true));
     }
 
     #[test]

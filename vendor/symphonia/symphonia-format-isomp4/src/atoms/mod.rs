@@ -690,6 +690,14 @@ impl<R: ReadAtom> AtomIterator<R> {
         self.reader.byte_len()
     }
 
+    /// Take the length of the stream anew, as a file that is still being written grows.
+    pub(crate) fn update_len(&mut self)
+    where
+        R: MediaSource,
+    {
+        self.len = self.reader.byte_len();
+    }
+
     /// Read the header of the next atom.
     ///
     /// Once an atom header is read its body must be read with `read_atom`, discarded with

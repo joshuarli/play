@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn player_mac_window_resize(handle: *mut c_void, width: c_int, height: c_int);
     fn player_mac_window_fullscreen(handle: *mut c_void) -> c_int;
     fn player_mac_window_set_fullscreen(handle: *mut c_void, fullscreen: c_int);
+    fn player_mac_window_set_title(handle: *mut c_void, title: *const c_char);
     fn player_mac_show_pointer(shows: c_int);
     fn player_mac_keep_awake(awake: c_int);
     fn player_mac_window_next_input(
@@ -98,6 +99,13 @@ impl Bridge {
     fn set_fullscreen(&self, fullscreen: bool) {
         // SAFETY: the handle is live.
         unsafe { player_mac_window_set_fullscreen(self.handle, fullscreen as c_int) };
+    }
+}
+
+impl Bridge {
+    fn set_title(&self, title: &CStr) {
+        // SAFETY: the handle is live, and the title outlives the call.
+        unsafe { player_mac_window_set_title(self.handle, title.as_ptr()) };
     }
 }
 
@@ -252,6 +260,12 @@ impl MacWindow {
 
     pub fn fullscreen(&self) -> bool {
         self.bridge.fullscreen()
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        if let Ok(title) = CString::new(title) {
+            self.bridge.set_title(&title);
+        }
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {

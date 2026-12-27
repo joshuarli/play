@@ -50,7 +50,6 @@ pub enum SeekWhence {
 #[derive(Debug)]
 pub struct LocalFile {
     file: File,
-    length: u64,
     position: u64,
     writable: bool,
 }
@@ -58,7 +57,7 @@ pub struct LocalFile {
 impl LocalFile {
     pub fn open_read(path: &Path) -> Result<Self, LocalFileError> {
         let file = File::open(path).map_err(|error| LocalFileError::Open(error.to_string()))?;
-        Self::from_file(file, false)
+        Ok(Self::from_file(file, false))
     }
 
     pub fn open_write(path: &Path) -> Result<Self, LocalFileError> {
@@ -69,20 +68,11 @@ impl LocalFile {
             .truncate(true)
             .open(path)
             .map_err(|error| LocalFileError::Open(error.to_string()))?;
-        Self::from_file(file, true)
+        Ok(Self::from_file(file, true))
     }
 
-    fn from_file(file: File, writable: bool) -> Result<Self, LocalFileError> {
-        let length = file
-            .metadata()
-            .map_err(|error| LocalFileError::Metadata(error.to_string()))?
-            .len();
-        Ok(Self {
-            file,
-            length,
-            position: 0,
-            writable,
-        })
+    fn from_file(file: File, writable: bool) -> Self {
+        Self { file, position: 0, writable }
     }
 
     pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize, LocalFileError> {
@@ -103,9 +93,6 @@ impl LocalFile {
             .write(buffer)
             .map_err(|error| LocalFileError::Write(error.to_string()))?;
         self.position += written as u64;
-        if self.position > self.length {
-            self.length = self.position;
-        }
         Ok(written)
     }
 
@@ -128,20 +115,15 @@ impl LocalFile {
         Ok(position)
     }
 
-    pub fn length(&mut self) -> Result<u64, LocalFileError> {
-        self.length = self
-            .file
-            .metadata()
-            .map_err(|error| LocalFileError::Metadata(error.to_string()))?
-            .len();
-        Ok(self.length)
+    pub fn length(&self) -> Result<u64, LocalFileError> {
+        self.file.metadata().map(|metadata| metadata.len()).map_err(|error| LocalFileError::Metadata(error.to_string()))
     }
 
     pub fn position(&self) -> u64 {
         self.position
     }
 
-    pub fn is_eof(&mut self) -> Result<bool, LocalFileError> {
+    pub fn is_eof(&self) -> Result<bool, LocalFileError> {
         let length = self.length()?;
         Ok(self.position >= length)
     }
