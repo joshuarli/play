@@ -61,5 +61,7 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-format-isomp4`: a seek in a fragmented file looks by halves for the fragments around the time, by the times in `tfdt`. Before, it read all fragments up to the time. The fragments that are passed over aren't known then, so a seek back can forget the known ones and start anew. If the fragments don't say their times, or these aren't in order, all are read as before (2026-12-27).
 - `symphonia-format-isomp4`: the last fragment is read even if no `mdat` header follows it (2026-12-27).
 - `symphonia-format-mkv`: the title of the segment is a tag, and attached pictures are visuals, the one named `cover.*` as the front cover. The tags of all `Tags` elements are in one revision, not each in one that hides those before it. A file without the names of the programs that wrote it opens (2026-12-27).
+- `symphonia-format-isomp4`: a file without an `ftyp` atom opens, as old cameras and QuickTime wrote it. The probe still looks for `ftyp`, so such a file has to be given to `IsoMp4Reader` (2026-12-27).
+- `symphonia-common`: in an `ESDescriptor`, what follows the decoder configuration can be missing or have a wrong length. Nothing in it is used, and some programs leave it out (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

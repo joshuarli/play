@@ -164,7 +164,8 @@ class ES_Descriptor extends BaseDescriptor : bit(8) tag=ES_DescrTag {
 pub struct ESDescriptor {
     pub es_id: u16,
     pub dec_config: DecoderConfigDescriptor,
-    pub sl_config: SLConfigDescriptor,
+    /// Nothing in it is used. Some programs leave it out.
+    pub sl_config: Option<SLConfigDescriptor>,
 }
 
 impl ObjectDescriptor for ESDescriptor {
@@ -193,18 +194,14 @@ impl ObjectDescriptor for ESDescriptor {
         }
 
         let mut dec_config = None;
-        let mut sl_config = None;
 
         // Multiple descriptors follow, but only the decoder configuration descriptor is useful.
-        while scoped.bytes_available() > MIN_OBJECT_DESCRIPTOR_SIZE {
+        while dec_config.is_none() && scoped.bytes_available() > MIN_OBJECT_DESCRIPTOR_SIZE {
             let (tag, desc_len) = read_object_descriptor_header(&mut scoped)?;
 
             match tag {
                 ClassTag::DecoderConfigDescriptor => {
                     dec_config = Some(DecoderConfigDescriptor::read(&mut scoped, desc_len)?);
-                }
-                ClassTag::SlConfigDescriptor => {
-                    sl_config = Some(SLConfigDescriptor::read(&mut scoped, desc_len)?);
                 }
                 other => {
                     debug!("skipping {other:?} object in es descriptor");
@@ -213,19 +210,19 @@ impl ObjectDescriptor for ESDescriptor {
             }
         }
 
-        // Consume remaining bytes.
-        scoped.ignore()?;
+        // What follows isn't needed, and some programs state a wrong length for it.
+        let sl_config = match read_object_descriptor_header(&mut scoped) {
+            Ok((ClassTag::SlConfigDescriptor, len)) => SLConfigDescriptor::read(&mut scoped, len).ok(),
+            _ => None,
+        };
+
+        // Consume remaining bytes. The length of the whole can be wrong too.
+        let _ = scoped.ignore();
 
         // Decoder configuration descriptor is mandatory.
         let Some(dec_config) = dec_config
         else {
             return decode_error("common (mp4): missing decoder config descriptor");
-        };
-
-        // SL descriptor is mandatory.
-        let Some(sl_config) = sl_config
-        else {
-            return decode_error("common (mp4): missing sl config descriptor");
         };
 
         Ok(ESDescriptor { es_id, dec_config, sl_config })

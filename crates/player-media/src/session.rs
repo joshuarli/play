@@ -445,11 +445,20 @@ fn pilot_track_supported(params: &Option<symphonia::core::codecs::CodecParameter
     )
 }
 
-fn is_avi(path: &std::path::Path) -> bool {
+fn head(path: &std::path::Path) -> Option<[u8; 12]> {
     use std::io::Read;
     let mut head = [0u8; 12];
-    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).is_ok()
-        && &head[..4] == b"RIFF" && &head[8..] == b"AVI "
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).ok().map(|()| head)
+}
+
+fn is_avi(path: &std::path::Path) -> bool {
+    head(path).is_some_and(|head| &head[..4] == b"RIFF" && &head[8..] == b"AVI ")
+}
+
+/// Films of older cameras, and those that QuickTime wrote before 2005, often don't start with the `ftyp` atom that the
+/// probe looks for.
+fn is_old_quicktime(path: &std::path::Path) -> bool {
+    head(path).is_some_and(|head| matches!(&head[4..8], b"moov" | b"mdat" | b"wide" | b"skip" | b"free" | b"pnot"))
 }
 
 /// The probe looks for a stream in the first megabyte, and the pictures of an AVI often hold what looks like the start
@@ -464,10 +473,13 @@ fn symphonia_pilot_open(path: &std::path::Path) -> Option<Box<dyn symphonia::cor
     }
     let source = LocalSource::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
-    let hint = Hint::new();
-    let reader = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .ok()?;
+    let reader: Box<dyn symphonia::core::formats::FormatReader> = if is_old_quicktime(path) {
+        Box::new(symphonia::default::formats::IsoMp4Reader::try_new(mss, FormatOptions::default()).ok()?)
+    } else {
+        symphonia::default::get_probe()
+            .probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default())
+            .ok()?
+    };
     if !matches!(reader.format_info().short_name, "wave" | "flac" | "mp1" | "mp2" | "mp3" | "ogg" | "isomp4" | "matroska") {
         return None;
     }
@@ -3549,6 +3561,59 @@ mod tests {
         assert!(entry.ends_with("cannot read track 1 (lpcm)"), "{entry}");
         // The flags in this file are unusual, but its frames are sound.
         assert_eq!(read_all("odd-sample-flags.mp4").expect("reads to the end"), 3);
+    }
+
+    /// Makes the offsets of a file right after `shift` more bytes in front of its data.
+    fn shift_offsets(bytes: &mut [u8], shift: i32) {
+        let tables = (0..bytes.len() - 4).filter(|&at| &bytes[at..at + 4] == b"stco").collect::<Vec<_>>();
+        for table in tables {
+            let read = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+            for at in (0..read(bytes, table + 8) as usize).map(|index| table + 12 + 4 * index) {
+                let offset = read(bytes, at).wrapping_add_signed(shift);
+                bytes[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn a_film_of_an_old_camera_opens() {
+        let packets = |bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("play-old-camera-{}.mov", std::process::id()));
+            std::fs::write(&path, bytes).expect("writes");
+            let session = MediaSession::open(&path);
+            std::fs::remove_file(&path).expect("cleans up");
+            let mut session = session.expect("opens");
+            assert!(session.metadata().is_empty());
+            read_all(&mut session)
+        };
+        let whole = std::fs::read(small("jpeg.mov")).expect("fixture reads");
+        let expected = read_all(&mut open_small("jpeg.mov"));
+        assert!(!expected.is_empty());
+        let first = u32::from_be_bytes(whole[..4].try_into().expect("four bytes")) as usize;
+        assert_eq!(&whole[4..8], b"ftyp");
+        for start in [&b""[..], b"\0\0\0\x08wide", b"\0\0\0\x0cskip1234"] {
+            let mut bytes = [start, &whole[first..]].concat();
+            shift_offsets(&mut bytes, start.len() as i32 - first as i32);
+            // Without this, the tags of FFmpeg are in the way.
+            let user_data = bytes.windows(4).position(|word| word == b"udta").map(|at| at..at + 4);
+            user_data.into_iter().for_each(|at| bytes[at].copy_from_slice(b"free"));
+            assert_eq!(packets(&bytes), expected);
+        }
+    }
+
+    /// Only the first part of the settings of the sound is needed. What follows can be missing or have a wrong length.
+    #[test]
+    fn sound_whose_settings_are_not_whole_plays() {
+        let whole = std::fs::read(small("song.m4a")).expect("fixture reads");
+        let (_, _, expected) = tags_of("whole.m4a", &whole);
+        let settings = whole.windows(4).position(|word| word == b"esds").expect("has settings") + 8;
+        let tail = settings + whole[settings..].windows(4).position(|word| word == b"\x06\x80\x80\x80").expect("has the last part");
+        assert_eq!((whole[settings], &whole[settings + 1..settings + 4]), (3, &b"\x80\x80\x80"[..]));
+        for changes in [&[(tail, 0x0e), (tail + 4, 0)][..], &[(tail + 4, 0x10)], &[(tail + 5, 9)], &[(settings + 4, 0x7f)]] {
+            let mut bytes = whole.clone();
+            changes.iter().for_each(|&(at, value)| bytes[at] = value);
+            assert_eq!(tags_of("settings.m4a", &bytes).2, expected, "{changes:?}");
+        }
     }
 
     #[test]

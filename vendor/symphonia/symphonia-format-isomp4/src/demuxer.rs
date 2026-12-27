@@ -355,7 +355,7 @@ impl<'s> IsoMp4Reader<'s> {
             // Top-level atoms.
             match header.atom_type() {
                 AtomType::FileType => {
-                    ftyp = Some(it.read_atom::<FtypAtom>()?);
+                    ftyp = it.read_atom::<FtypAtom>().ok();
                 }
                 AtomType::Movie => {
                     moov = Some(it.read_atom::<MoovAtom>()?);
@@ -387,13 +387,13 @@ impl<'s> IsoMp4Reader<'s> {
                 }
                 AtomType::MediaData | AtomType::MovieFragment => {
                     // The mdat atom contains the codec bitstream data. For fragmented streams, a
-                    // moof + mdat pair is required. If the ftyp and moov atoms have been read, then
+                    // moof + mdat pair is required. If the moov atom has been read, then
                     // the top-level atom scan can exit here and begin playback immediately as an
                     // optimization. If not, then the scan must continue.
                     //
                     // The scan must also exit if the source is unseekable because in that case
                     // the format reader cannot skip past these atoms without dropping packets.
-                    let is_playable = moov.is_some() && ftyp.is_some();
+                    let is_playable = moov.is_some();
 
                     if is_playable || !is_seekable {
                         if !is_playable {
@@ -404,15 +404,15 @@ impl<'s> IsoMp4Reader<'s> {
                 }
                 AtomType::Meta => {
                     // Read the metadata atom and append it to the log.
-                    let mut meta = it.read_atom::<MetaAtom>()?;
+                    let meta = it.read_atom::<MetaAtom>();
 
-                    if let Some(rev) = meta.take_metadata() {
+                    if let Some(rev) = meta.ok().and_then(|mut meta| meta.take_metadata()) {
                         metadata.push(rev);
                     }
                 }
                 // It goes on to the end of the file. Zeros after the last atom look like that, and there can be
                 // gigabytes of them.
-                _ if header.size().is_none() && moov.is_some() && ftyp.is_some() => {
+                _ if header.size().is_none() && moov.is_some() => {
                     it.skip_atom()?;
                     break;
                 }
@@ -422,10 +422,6 @@ impl<'s> IsoMp4Reader<'s> {
                     info!("skipping top-level atom: {:?}.", header.atom_type());
                 }
             }
-        }
-
-        if ftyp.is_none() {
-            return unsupported_error("isomp4: missing ftyp atom");
         }
 
         if moov.is_none() {
@@ -501,9 +497,8 @@ impl<'s> IsoMp4Reader<'s> {
 
         // FFmpeg-compatible container keys (libavformat mov.c): the
         // brand fields of the ftyp atom surface as metadata so consumers
-        // can identify the file type family without re-parsing.
-        let ftyp = ftyp.expect("ftyp is checked for None above");
-        let brand_tags = {
+        // can identify the file type family without re-parsing. Old QuickTime files don't have it.
+        let brand_tags = ftyp.map_or_else(Vec::new, |ftyp| {
             let minor = u32::from_be_bytes(ftyp.minor);
             let fourcc = |brand: &symphonia_core::common::FourCc| {
                 String::from_utf8_lossy(&brand.get()).into_owned()
@@ -514,7 +509,7 @@ impl<'s> IsoMp4Reader<'s> {
                 Tag::new_from_parts("minor_version", minor.to_string(), None),
                 Tag::new_from_parts("compatible_brands", compatible, None),
             ]
-        };
+        });
         let mut gapless = None;
         if let Some(mut rev) = moov.take_metadata() {
             gapless = itunes_gapless(&rev);
