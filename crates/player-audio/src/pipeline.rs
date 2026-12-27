@@ -263,6 +263,66 @@ mod tests {
     }
 
     #[test]
+    fn sound_of_old_cameras_and_phones_is_heard() {
+        for (file, codec, rate) in [
+            ("old-mulaw.wav", "pcm_mulaw", 8000),
+            ("old-mulaw.mov", "pcm_mulaw", 8000),
+            ("old-mulaw.mkv", "pcm_mulaw", 8000),
+            ("old-alaw.avi", "pcm_alaw", 8000),
+            ("old-ima.avi", "adpcm_ima_wav", 11025),
+            ("old-ima.wav", "adpcm_ima_wav", 11025),
+            ("old-ms.avi", "adpcm_ms", 11025),
+            ("old-ms.wav", "adpcm_ms", 11025),
+            ("old-mp2.avi", "mp2", 48000),
+            // An MP4 has the same name for MP2 and MP3.
+            ("old-mp2.mp4", "mp3", 48000),
+        ] {
+            let path = format!("{}/../player-media/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
+            let session = MediaSession::open(&path).unwrap_or_else(|err| panic!("{file}: {err}"));
+            assert_eq!(session.streams()[0].codec_name, codec, "{file}");
+            check_tone(file, &path, rate);
+        }
+    }
+
+    /// The file has 0.3 s of 440 Hz at half of full scale.
+    fn check_tone(name: &str, path: &str, rate: u32) {
+        let mut pipeline = open(path, rate);
+        let channels = pipeline.target_layout().channels();
+        let pcm = pipeline.drain_all().unwrap_or_else(|err| panic!("{name}: {err}"));
+        for channel in 0..channels {
+            let sound: Vec<f32> = pcm.iter().skip(channel).step_by(channels).copied().collect();
+            let length = sound.len() as f32 / rate as f32;
+            assert!((0.28..0.34).contains(&length), "{name}: {length} s");
+            let part = &sound[rate as usize / 20..rate as usize / 4];
+            let rises = part.windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count();
+            assert!((87..=89).contains(&rises) && (rms(part) - 0.354).abs() < 0.02, "{name}: {rises} waves, {}", rms(part));
+        }
+    }
+
+    #[test]
+    fn old_quicktime_files_count_a_frame_as_one_byte() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../player-media/tests/fixtures/old-mulaw.mov");
+        let mut stereo = std::fs::read(path).expect("reads");
+        // The sample size, after the version. A frame of two channels, or of 16 bits, has two bytes.
+        let at = stereo.windows(4).position(|name| name == b"stsz").expect("has sizes") + 8;
+        assert_eq!(stereo[at..at + 4], [0, 0, 0, 1]);
+        let entry = stereo.windows(4).position(|name| name == b"ulaw").expect("has a format");
+        // The same bytes as 1200 frames of two channels.
+        stereo[entry + 4 + 16 + 1] = 2;
+        stereo[at + 4..at + 8].copy_from_slice(&1200u32.to_be_bytes());
+        let copy = std::env::temp_dir().join(format!("one-byte-{}.mov", std::process::id()));
+        std::fs::write(&copy, stereo).expect("copy writes");
+        let copy_path = copy.to_str().expect("a UTF-8 path");
+        let mut pipeline = open(copy_path, 8000);
+        let got = pipeline.drain_all().expect("drains");
+        std::fs::remove_file(&copy).expect("copy removes");
+        let whole = open(path, 8000).drain_all().expect("drains");
+        assert!(got.len() >= 2000, "{} samples", got.len());
+        let mono: Vec<f32> = whole.iter().step_by(whole.len() / 2400).copied().collect();
+        assert!(got.iter().zip(&mono).all(|(got, whole)| (got - whole).abs() < 1e-6));
+    }
+
+    #[test]
     fn channels_without_a_speaker_list_go_to_their_usual_side() {
         // Which side each channel is on: left, right, both or neither.
         for sides in ["LRLR", "LRBLR", "LRB-LR", "LRB-BLR", "LRB-LRLR"] {

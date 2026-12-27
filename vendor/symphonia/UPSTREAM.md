@@ -44,5 +44,9 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-format-riff`: WAV files that can be longer than 4 GB open. They start with `RF64` or `BW64`, and a `ds64` chunk has their lengths (2026-12-27).
 - `symphonia-codec-vorbis`: more than two channels. Pairs of channels are undone from the last to the first, as section 4.3.5 of the specification says; 5.1 has channels in more than one pair. The second channel of a pair that doesn't start at the first channel is no longer looked up at the wrong place, and the classes of one channel's last partitions no longer overwrite those of the next channel. Before, channels were missing or heard in each other (2026-12-27).
 - `symphonia-bundle-flac`: stereo with 32 bits per sample, in which one channel is given as a difference with 33 bits. The decoder read those as 32 bits or less, which gave noise (2026-12-27).
+- `symphonia-format-isomp4`: µ-law and A-law sound has its codec. PCM sound whose sample size is stated as one byte, as old QuickTime files do, has the size of a frame (2026-12-27).
+- `symphonia-format-mkv`: an `A_MS/ACM` track with PCM, µ-law, A-law, MP2 or MP3 has its codec, from the wave format in its private data (2026-12-27).
+- `symphonia-bundle-mp3`: a frame is decoded as the layer that it states. MP4 has one name for MP2 and MP3 (2026-12-27).
+- `symphonia-codec-adpcm`: the step of a damaged Microsoft ADPCM block stays below what overflows, as in FFmpeg (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

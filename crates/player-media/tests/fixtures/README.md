@@ -207,6 +207,22 @@ ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):s=16000:d=2.1
 python3 crates/player-media/tests/fixtures/even-chunks.py film.avi sound.mp3 mp3-in-even-chunks.avi
 ```
 
+The `old-*` files have 440 Hz at half of full scale, in the formats of old cameras, phones and recorders:
+
+```sh
+old() { ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):s=$1:d=0.3" -flags:a +bitexact -map_metadata -1 "${@:2}"; }
+old 8000 -c:a pcm_mulaw old-mulaw.wav
+old 8000 -c:a pcm_mulaw old-mulaw.mov
+old 8000 -c:a pcm_mulaw old-mulaw.mkv
+old 8000 -c:a pcm_alaw old-alaw.avi
+old 11025 -c:a adpcm_ima_wav -block_size 256 old-ima.avi
+old 11025 -af 'pan=stereo|c0=c0|c1=c0' -c:a adpcm_ima_wav -block_size 256 old-ima.wav
+old 11025 -af 'pan=stereo|c0=c0|c1=c0' -c:a adpcm_ms -block_size 256 old-ms.avi
+old 11025 -c:a adpcm_ms -block_size 256 old-ms.wav
+old 48000 -c:a mp2 -b:a 32k old-mp2.avi
+old 48000 -c:a mp2 -b:a 32k old-mp2.mp4
+```
+
 The `picture-*` files have pixels of 4:3, and most state colours. `picture-mpeg4.mkv` is turned by 90 degrees too. The encoder of `picture-mpeg4.*` leaves the colours to the container:
 
 ```sh

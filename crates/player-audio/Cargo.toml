@@ -12,8 +12,11 @@ player-core = { path = "../player-core" }
 player-media = { path = "../player-media" }
 symphonia = { path = "../../vendor/symphonia/symphonia", default-features = false, features = [
     "aac",
+    "adpcm",
     "alac",
     "flac",
+    "mp1",
+    "mp2",
     "mp3",
     "opus",
     "pcm",

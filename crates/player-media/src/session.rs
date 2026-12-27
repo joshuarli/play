@@ -99,6 +99,8 @@ pub struct StreamInfo {
     pub format: i32,
     pub bit_rate: i64,
     pub bits_per_coded_sample: i32,
+    /// How many frames of ADPCM sound a block has, or 0.
+    pub frames_per_block: u32,
     pub sample_rate: i32,
     pub channels: i32,
     pub time_base: (i32, i32),
@@ -139,6 +141,7 @@ impl Default for StreamInfo {
             format: 0,
             bit_rate: 0,
             bits_per_coded_sample: 0,
+            frames_per_block: 0,
             sample_rate: 0,
             channels: 0,
             time_base: (0, 0),
@@ -388,6 +391,10 @@ fn audio_codec_name(codec: symphonia::core::codecs::audio::AudioCodecId) -> Stri
         CODEC_ID_PCM_F32BE => "pcm_f32be",
         CODEC_ID_PCM_F64LE => "pcm_f64le",
         CODEC_ID_PCM_F64BE => "pcm_f64be",
+        CODEC_ID_PCM_ALAW => "pcm_alaw",
+        CODEC_ID_PCM_MULAW => "pcm_mulaw",
+        CODEC_ID_ADPCM_MS => "adpcm_ms",
+        CODEC_ID_ADPCM_IMA_WAV => "adpcm_ima_wav",
         CODEC_ID_FLAC => "flac",
         CODEC_ID_ALAC => "alac",
         CODEC_ID_MP1 => "mp1",
@@ -567,6 +574,7 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
                     channels: params.channels.as_ref().map_or(0, |channels| i32::try_from(channels.count()).unwrap_or(0)),
                     channel_mask,
                     channel_order,
+                    frames_per_block: params.frames_per_block.map_or(0, |frames| u32::try_from(frames).unwrap_or(0)),
                     extradata: params.extra_data.as_ref().map_or_else(Vec::new, |data| data.to_vec()),
                     ..base
                 });
@@ -745,6 +753,7 @@ impl oxideav_core::CodecResolver for AviCodecResolver {
                 0x0006 => id("pcm_alaw"),
                 0x0007 => id("pcm_mulaw"),
                 0x0002 => id("adpcm_ms"),
+                0x0011 => id("adpcm_ima_wav"),
                 0x0050 => id("mp2"),
                 0x0055 => id("mp3"),
                 0x00ff | 0x1610 => id("aac"),
@@ -792,6 +801,7 @@ fn avi_codec_name(codec_id: &str) -> Option<&'static str> {
         "pcm_alaw" => Some("pcm_alaw"),
         "pcm_mulaw" => Some("pcm_mulaw"),
         "adpcm_ms" => Some("adpcm_ms"),
+        "adpcm_ima_wav" => Some("adpcm_ima_wav"),
         "mp2" => Some("mp2"),
         "mp3" => Some("mp3"),
         "aac" => Some("aac"),
@@ -843,6 +853,20 @@ fn avi_channel_mask(params: &oxideav_core::CodecParameters) -> u64 {
     }
 }
 
+/// The first samples of a block of ADPCM sound are in its header, and the others have 4 bits.
+fn avi_frames_per_block(demuxer: &oxideav_avi::demuxer::AviDemuxer, stream: &oxideav_core::StreamInfo) -> u32 {
+    let (header_bytes, header_frames) = match stream.params.codec_id.as_str() {
+        "adpcm_ms" => (7, 2),
+        "adpcm_ima_wav" => (4, 1),
+        _ => return 0,
+    };
+    let bytes = demuxer.stream_block_align(stream.index).map_or(0, u32::from);
+    let channels = stream.params.channels.map_or(0, u32::from);
+    bytes.checked_sub(header_bytes * channels)
+        .and_then(|bytes| (2 * bytes).checked_div(channels))
+        .map_or(0, |frames| frames + header_frames)
+}
+
 fn avi_pilot_open(path: &std::path::Path) -> Option<oxideav_avi::demuxer::AviDemuxer> {
     use oxideav_core::Demuxer as _;
     if !is_avi(path) {
@@ -886,6 +910,7 @@ fn avi_pilot_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer) -> Vec<StreamIn
                 sample_rate: params.sample_rate.map_or(0, |rate| i32::try_from(rate).unwrap_or(0)),
                 channels: params.channels.map_or(0, i32::from),
                 channel_mask: avi_channel_mask(params),
+                frames_per_block: avi_frames_per_block(demuxer, stream),
                 extradata: params.extradata.clone(),
                 ..base
             }),
@@ -1309,6 +1334,7 @@ impl MediaSession {
                 format: params.format,
                 bit_rate: params.bit_rate,
                 bits_per_coded_sample: params.bits_per_coded_sample,
+                frames_per_block: 0,
                 sample_rate: params.sample_rate,
                 sample_aspect_ratio: (params.sample_aspect_ratio.num, params.sample_aspect_ratio.den),
                 framerate: (params.framerate.num, params.framerate.den),

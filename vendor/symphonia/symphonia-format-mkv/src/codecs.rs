@@ -274,6 +274,27 @@ fn flac_extra_data_from_codec_private(codec_private: &[u8]) -> Result<Box<[u8]>>
     }
 }
 
+/// Gets the codec from the format that a WAV or AVI file has. Codecs with settings of their own are left out.
+fn acm_codec_id(wave_format: &[u8]) -> Option<AudioCodecId> {
+    let field = |at: usize| {
+        wave_format.get(at..at + 2).map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+    };
+
+    Some(match (field(0)?, field(14)) {
+        (0x0001, Some(8)) => CODEC_ID_PCM_U8,
+        (0x0001, Some(16)) => CODEC_ID_PCM_S16LE,
+        (0x0001, Some(24)) => CODEC_ID_PCM_S24LE,
+        (0x0001, Some(32)) => CODEC_ID_PCM_S32LE,
+        (0x0003, Some(32)) => CODEC_ID_PCM_F32LE,
+        (0x0003, Some(64)) => CODEC_ID_PCM_F64LE,
+        (0x0006, _) => CODEC_ID_PCM_ALAW,
+        (0x0007, _) => CODEC_ID_PCM_MULAW,
+        (0x0050, _) => CODEC_ID_MP2,
+        (0x0055, _) => CODEC_ID_MP3,
+        _ => return None,
+    })
+}
+
 fn get_codec_id(track: &TrackElement) -> Option<CodecId> {
     let bit_depth = track.audio.as_ref().and_then(|a| a.bit_depth);
 
@@ -324,7 +345,7 @@ fn get_codec_id(track: &TrackElement) -> Option<CodecId> {
             64 => CodecId::Audio(CODEC_ID_PCM_F64LE),
             _ => return None,
         },
-        // A_MS/ACM
+        "A_MS/ACM" => CodecId::Audio(acm_codec_id(track.codec_private.as_deref()?)?),
         // A_QUICKTIME
         // A_QUICKTIME/QDMC
         // A_QUICKTIME/QDM2

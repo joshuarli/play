@@ -1,9 +1,9 @@
 use player_media::{StreamInfo, StreamKind};
 use symphonia::core::audio::{Channels, GenericAudioBufferRef, Position};
 use symphonia::core::codecs::audio::well_known::{
-    CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS,
-    CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE,
-    CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S24LE,
+    CODEC_ID_AAC, CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_MS, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_OPUS,
+    CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE,
+    CODEC_ID_PCM_MULAW, CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S24LE,
     CODEC_ID_PCM_S32BE, CODEC_ID_PCM_S32LE, CODEC_ID_PCM_S8, CODEC_ID_PCM_U8,
     CODEC_ID_VORBIS,
 };
@@ -38,6 +38,8 @@ pub struct DecoderSession {
 
 enum PacketCodec {
     Symphonia(Box<dyn AudioDecoder>),
+    /// ADPCM sound. Each block is decoded by itself.
+    Blocks { decoder: Box<dyn AudioDecoder>, bytes: usize, frames: u32 },
     HighEfficiency {
         decoder: Box<rusty_aac::AacDecoder>,
         configuration: Option<Box<rusty_aac::config::StreamConfig>>,
@@ -65,7 +67,13 @@ fn codec_id_for_name(name: &str) -> Option<AudioCodecId> {
         "aac" => Some(CODEC_ID_AAC),
         "alac" => Some(CODEC_ID_ALAC),
         "flac" => Some(CODEC_ID_FLAC),
+        "mp1" => Some(CODEC_ID_MP1),
+        "mp2" => Some(CODEC_ID_MP2),
         "mp3" => Some(CODEC_ID_MP3),
+        "adpcm_ms" => Some(CODEC_ID_ADPCM_MS),
+        "adpcm_ima_wav" => Some(CODEC_ID_ADPCM_IMA_WAV),
+        "pcm_alaw" => Some(CODEC_ID_PCM_ALAW),
+        "pcm_mulaw" => Some(CODEC_ID_PCM_MULAW),
         "opus" => Some(CODEC_ID_OPUS),
         "vorbis" => Some(CODEC_ID_VORBIS),
         "pcm_s8" => Some(CODEC_ID_PCM_S8),
@@ -82,6 +90,18 @@ fn codec_id_for_name(name: &str) -> Option<AudioCodecId> {
         "pcm_f64be" => Some(CODEC_ID_PCM_F64BE),
         _ => None,
     }
+}
+
+/// How many bytes a block of ADPCM sound has. The first samples are in its header, and the others have 4 bits.
+fn block_bytes(codec: AudioCodecId, stream: &StreamInfo) -> Option<usize> {
+    let (header_bytes, header_frames) = match codec {
+        CODEC_ID_ADPCM_MS => (7, 2),
+        CODEC_ID_ADPCM_IMA_WAV => (4, 1),
+        _ => return None,
+    };
+    let frames = stream.frames_per_block.saturating_sub(header_frames) as usize;
+    let channels = usize::try_from(stream.channels).unwrap_or(0);
+    Some(header_bytes * channels + frames * channels / 2)
 }
 
 impl PacketCodec {
@@ -120,15 +140,24 @@ impl PacketCodec {
                 channels: params.channels.clone().ok_or("HE-AAC stream has no channel layout")?,
             }
         } else {
-            PacketCodec::Symphonia(symphonia::default::get_codecs()
+            let blocks = block_bytes(codec, stream);
+            if blocks.is_some() {
+                params.with_frames_per_block(stream.frames_per_block.into());
+                params.with_max_frames_per_packet(stream.frames_per_block.into());
+            }
+            let decoder = symphonia::default::get_codecs()
                 .make_audio_decoder(&params, &AudioDecoderOptions::default())
-                .map_err(|err| err.to_string())?)
+                .map_err(|err| err.to_string())?;
+            match blocks {
+                Some(bytes) => PacketCodec::Blocks { decoder, bytes, frames: stream.frames_per_block },
+                None => PacketCodec::Symphonia(decoder),
+            }
         })
     }
 
     fn reset(&mut self) {
         match self {
-            PacketCodec::Symphonia(decoder) => decoder.reset(),
+            PacketCodec::Symphonia(decoder) | PacketCodec::Blocks { decoder, .. } => decoder.reset(),
             PacketCodec::HighEfficiency { decoder, configuration, .. } => {
                 **decoder = open_he_aac(configuration.as_deref());
             }
@@ -198,6 +227,21 @@ impl DecoderSession {
                     frames: audio.frames(),
                     pcm: audio.samples,
                 }
+            }
+            PacketCodec::Blocks { decoder, bytes, frames } => {
+                let mut all: Option<DecodedAudio> = None;
+                for block in packet.data.chunks_exact(*bytes) {
+                    let block = Packet::new(1, Timestamp::from(0), Duration::from(u64::from(*frames)), block);
+                    let part = interleaved(&decoder.decode(&block).map_err(|err| err.to_string())?);
+                    match &mut all {
+                        None => all = Some(part),
+                        Some(all) => {
+                            all.frames += part.frames;
+                            all.pcm.extend(part.pcm);
+                        }
+                    }
+                }
+                all.ok_or("the packet is shorter than a block")?
             }
             PacketCodec::Symphonia(decoder) => {
                 let packet = Packet::new(

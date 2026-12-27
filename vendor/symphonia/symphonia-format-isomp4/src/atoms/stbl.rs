@@ -10,6 +10,8 @@ use crate::atoms::{
     StscAtom, StsdAtom, StssAtom, StszAtom, SttsAtom, decode_error,
 };
 
+use crate::atoms::stsz::SampleSize;
+
 use log::warn;
 
 /// Sample table atom.
@@ -84,10 +86,17 @@ impl Atom for StblAtom {
         else {
             return decode_error("isomp4 (stbl): missing stsc atom");
         };
-        let Some(stsz) = stsz
+        let Some(mut stsz) = stsz
         else {
             return decode_error("isomp4 (stbl): missing stsz atom");
         };
+
+        // Old QuickTime files count each frame of PCM sound as one byte.
+        if let SampleSize::Constant(size) = &mut stsz.sample_sizes
+            && let Some(frame_len) = stsd.audio_frame_len()
+        {
+            *size = frame_len.max(*size);
+        }
 
         Ok(StblAtom { stsd, stts, ctts, stss, stsc, stsz, stco, co64 })
     }
