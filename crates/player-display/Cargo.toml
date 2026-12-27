@@ -18,7 +18,7 @@ required-features = ["present-gate"]
 player-core = { path = "../player-core" }
 player-output = { path = "../player-output" }
 wayland-client = { version = "=0.31.15", features = ["system"] }
-wayland-protocols = { version = "=0.32.13", features = ["client"] }
+wayland-protocols = { version = "=0.32.13", features = ["client", "unstable"] }
 
 [target."cfg(target_os = \"macos\")".dependencies]
 player-output = { path = "../player-output" }

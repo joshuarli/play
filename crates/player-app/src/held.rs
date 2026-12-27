@@ -1,4 +1,4 @@
-//! What a held key and a turned wheel ask for, from the events of a window.
+//! What a held key, a turned wheel and a pointer at rest ask for, from the events of a window.
 
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,37 @@ impl Wheel {
     }
 }
 
+/// How long the pointer stays over a film after it has moved.
+const POINTER_REST: Duration = Duration::from_secs(1);
+
+/// Tells when to hide the pointer, and when to show it again.
+#[derive(Default)]
+pub struct PointerRest {
+    /// When it last did something in the window. None if it is outside.
+    active: Option<Instant>,
+    is_hidden: bool,
+}
+
+impl PointerRest {
+    /// Returns whether to show it.
+    pub fn act(&mut self, now: Instant) -> bool {
+        self.active = Some(now);
+        std::mem::take(&mut self.is_hidden)
+    }
+
+    pub fn leave(&mut self) -> bool {
+        self.active = None;
+        std::mem::take(&mut self.is_hidden)
+    }
+
+    /// Returns whether to hide it.
+    pub fn is_due(&mut self, now: Instant) -> bool {
+        let is_due = !self.is_hidden && self.active.is_some_and(|active| now.duration_since(active) >= POINTER_REST);
+        self.is_hidden |= is_due;
+        is_due
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +139,22 @@ mod tests {
         keys.set(0, 400);
         keys.press("UP", at(8000));
         assert_eq!(count(&mut keys, 8000, 9000), 0);
+    }
+
+    #[test]
+    fn the_pointer_hides_at_rest_and_comes_back() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut pointer = PointerRest::default();
+        assert!(!pointer.is_due(at(5000)), "it is outside");
+        assert!(!pointer.act(at(5000)), "it shows already");
+        assert!(!pointer.is_due(at(5900)));
+        assert!(pointer.is_due(at(6000)));
+        assert!(!pointer.is_due(at(9000)), "it is hidden already");
+        assert!(pointer.act(at(9000)));
+        assert!(!pointer.is_due(at(9500)));
+        assert!(!pointer.leave());
+        assert!(!pointer.is_due(at(20000)));
     }
 
     #[test]

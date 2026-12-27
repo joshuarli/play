@@ -940,6 +940,13 @@ impl App {
             self.host_event(event)?;
         }
         self.tick()?;
+        let plays_film = self.backend.is_some()
+            && !self.paused
+            && !self.eof_reached
+            && self.probe.as_ref().is_some_and(properties::Probe::displays_video);
+        if let Some(window) = &mut self.window {
+            window.keep_awake(plays_film);
+        }
         let wanted = self.fullscreen;
         if wanted != self.applied_fullscreen
             && let Some(window) = self.window.as_mut()

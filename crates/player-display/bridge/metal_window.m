@@ -509,6 +509,26 @@ void player_mac_window_set_fullscreen(void *handle, int fullscreen) {
     });
 }
 
+void player_mac_show_pointer(int shows) {
+    player_mac_on_main(^{
+      [NSCursor setHiddenUntilMouseMoves:shows ? NO : YES];
+    });
+}
+
+void player_mac_keep_awake(int awake) {
+    player_mac_on_main(^{
+      static id<NSObject> activity;
+      if (awake && !activity) {
+          activity = [[NSProcessInfo processInfo]
+              beginActivityWithOptions:NSActivityIdleDisplaySleepDisabled | NSActivityIdleSystemSleepDisabled
+                                reason:@"A film is playing"];
+      } else if (!awake && activity) {
+          [[NSProcessInfo processInfo] endActivity:activity];
+          activity = nil;
+      }
+    });
+}
+
 int player_mac_window_next_input(void *handle, int *kind, int *key_code, int *flags,
                                  int *pressed, int *repeat, int *append, double *x, double *y,
                                  char *path, int path_cap) {

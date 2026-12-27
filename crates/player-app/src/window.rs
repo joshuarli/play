@@ -1,4 +1,4 @@
-use crate::held::Wheel;
+use crate::held::{PointerRest, Wheel};
 #[cfg(target_os = "linux")]
 use crate::held::KeyRepeat;
 #[cfg(target_os = "macos")]
@@ -28,6 +28,8 @@ pub struct HostWindow {
     #[cfg(target_os = "linux")]
     keys: KeyRepeat,
     wheel: Wheel,
+    pointer: PointerRest,
+    is_awake: bool,
     presented: u64,
 }
 
@@ -41,6 +43,8 @@ impl HostWindow {
                 window,
                 keys: KeyRepeat::default(),
                 wheel: Wheel::default(),
+                pointer: PointerRest::default(),
+                is_awake: false,
                 presented: 0,
             })
         }
@@ -50,6 +54,8 @@ impl HostWindow {
             Ok(HostWindow {
                 window,
                 wheel: Wheel::default(),
+                pointer: PointerRest::default(),
+                is_awake: false,
                 presented: 0,
             })
         }
@@ -84,7 +90,33 @@ impl HostWindow {
         self.window.poll()
     }
 
+    /// Keeps the screen on while a film plays.
+    pub fn keep_awake(&mut self, awake: bool) {
+        if std::mem::replace(&mut self.is_awake, awake) != awake {
+            self.window.keep_awake(awake);
+        }
+    }
+
     pub fn drain_input(&mut self) -> Result<Vec<HostEvent>, String> {
+        let events = self.read_input()?;
+        let now = std::time::Instant::now();
+        for event in &events {
+            let shows = match event {
+                HostEvent::PointerMotion { .. } | HostEvent::PointerButton { .. } | HostEvent::Wheel { .. } => self.pointer.act(now),
+                HostEvent::PointerLeave => self.pointer.leave(),
+                HostEvent::Key { .. } | HostEvent::OpenFiles { .. } => false,
+            };
+            if shows {
+                self.window.show_pointer(true);
+            }
+        }
+        if self.pointer.is_due(now) {
+            self.window.show_pointer(false);
+        }
+        Ok(events)
+    }
+
+    fn read_input(&mut self) -> Result<Vec<HostEvent>, String> {
         #[cfg(target_os = "linux")]
         {
             let now = std::time::Instant::now();
