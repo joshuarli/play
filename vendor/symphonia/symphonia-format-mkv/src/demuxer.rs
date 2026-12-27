@@ -454,15 +454,83 @@ impl<'s> MkvReader<'s> {
             reader.go_past_damaged_start(pos)?;
         }
 
-        // A recorder can't know the length when it writes the info element.
-        if let (true, true, Some(len)) = (is_seekable, info.duration.is_none(), total_len) {
+        let start = if is_seekable { reader.find_start()? } else { None };
+
+        // A recorder can't know the length when it writes the info element. If the media doesn't
+        // start at 0, the stated length can be the end or the time from there to the end.
+        if let (true, true, Some(len)) =
+            (is_seekable, info.duration.is_none() || start.is_some(), total_len)
+        {
             reader.find_length(len)?;
         }
 
         Ok(reader)
     }
 
-    /// Takes the length of each track from its last blocks, for a file of `total_len` bytes that
+    /// Finds where the media starts if that is more than a second after 0, as in a piece of a live
+    /// stream, and has all tracks say so.
+    fn find_start(&mut self) -> Result<Option<f64>> {
+        if self.current_cluster.is_none() {
+            return Ok(None);
+        }
+
+        let before = (self.current_cluster, self.damaged_at, self.damaged_start.take());
+        let state = self.iter.save_state();
+        let mut start: Option<f64> = None;
+        let mut first_cluster = None;
+        let mut num_errors = 0;
+
+        // The first cluster can start with the later one of two tracks. The time of the second
+        // cluster tells a late start from a damaged timestamp.
+        while num_errors < 4 {
+            match self.next_packet() {
+                Ok(Some(packet)) => {
+                    let Some(state) = self.track_states.get(&packet.track_id)
+                    else {
+                        break;
+                    };
+                    let time_base = state.track_time_base;
+                    let seconds = packet.pts.get() as f64 * f64::from(time_base.numer.get())
+                        / f64::from(time_base.denom.get());
+                    let cluster = self.current_cluster.map(|cluster| cluster.start);
+                    let is_later = *first_cluster.get_or_insert(cluster) != cluster;
+
+                    if is_later && start.is_some_and(|start| seconds < start - 1.0) {
+                        start = None;
+                        break;
+                    }
+
+                    start = Some(start.map_or(seconds, |start| start.min(seconds)));
+
+                    if is_later || seconds <= 1.0 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => num_errors += 1,
+            }
+        }
+
+        self.frames.clear();
+        self.iter.restore_state(state)?;
+        (self.current_cluster, self.damaged_at, self.damaged_start) = before;
+
+        let start = start.filter(|start| *start > 1.0);
+
+        if let Some(start) = start {
+            for track in self.tracks.iter_mut() {
+                if let Some(time_base) = track.time_base {
+                    let ts = start * f64::from(time_base.denom.get())
+                        / f64::from(time_base.numer.get());
+                    track.with_start_ts(Timestamp::new(ts.round() as i64));
+                }
+            }
+        }
+
+        Ok(start)
+    }
+
+    /// Takes the end of each track from its last blocks, for a file of `total_len` bytes that
     /// doesn't state it.
     fn find_length(&mut self, total_len: u64) -> Result<()> {
         if self.current_cluster.is_none() {

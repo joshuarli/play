@@ -208,5 +208,11 @@ fn scan_stream_end(
         }
     }
 
+    for (serial, state) in states.iter() {
+        if let Some(stream) = streams.get_mut(serial) {
+            stream.inspect_missing_end(state);
+        }
+    }
+
     upper_pos
 }
