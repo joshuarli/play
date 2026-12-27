@@ -362,6 +362,38 @@ mod tests {
         }
     }
 
+    /// An MP4 has the pre-skip and gain of Opus in big-endian, unlike every other container.
+    #[test]
+    fn opus_in_an_mp4_plays_from_its_start_at_its_gain() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opus.mp4");
+        let mut bytes = std::fs::read(file).expect("reads");
+        let atom = bytes.windows(4).position(|name| name == b"dOps").expect("the atom") + 4;
+        assert_eq!(bytes[atom + 2..atom + 4], 312u16.to_be_bytes());
+        // Half as loud, in dB with 8 bits after the point.
+        bytes[atom + 8..atom + 10].copy_from_slice(&(-1541i16).to_be_bytes());
+        let quiet = std::env::temp_dir().join(format!("opus-gain-{}.mp4", std::process::id()));
+        std::fs::write(&quiet, bytes).expect("writes");
+
+        let play = |path: &str| {
+            let mut session = MediaSession::open(path).expect("opens");
+            let mut decoder = DecoderSession::open(&audio_stream(&session)).expect("decoder opens");
+            let mut sound = Vec::new();
+            while let Ok(packet) = session.read_packet() {
+                sound.extend(decoder.decode(&packet).expect("decodes").pcm);
+            }
+            sound
+        };
+        let sound = play(file);
+        let quiet_sound = play(quiet.to_str().expect("a UTF-8 path"));
+        std::fs::remove_file(&quiet).expect("cleans up");
+
+        // 51 packets of 20 ms without the pre-skip.
+        assert_eq!(sound.len(), 51 * 960 - 312);
+        assert_eq!(quiet_sound.len(), sound.len());
+        let peak = |sound: &[f32]| sound.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!((peak(&quiet_sound) / peak(&sound) - 0.5).abs() < 0.001);
+    }
+
     #[test]
     fn aac_carries_extradata() {
         let session = MediaSession::open(&fixture("h264.mp4")).expect("fixture opens");

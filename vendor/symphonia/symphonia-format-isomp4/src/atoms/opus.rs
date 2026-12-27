@@ -63,6 +63,13 @@ impl Atom for OpusAtom {
             return unsupported_error("isomp4 (opus): unsupported opus version");
         }
 
+        // The atom has the pre-skip, the sample rate and the gain in big-endian, and the identification
+        // header has them in little-endian.
+        let fields = &mut extra_data[OPUS_EXTRADATA_VERSION_OFFSET + 2..];
+        fields[..2].reverse();
+        fields[2..6].reverse();
+        fields[6..8].reverse();
+
         Ok(OpusAtom { extra_data })
     }
 }
