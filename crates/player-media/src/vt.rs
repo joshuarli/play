@@ -158,6 +158,9 @@ unsafe extern "C" {
 const NO_ERROR: OSStatus = 0;
 const PIXEL_FORMAT_420V: u32 = u32::from_be_bytes(*b"420v");
 const PIXEL_FORMAT_X420: u32 = u32::from_be_bytes(*b"x420");
+/// The same with the full range of values. VideoToolbox converts the picture if the range isn't its own.
+const PIXEL_FORMAT_420F: u32 = u32::from_be_bytes(*b"420f");
+const PIXEL_FORMAT_XF20: u32 = u32::from_be_bytes(*b"xf20");
 const TIME_INVALID_FLAGS: u32 = 1 << 5;
 
 #[derive(Clone, Copy)]
@@ -370,6 +373,10 @@ pub(crate) fn reorder_depth(extradata: &[u8], hevc: bool) -> usize {
         .map_or(FALLBACK, |restriction| (restriction.max_num_reorder_frames as usize).min(FALLBACK))
 }
 
+fn is_full_range(codec_name: &str, extradata: &[u8]) -> bool {
+    crate::picture::stated(codec_name, extradata).range == Some(crate::video::AVCOL_RANGE_JPEG)
+}
+
 impl VtDecoder {
     pub(crate) fn new_hevc(extradata: &[u8], ten_bit: bool) -> Result<Self, String> {
         let (params, nal_len, _profile) =
@@ -393,7 +400,7 @@ impl VtDecoder {
         if status != NO_ERROR || format_description.is_null() {
             return Err(format!("CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: {status}"));
         }
-        Self::create_session(format_description, ten_bit)
+        Self::create_session(format_description, ten_bit, is_full_range("hevc", extradata))
     }
 
     pub(crate) fn new(extradata: &[u8], ten_bit: bool) -> Result<Self, String> {
@@ -417,10 +424,10 @@ impl VtDecoder {
         if status != NO_ERROR || format_description.is_null() {
             return Err(format!("CMVideoFormatDescriptionCreateFromH264ParameterSets failed: {status} sps={} pps={} nalhdr={nal_header_length}", sps.len(), pps.len()));
         }
-        Self::create_session(format_description, ten_bit)
+        Self::create_session(format_description, ten_bit, is_full_range("h264", extradata))
     }
 
-    fn create_session(format_description: CMFormatDescriptionRef, ten_bit: bool) -> Result<Self, String> {
+    fn create_session(format_description: CMFormatDescriptionRef, ten_bit: bool, is_full_range: bool) -> Result<Self, String> {
         let inner = Arc::new(VtInner {
             queue: Mutex::new(VecDeque::new()),
         });
@@ -428,7 +435,12 @@ impl VtDecoder {
             callback: Some(vt_output_callback),
             ref_con: Arc::as_ptr(&inner) as *mut c_void,
         };
-        let attributes = pixel_format_attributes(if ten_bit { PIXEL_FORMAT_X420 } else { PIXEL_FORMAT_420V });
+        let attributes = pixel_format_attributes(match (ten_bit, is_full_range) {
+            (false, false) => PIXEL_FORMAT_420V,
+            (true, false) => PIXEL_FORMAT_X420,
+            (false, true) => PIXEL_FORMAT_420F,
+            (true, true) => PIXEL_FORMAT_XF20,
+        });
         let mut session: VTDecompressionSessionRef = ptr::null();
         // SAFETY: format_description and attributes are valid for the call;
         // the callback record (and the refcon Arc it points into) outlives

@@ -29,7 +29,7 @@ use symphonia_core::errors::{Error, Result, decode_error};
 use symphonia_core::io::{BufReader, ReadBytes};
 
 use crate::lacing::read_xiph_sizes;
-use crate::segment::TrackElement;
+use crate::segment::{TrackElement, VideoElement};
 
 pub(crate) fn make_track_codec_params(track: TrackElement) -> Result<Option<CodecParameters>> {
     // Get the codec ID for the track.
@@ -98,6 +98,29 @@ fn make_audio_codec_params(
     Ok(Some(CodecParameters::Audio(codec_params)))
 }
 
+/// The shape of a pixel, from the size to show the picture at. A size that isn't stated is the coded one.
+fn pixel_aspect_ratio(video: &VideoElement) -> Option<(u32, u32)> {
+    if video.display_width.is_none() && video.display_height.is_none() {
+        return None;
+    }
+
+    let (width, height) = (video.pixel_width.get(), video.pixel_height.get());
+    let num = video.display_width.unwrap_or(width).checked_mul(height)?;
+    let den = video.display_height.unwrap_or(height).checked_mul(width)?;
+
+    let (mut gcd, mut rest) = (num, den);
+    while rest != 0 {
+        (gcd, rest) = (rest, gcd % rest);
+    }
+
+    // A size of 0 says nothing.
+    if num == 0 || den == 0 {
+        return None;
+    }
+
+    Some((u32::try_from(num / gcd).ok()?, u32::try_from(den / gcd).ok()?))
+}
+
 fn make_video_codec_params(
     id: VideoCodecId,
     profile: Option<CodecProfile>,
@@ -123,6 +146,9 @@ fn make_video_codec_params(
             u16::try_from(video.pixel_height.get())
                 .map_err(|_| Error::Unsupported("mkv: video height too large"))?,
         ),
+        sample_aspect_ratio: pixel_aspect_ratio(&video),
+        rotation: video.rotation,
+        color: video.color,
         ..Default::default()
     };
 

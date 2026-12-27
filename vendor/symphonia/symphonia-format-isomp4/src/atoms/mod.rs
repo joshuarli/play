@@ -24,6 +24,7 @@ pub(crate) mod av1c;
 pub(crate) mod avcc;
 pub(crate) mod chan;
 pub(crate) mod co64;
+pub(crate) mod colr;
 pub(crate) mod ctts;
 pub(crate) mod dac3;
 pub(crate) mod dec3;
@@ -75,6 +76,7 @@ pub use av1c::Av1CAtom;
 pub use avcc::AvcCAtom;
 pub use chan::{ChanAtom, ChnlAtom};
 pub use co64::Co64Atom;
+pub use colr::{ColrAtom, PaspAtom, VpcCAtom};
 #[allow(unused_imports)]
 pub use ctts::CttsAtom;
 pub use dac3::Dac3Atom;
@@ -155,6 +157,7 @@ pub enum AtomType {
     ChunkOffset,
     ChannelLayout,
     ChannelLayoutIso,
+    ColorInformation,
     ChunkOffset64,
     CleanAperture,
     CommentTag,
@@ -226,6 +229,7 @@ pub enum AtomType {
     OriginalArtistTag,
     OwnerTag,
     PixelAspectRatio,
+    VpConfiguration,
     PodcastCategoryTag,
     PodcastKeywordsTag,
     PodcastTag,
@@ -305,6 +309,7 @@ impl From<[u8; 4]> for AtomType {
             b"ec-3" => AtomType::AudioSampleEntryEc3,
             b"chan" => AtomType::ChannelLayout,
             b"chnl" => AtomType::ChannelLayoutIso,
+            b"colr" => AtomType::ColorInformation,
             b"clap" => AtomType::CleanAperture,
             b"co64" => AtomType::ChunkOffset64,
             b"ctts" => AtomType::CompositionTimeToSample,
@@ -354,6 +359,7 @@ impl From<[u8; 4]> for AtomType {
             b"name" => AtomType::MetaTagName,
             b"Opus" => AtomType::AudioSampleEntryOpus,
             b"pasp" => AtomType::PixelAspectRatio,
+            b"vpcC" => AtomType::VpConfiguration,
             b"pcmC" => AtomType::PcmConfig,
             b"raw " => AtomType::AudioSampleEntryU8,
             b"sbtt" => AtomType::SubtitleSampleEntryText,

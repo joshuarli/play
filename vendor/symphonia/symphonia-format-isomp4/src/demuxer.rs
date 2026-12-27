@@ -103,10 +103,13 @@ impl TrackState {
             if let CodecParameters::Video(video) = &mut codec_params {
                 let display_w = trak.tkhd.width >> 16;
                 let display_h = trak.tkhd.height >> 16;
-                if display_w > 0 && display_h > 0 {
+                // The sample entry says it exactly. A size that is the coded one says nothing, so
+                // the stream itself can still say it.
+                if display_w > 0 && display_h > 0 && video.sample_aspect_ratio.is_none() {
                     if let (Some(coded_w), Some(coded_h)) = (video.width, video.height)
                         && coded_w > 0
                         && coded_h > 0
+                        && (display_w, display_h) != (u32::from(coded_w), u32::from(coded_h))
                     {
                         let num = u64::from(display_w) * u64::from(coded_h);
                         let den = u64::from(display_h) * u64::from(coded_w);

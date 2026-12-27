@@ -57,7 +57,7 @@ impl PresentedFrame {
         let layout = layout_of(format)?;
         let width = frame.width().max(0) as u32;
         let height = frame.height().max(0) as u32;
-        let color = color_of(frame.color_space(), frame.color_range(), height as i32);
+        let color = color_of(frame.color_space(), frame.color_range(), (width, height));
         Ok(Self { frame, #[cfg(target_os = "macos")] surface, pts, id, layout, color, width, height, geometry })
     }
 
@@ -436,14 +436,15 @@ fn plane_dimensions(layout: PixelLayout, width: i32, height: i32) -> Vec<(i32, i
     }
 }
 
-fn color_of(space: i32, range: i32, height: i32) -> ColorSpec {
+/// A picture that doesn't say its colours has those of high definition from 1280 across or 577 down.
+fn color_of(space: i32, range: i32, (width, height): (u32, u32)) -> ColorSpec {
     let system = if space == AVCOL_SPC_BT709 {
         PL_COLOR_SYSTEM_BT_709
     } else if space == AVCOL_SPC_BT470BG || space == AVCOL_SPC_SMPTE170M {
         PL_COLOR_SYSTEM_BT_601
     } else if space == AVCOL_SPC_BT2020_NCL {
         PL_COLOR_SYSTEM_BT_2020_NC
-    } else if space != AVCOL_SPC_UNSPECIFIED || height > 576 {
+    } else if space != AVCOL_SPC_UNSPECIFIED || width >= 1280 || height > 576 {
         PL_COLOR_SYSTEM_BT_709
     } else {
         PL_COLOR_SYSTEM_BT_601
@@ -504,7 +505,7 @@ mod tests {
                     return PresentedFrame {
                         geometry: player_output::VideoGeometry::default(),
                         layout: layout_of(frame.format()).expect("layout"),
-                        color: color_of(frame.color_space(), frame.color_range(), frame.height()),
+                        color: color_of(frame.color_space(), frame.color_range(), (frame.width().max(0) as u32, frame.height().max(0) as u32)),
                         width: frame.width() as u32,
                         height: frame.height() as u32,
                         frame,
@@ -634,6 +635,19 @@ mod tests {
         gpu.destroy_tex(target);
         drop(renderer);
         drop(gpu);
+    }
+
+    #[test]
+    fn unstated_colors_go_by_the_size_of_the_picture() {
+        let system = |size| color_of(AVCOL_SPC_UNSPECIFIED, 0, size).system;
+        // A wide film can have fewer lines than television had.
+        for size in [(1280, 720), (1280, 534), (1920, 1080), (720, 577)] {
+            assert_eq!(system(size), PL_COLOR_SYSTEM_BT_709, "{size:?}");
+        }
+        for size in [(720, 576), (720, 480), (1024, 576)] {
+            assert_eq!(system(size), PL_COLOR_SYSTEM_BT_601, "{size:?}");
+        }
+        assert_eq!(color_of(AVCOL_SPC_SMPTE170M, 0, (1920, 1080)).system, PL_COLOR_SYSTEM_BT_601);
     }
 
     #[cfg(target_os = "macos")]

@@ -1,5 +1,6 @@
 mod error;
 mod keyframe;
+mod picture;
 mod session;
 #[allow(dead_code)]
 mod sys;

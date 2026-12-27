@@ -170,3 +170,16 @@ raw 96000 0.1 -c:a aac sound-96k.mp4
 ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc=0.5*sin(2*PI*200*t)|0.5*sin(2*PI*300*t)|0.5*sin(2*PI*400*t)|0.5*sin(2*PI*500*t)|0.5*sin(2*PI*600*t)|0.5*sin(2*PI*700*t):c=5.1:s=8000:d=0.05" -flags:a +bitexact -map_metadata -1 -c:a pcm_s16le sound-6-channels.mov
 ffmpeg -fflags +bitexact -i sound-6-channels.mov -flags:a +bitexact -map_metadata -1 -c:a pcm_s16le sound-6-channels.mp4
 ```
+
+The `picture-*` files have pixels of 4:3, and most state colours. `picture-mpeg4.mkv` is turned by 90 degrees too. The encoder of `picture-mpeg4.*` leaves the colours to the container:
+
+```sh
+picture() { ffmpeg -fflags +bitexact -f lavfi -i "testsrc2=s=$1:r=10:d=0.3" -flags:v +bitexact -vf setsar=4/3 "${@:2}"; }
+hd=(-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range pc)
+picture 48x48 -c:v libx264 -crf 40 -bf 0 "${hd[@]}" picture-h264.avi
+picture 64x48 -c:v libx265 -preset ultrafast -crf 45 -x265-params info=0 -pix_fmt yuv420p10le -colorspace bt2020nc -color_primaries bt2020 -color_trc smpte2084 -color_range tv picture-hevc.mp4
+picture 48x48 -c:v mpeg4 -q:v 31 "${hd[@]}" picture-mpeg4.mp4
+ffmpeg -fflags +bitexact -display_rotation 90 -i picture-mpeg4.mp4 -c copy -flags +bitexact picture-mpeg4.mkv
+picture 48x48 -c:v mpeg4 -q:v 31 picture-mpeg4.avi
+picture 48x48 -c:v libvpx-vp9 -crf 60 -b:v 0 -colorspace bt2020nc -color_range pc picture-vp9.webm
+```
