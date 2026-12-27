@@ -28,15 +28,15 @@ use symphonia_core::codecs::video::well_known::{
     CODEC_ID_AV1, CODEC_ID_MJPEG, CODEC_ID_VP8, CODEC_ID_VP9,
 };
 use symphonia_core::codecs::video::{
-    VideoCodecId, VideoCodecParameters, VideoColor, VideoExtraData,
+    VideoCodecId, VideoCodecParameters, VideoColor, VideoExtraData, VideoLight,
 };
 use symphonia_core::codecs::{CodecParameters, CodecProfile};
 use symphonia_core::errors::Error;
 
 use crate::atoms::{
     AlacAtom, Atom, AtomError, AtomHeader, AtomIterator, AtomType, Av1CAtom, AvcCAtom, ChanAtom, ChnlAtom,
-    ColrAtom, Dac3Atom, Dec3Atom, DoviAtom, EndaAtom, EsdsAtom, FlacAtom, HvcCAtom, OpusAtom,
-    PaspAtom, PcmCAtom, ReadAtom, Result, VpcCAtom,
+    ColrAtom, ContentLightAtom, Dac3Atom, Dec3Atom, DoviAtom, EndaAtom, EsdsAtom, FlacAtom, HvcCAtom, OpusAtom,
+    MasteringDisplayAtom, PaspAtom, PcmCAtom, ReadAtom, Result, VpcCAtom,
     WaveAtom, decode_error, unsupported_error,
 };
 use crate::fp::FpU16;
@@ -558,6 +558,7 @@ pub struct VisualSampleEntry {
     pub extra_data: Vec<VideoExtraData>,
     pub pixel_aspect_ratio: Option<(u32, u32)>,
     pub color: VideoColor,
+    pub light: VideoLight,
 }
 
 impl VisualSampleEntry {
@@ -569,6 +570,7 @@ impl VisualSampleEntry {
             extra_data: self.extra_data.clone(),
             sample_aspect_ratio: self.pixel_aspect_ratio,
             color: self.color,
+            light: self.light,
             ..Default::default()
         };
 
@@ -670,6 +672,16 @@ impl Atom for VisualSampleEntry {
                 }
                 AtomType::VpConfiguration => {
                     if let Ok(atom) = it.read_atom::<VpcCAtom>() {
+                        atom.fill_video_sample_entry(&mut entry);
+                    }
+                }
+                AtomType::ContentLightLevel | AtomType::ContentLightLevelVp => {
+                    if let Ok(atom) = it.read_atom::<ContentLightAtom>() {
+                        atom.fill_video_sample_entry(&mut entry);
+                    }
+                }
+                AtomType::MasteringDisplay | AtomType::MasteringDisplayVp => {
+                    if let Ok(atom) = it.read_atom::<MasteringDisplayAtom>() {
                         atom.fill_video_sample_entry(&mut entry);
                     }
                 }

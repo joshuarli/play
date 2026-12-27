@@ -37,15 +37,16 @@ mod sys;
 
 pub use context::{with_autorelease_pool, Gpu, GpuApi};
 pub use frame::{
-    render_frame, render_to_target, ColorSpec, FrameSpec, Overlay, OverlayRect, PixelLayout, Plane,
+    render_frame, render_to_target, ColorSpec, FrameSpec, HdrSpec, Overlay, OverlayRect, PixelLayout, Plane,
     RenderTarget, VideoGeometry,
 };
 pub use instance::{Instance, Surface};
 pub use render::target_frame;
 pub use swapchain::{Swapchain, SwapFrame};
 pub use sys::{
-    PL_COLOR_LEVELS_FULL, PL_COLOR_LEVELS_LIMITED, PL_COLOR_SYSTEM_BT_2020_NC,
-    PL_COLOR_SYSTEM_BT_601, PL_COLOR_SYSTEM_BT_709,
+    PL_COLOR_LEVELS_FULL, PL_COLOR_LEVELS_LIMITED, PL_COLOR_PRIM_BT_2020, PL_COLOR_PRIM_BT_709,
+    PL_COLOR_PRIM_DCI_P3, PL_COLOR_PRIM_DISPLAY_P3, PL_COLOR_SYSTEM_BT_2020_NC,
+    PL_COLOR_SYSTEM_BT_601, PL_COLOR_SYSTEM_BT_709, PL_COLOR_TRC_HLG, PL_COLOR_TRC_PQ,
 };
 pub use render::{rgba_frame, Renderer};
 

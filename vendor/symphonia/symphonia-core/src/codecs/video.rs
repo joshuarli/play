@@ -91,6 +91,22 @@ pub struct VideoColor {
     pub matrix: Option<u8>,
 }
 
+/// What the container says about the light of a video with high dynamic range. 0 is unknown.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct VideoLight {
+    /// Where the red, green, blue and white of the display that the video was made on lie, as x
+    /// and y of CIE 1931.
+    pub primaries: [[f32; 2]; 4],
+    /// The darkest light of that display, in candela per square metre.
+    pub min_luminance: f32,
+    /// The brightest light of that display, in candela per square metre.
+    pub max_luminance: f32,
+    /// The brightest pixel of the video, in candela per square metre.
+    pub max_content: f32,
+    /// The brightest average of a picture of the video, in candela per square metre.
+    pub max_average: f32,
+}
+
 /// Codec parameters for video codecs.
 #[derive(Clone, Debug, Default)]
 pub struct VideoCodecParameters {
@@ -112,6 +128,8 @@ pub struct VideoCodecParameters {
     pub rotation: Option<i32>,
     /// The colours, if the container signals them.
     pub color: VideoColor,
+    /// The light, if the container signals it.
+    pub light: VideoLight,
 }
 
 impl VideoCodecParameters {

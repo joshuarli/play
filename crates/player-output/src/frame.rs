@@ -34,6 +34,40 @@ impl PixelLayout {
 pub struct ColorSpec {
     pub system: c_int,
     pub levels: c_int,
+    /// `None` is a picture without high dynamic range, in the colours of BT.709.
+    pub hdr: Option<HdrSpec>,
+}
+
+/// How bright and how colourful a picture with high dynamic range is. 0 is unknown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrSpec {
+    pub primaries: c_int,
+    pub transfer: c_int,
+    /// Where the red, green, blue and white of the display that it was made on lie.
+    pub display_primaries: [[f32; 2]; 4],
+    /// The light of that display, in candela per square metre.
+    pub min_luminance: f32,
+    pub max_luminance: f32,
+    /// The brightest pixel and the brightest picture of the film, in candela per square metre.
+    pub max_content: f32,
+    pub max_average: f32,
+}
+
+impl HdrSpec {
+    fn color_space(self) -> sys::PlColorSpace {
+        sys::PlColorSpace {
+            primaries: self.primaries,
+            transfer: self.transfer,
+            hdr: sys::PlHdrMetadata {
+                prim: self.display_primaries,
+                min_luma: self.min_luminance,
+                max_luma: self.max_luminance,
+                max_cll: self.max_content,
+                max_fall: self.max_average,
+                ..sys::PlHdrMetadata::NONE
+            },
+        }
+    }
 }
 
 impl ColorSpec {
@@ -41,6 +75,7 @@ impl ColorSpec {
         ColorSpec {
             system: sys::PL_COLOR_SYSTEM_BT_709,
             levels: sys::PL_COLOR_LEVELS_FULL,
+            hdr: None,
         }
     }
 }
@@ -349,11 +384,11 @@ fn render_planes(
             },
             dovi: core::ptr::null(),
         },
-        color: sys::PlColorSpace {
+        color: color.hdr.map_or(sys::PlColorSpace {
             primaries: sys::PL_COLOR_PRIM_BT_709,
             transfer: sys::PL_COLOR_TRC_SRGB,
-            hdr: sys::PlHdrMetadata { opaque: [0; 148] },
-        },
+            hdr: sys::PlHdrMetadata::NONE,
+        }, HdrSpec::color_space),
         icc: core::ptr::null_mut(),
         profile: sys::PlIccProfile {
             data: core::ptr::null(),
@@ -499,7 +534,7 @@ fn overlay_color() -> sys::PlColorSpace {
     sys::PlColorSpace {
         primaries: sys::PL_COLOR_PRIM_BT_709,
         transfer: sys::PL_COLOR_TRC_SRGB,
-        hdr: sys::PlHdrMetadata { opaque: [0; 148] },
+        hdr: sys::PlHdrMetadata::NONE,
     }
 }
 
@@ -548,7 +583,7 @@ mod tests {
         let (gpu, renderer) = setup(open);
         let pixels: Vec<u8> = (0..16).flat_map(|index| [64 + index as u8 * 8, 128, 192 - index as u8 * 8, 255]).collect();
         let planes = [Plane { data: &pixels, stride: 16, width: 4, height: 4 }];
-        let limited = ColorSpec { system: sys::PL_COLOR_SYSTEM_BT_601, levels: sys::PL_COLOR_LEVELS_LIMITED };
+        let limited = ColorSpec { system: sys::PL_COLOR_SYSTEM_BT_601, levels: sys::PL_COLOR_LEVELS_LIMITED, hdr: None };
         let render = |color| {
             render_frame(&gpu, &renderer, FrameSpec::new(PixelLayout::Rgba8, color), &planes, (4, 4), None).unwrap()
         };
@@ -847,6 +882,66 @@ mod tests {
         assert!(worst <= 4, "rgba deviates: {worst}");
     }
 
+    /// Columns of grey with these candela per square metre, coded as PQ, and one with text over its middle.
+    fn hdr_columns(open: OpenGpu, hdr: Option<HdrSpec>, lights: &[f64], text: Option<&Overlay>) -> Vec<u8> {
+        let (gpu, renderer) = setup(open);
+        // SMPTE ST 2084.
+        let pq = |light: f64| {
+            let y = (light / 10_000.0).powf(0.1593017578125);
+            ((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y)).powf(78.84375)
+        };
+        let luma: Vec<u8> = (0..64 * 64)
+            .flat_map(|at| ((pq(lights[at % 64 * lights.len() / 64]) * 876.0 + 64.0).round() as u16).to_le_bytes())
+            .collect();
+        let chroma: Vec<u8> = (0..32 * 32).flat_map(|_| 512u16.to_le_bytes()).collect();
+        let planes = [
+            Plane { data: &luma, stride: 128, width: 64, height: 64 },
+            Plane { data: &chroma, stride: 64, width: 32, height: 32 },
+            Plane { data: &chroma, stride: 64, width: 32, height: 32 },
+        ];
+        let color = ColorSpec { system: sys::PL_COLOR_SYSTEM_BT_2020_NC, levels: sys::PL_COLOR_LEVELS_LIMITED, hdr };
+        let image = render_frame(&gpu, &renderer, FrameSpec::new(PixelLayout::Yuv420p10, color), &planes, (64, 64), text).unwrap();
+        (0..lights.len()).map(|column| image[(32 * 64 + (2 * column + 1) * 32 / lights.len()) * 4]).collect()
+    }
+
+    const PQ: HdrSpec = HdrSpec {
+        primaries: sys::PL_COLOR_PRIM_BT_2020,
+        transfer: sys::PL_COLOR_TRC_PQ,
+        display_primaries: [[0.0; 2]; 4],
+        min_luminance: 0.0,
+        max_luminance: 0.0,
+        max_content: 0.0,
+        max_average: 0.0,
+    };
+
+    fn hdr_pictures_fit_an_ordinary_screen(open: OpenGpu) {
+        // White is at 203, as ITU-R BT.2408 says, and a film that isn't brighter looks like an ordinary one.
+        let lights = [0.0, 10.0, 50.0, 100.0, 203.0];
+        let stated = HdrSpec { min_luminance: 0.005, max_luminance: 1000.0, max_content: 203.0, max_average: 100.0, ..PQ };
+        for hdr in [PQ, stated] {
+            let seen = hdr_columns(open, Some(hdr), &lights, None);
+            for (light, seen) in lights.into_iter().zip(seen) {
+                let linear = light / 203.0;
+                let srgb = if linear < 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+                let wanted = srgb * 255.0;
+                assert!((f64::from(seen) - wanted).abs() <= 16.0, "{light} is {seen} and not {wanted:.0}, {hdr:?}");
+            }
+        }
+        // The brightest part of another film is ten times the white, and stays apart from it.
+        let seen = hdr_columns(open, Some(PQ), &[1.0, 100.0, 203.0, 1000.0, 2000.0], None);
+        assert!(seen.is_sorted_by(|a, b| a < b) && seen[0] < 40 && (100..180).contains(&seen[1]) && seen[4] > 240, "{seen:?}");
+    }
+
+    fn text_over_an_hdr_picture_stays_white(open: OpenGpu) {
+        let white = vec![255u8; 16 * 16 * 4];
+        let dst = OverlayRect { x0: 0.0, y0: 24.0, x1: 32.0, y1: 40.0 };
+        let text = Overlay { data: &white, stride: 64, width: 16, height: 16, dst };
+        for lights in [[1.0, 1.0], [1.0, 4000.0]] {
+            let seen = hdr_columns(open, Some(PQ), &lights, Some(&text));
+            assert!(seen[0] >= 250, "{lights:?}: {seen:?}");
+        }
+    }
+
     fn overlay_covers_only_its_rect(open: OpenGpu) {
         let (vk, renderer) = setup(open);
         let base = vec![128u8; 64 * 64 * 4];
@@ -886,6 +981,8 @@ mod tests {
     }
 
     gpu_tests!(
+        hdr_pictures_fit_an_ordinary_screen,
+        text_over_an_hdr_picture_stays_white,
         rgb_layouts_ignore_the_source_range_and_matrix,
         anamorphic_rotation_transposes_and_rotates_pixels,
         yuv420_solid_colors_match_software_reference,

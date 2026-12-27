@@ -1,3 +1,4 @@
+use crate::hdr::{HdrColor, StreamHdr};
 use crate::session::{MediaSession, StreamKind, StreamInfo};
 use crate::sys::*;
 use std::ffi::{c_int, c_void};
@@ -269,6 +270,7 @@ pub struct VideoFrame {
     owned_pts: i64,
     owned_colorspace: c_int,
     owned_color_range: c_int,
+    hdr: HdrColor,
     geometry: VideoGeometry,
 }
 
@@ -319,6 +321,7 @@ impl VideoFrame {
             owned_pts: 0,
             owned_colorspace: 0,
             owned_color_range: 0,
+            hdr: HdrColor::default(),
             geometry,
         }
     }
@@ -398,6 +401,11 @@ impl VideoFrame {
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).color_range }
+    }
+
+    /// The colours of a picture with high dynamic range, and `None` for any other.
+    pub fn hdr(&self) -> Option<HdrColor> {
+        Some(self.hdr).filter(HdrColor::has_high_range)
     }
 
     pub fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
@@ -670,6 +678,7 @@ impl VideoFrame {
                 owned_pts: self.owned_pts,
                 owned_colorspace: self.owned_colorspace,
                 owned_color_range: self.owned_color_range,
+                hdr: HdrColor::default(),
                 geometry: self.geometry,
             })
         };
@@ -678,6 +687,12 @@ impl VideoFrame {
     }
 
     pub fn transfer_to_software(&self) -> Result<VideoFrame, String> {
+        let mut copy = self.software_copy()?;
+        copy.hdr = self.hdr;
+        Ok(copy)
+    }
+
+    fn software_copy(&self) -> Result<VideoFrame, String> {
         if !self.is_hardware() {
             return Err("frame is already software".to_string());
         }
@@ -832,6 +847,7 @@ pub struct VideoSession {
     decoder: Decoder,
     native_colorspace: c_int,
     native_color_range: c_int,
+    hdr: StreamHdr,
     time_base: (i32, i32),
     geometry: VideoGeometry,
 }
@@ -1058,6 +1074,7 @@ impl VideoSession {
                 decoder: Decoder::Png { ready: std::collections::VecDeque::new() },
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
+                hdr: StreamHdr::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1069,6 +1086,7 @@ impl VideoSession {
                 decoder: Decoder::Mjpeg { ready: std::collections::VecDeque::new() },
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
+                hdr: StreamHdr::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1116,6 +1134,7 @@ impl VideoSession {
                         decoder: Decoder::Hevc(Box::new(state)),
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
+                        hdr: StreamHdr::of(info),
                         time_base: info.time_base,
                         geometry,
                     });
@@ -1132,6 +1151,7 @@ impl VideoSession {
                         decoder: Decoder::H264(Box::new(H264State { decoder, extradata: info.extradata.clone() })),
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
+                        hdr: StreamHdr::of(info),
                         time_base: info.time_base,
                         geometry,
                     });
@@ -1146,6 +1166,7 @@ impl VideoSession {
                 decoder: Decoder::Vp9(Box::new(Vp9State { decoder: vp9_decoder() })),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
+                hdr: StreamHdr::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1157,6 +1178,7 @@ impl VideoSession {
                 decoder: Decoder::Rav1d(Rav1dState { decoder: rav1d_decoder()?, pending: None }),
                 native_colorspace: 0,
                 native_color_range: 0,
+                hdr: StreamHdr::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1169,6 +1191,7 @@ impl VideoSession {
                 decoder: Decoder::Mpeg4(Box::new(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone(), pts_queue: Vec::new() })),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
+                hdr: StreamHdr::of(info),
                 time_base: info.time_base,
                 geometry,
             });
@@ -1183,6 +1206,7 @@ impl VideoSession {
                         decoder: Decoder::Vt(VtState { decoder: Some(decoder), extradata: info.extradata.clone(), ten_bit, hevc: is_hevc, reorder: std::collections::BTreeMap::new(), reorder_depth: crate::vt::reorder_depth(&info.extradata, is_hevc), ready: std::collections::VecDeque::new(), drained: false, seq: 0 }),
                         native_colorspace: info.color_space,
                         native_color_range: info.color_range,
+                        hdr: StreamHdr::of(info),
                         time_base: info.time_base,
                         geometry,
                     });
@@ -1226,6 +1250,7 @@ impl VideoSession {
             decoder: Decoder::Lavc { context, wanted },
             native_colorspace: 0,
             native_color_range: 0,
+            hdr: StreamHdr::of(info),
             time_base: info.time_base,
             geometry,
         })
@@ -1388,6 +1413,7 @@ impl VideoSession {
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
+            hdr: HdrColor::default(),
             geometry,
         }.in_shown_format())
     }
@@ -1475,6 +1501,7 @@ impl VideoSession {
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
+            hdr: HdrColor::default(),
             geometry,
         }.in_shown_format())
     }
@@ -1500,6 +1527,7 @@ impl VideoSession {
             owned_pts: pts_ticks.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
+            hdr: HdrColor::default(),
             geometry,
         })
     }
@@ -1525,11 +1553,13 @@ impl VideoSession {
             owned_pts: pts_ticks.or_else(|| decoded.pts()).unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
+            hdr: HdrColor::default(),
             geometry,
         })
     }
 
     pub fn send_ticks(&mut self, data: &[u8], pts_ticks: Option<i64>) -> Result<bool, String> {
+        self.hdr.read_packet(data);
         if matches!(self.decoder, Decoder::Mpeg4(_)) {
             let frames = {
                 let Decoder::Mpeg4(state) = &mut self.decoder else {
@@ -1776,6 +1806,7 @@ impl VideoSession {
             owned_pts: picture.timestamp().unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: picture.matrix_coefficients() as c_int,
             owned_color_range: color_range,
+            hdr: HdrColor::default(),
             rav1d: Some(picture),
             geometry,
         }.in_shown_format())
@@ -1834,6 +1865,7 @@ impl VideoSession {
             owned_pts: frame.pts.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
+            hdr: HdrColor::default(),
             geometry,
         }.in_shown_format())
     }
@@ -1886,6 +1918,7 @@ impl VideoSession {
             owned_pts: frame.pts.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
+            hdr: HdrColor::default(),
             geometry,
         }.in_shown_format())
     }
@@ -1966,11 +1999,20 @@ impl VideoSession {
             owned_pts: pts.unwrap_or(AV_NOPTS_VALUE),
             owned_colorspace: colorspace,
             owned_color_range: color_range,
+            hdr: HdrColor::default(),
             geometry,
         })
     }
 
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, String> {
+        let mut frame = self.receive_decoded()?;
+        if let Some(frame) = &mut frame {
+            frame.hdr = self.hdr.color;
+        }
+        Ok(frame)
+    }
+
+    fn receive_decoded(&mut self) -> Result<Option<VideoFrame>, String> {
         if let Decoder::Mpeg4(state) = &mut self.decoder {
             return Ok(state.ready.pop_front());
         }
@@ -2027,7 +2069,10 @@ impl VideoSession {
         }
         if let Decoder::Rav1d(state) = &mut self.decoder {
             return match state.decoder.get_picture() {
-                Ok(picture) => Ok(Some(Self::rav1d_frame(picture, self.geometry)?)),
+                Ok(picture) => {
+                    self.hdr.read_av1(&picture);
+                    Ok(Some(Self::rav1d_frame(picture, self.geometry)?))
+                }
                 Err(rav1d::Rav1dError::TryAgain) => Ok(None),
                 Err(error) => Err(format!("rav1d receive failed: {error}")),
             };
@@ -2411,6 +2456,7 @@ fn render_node_present() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{VideoLight, AVCOL_TRC_SMPTE2084};
     use std::path::PathBuf;
 
     #[test]
@@ -2482,6 +2528,80 @@ mod tests {
             let pixel_aspect = f64::from(shape.0) / f64::from(shape.1);
             assert_eq!(frame.geometry(), VideoGeometry { pixel_aspect, rotation }, "case {at}, {name}");
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn hdr_films_have_the_light_that_the_file_says() {
+        let all = VideoLight {
+            primaries: [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.3127, 0.329]],
+            min_luminance: 0.005,
+            max_luminance: 1000.0,
+            max_content: 1000.0,
+            max_average: 400.0,
+        };
+        let no_display = VideoLight { max_content: 1000.0, max_average: 400.0, ..VideoLight::default() };
+        let no_content = VideoLight { max_content: 0.0, max_average: 0.0, ..all };
+        // The message about the display in the first packet and in the settings, and a message about nothing.
+        const PACKET: &[u8] = b"\0\0\x1e\x4e\x01\x89";
+        const NO_PACKET: &[u8] = b"\0\0\x1e\x4e\x01\x88";
+        const SETTINGS: &[u8] = b"\x80\0\x1e\x4e\x01\x89";
+        const NO_SETTINGS: &[u8] = b"\x80\0\x1e\x4e\x01\x88";
+        // The start of the atom about the display, and two atoms of the same length where it is cut short.
+        const MDCV: &[u8] = b"\0\0\0\x20mdcv\x33\xc2\x86\xc4\x1d\x4c\x0b\xb8";
+        const CUT_MDCV: &[u8] = b"\0\0\0\x0cmdcv\x33\xc2\x86\xc4\0\0\0\x14";
+        // The file, what to put in place of what, how often that is there, and the light.
+        type Case = (&'static str, &'static [u8], &'static [u8], usize, VideoLight);
+        let cases: [Case; 15] = [
+            ("hdr-hevc-sei.mp4", b"", b"", 0, all),
+            ("hdr-hevc-sei.mp4", PACKET, NO_PACKET, 1, all),
+            ("hdr-hevc-sei.mp4", SETTINGS, NO_SETTINGS, 1, all),
+            ("hdr-hevc-sei.mp4", b"\x4e\x01\x89", b"\x4e\x01\x88", 2, no_display),
+            ("hdr-hevc.mp4", b"", b"", 0, all),
+            ("hdr-hevc.mp4", b"mdcv", b"none", 1, no_display),
+            ("hdr-hevc.mp4", b"clli", b"none", 1, no_content),
+            ("hdr-hevc.mp4", MDCV, CUT_MDCV, 1, no_display),
+            ("hdr-vp9.mp4", b"", b"", 0, all),
+            ("hdr-vp9.mp4", b"SmDm", b"none", 1, no_display),
+            ("hdr-vp9.mp4", b"CoLL", b"none", 1, no_content),
+            ("hdr-hevc.mkv", b"", b"", 0, all),
+            // An element that no reader knows.
+            ("hdr-hevc.mkv", b"\x55\xd0", b"\x55\xdf", 1, no_display),
+            ("hdr-av1.mkv", b"", b"", 0, all),
+            ("picture-hevc.mp4", b"", b"", 0, VideoLight::default()),
+        ];
+        let values = |light: VideoLight| {
+            let display = [light.min_luminance, light.max_luminance, light.max_content, light.max_average];
+            light.primaries.into_iter().flatten().chain(display).collect::<Vec<_>>()
+        };
+        for (at, (name, old, new, times, light)) in cases.into_iter().enumerate() {
+            let mut bytes = std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).expect("a fixture");
+            let places: Vec<usize> = (0..bytes.len()).filter(|&at| !old.is_empty() && bytes[at..].starts_with(old)).collect();
+            assert_eq!(places.len(), times, "case {at}, {name}");
+            for place in places {
+                bytes[place..place + old.len()].copy_from_slice(new);
+            }
+            let path = std::env::temp_dir().join(format!("hdr-{}-{at}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).expect("a file");
+            let mut decoder = VideoSession::open(&path, 0, HwRequest::None).expect("a decoder");
+            let frames = decoder.drain_all().expect("decodes");
+            assert!(!frames.is_empty(), "case {at}, {name}");
+            for frame in frames {
+                let hdr = frame.hdr().expect("high dynamic range");
+                assert_eq!((hdr.primaries, hdr.transfer), (9, AVCOL_TRC_SMPTE2084), "case {at}, {name}");
+                let is_near = values(hdr.light).into_iter().zip(values(light)).all(|(seen, wanted)| (seen - wanted).abs() < 0.0001);
+                assert!(is_near, "case {at}, {name}: {:?}", hdr.light);
+            }
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn only_films_with_high_dynamic_range_are_shown_as_such() {
+        for name in ["picture-h264.avi", "picture-mpeg4.mp4", "picture-mpeg4.mkv", "picture-vp9.webm", "av1.mp4"] {
+            let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            let frames = VideoSession::open(path, 0, HwRequest::None).expect("a decoder").drain_all().expect("decodes");
+            assert!(frames.iter().all(|frame| frame.hdr().is_none()), "{name}");
         }
     }
 

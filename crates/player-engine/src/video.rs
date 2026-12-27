@@ -1,16 +1,18 @@
 use crate::sched::{DecodedFrame, Packet, PresentOutcome, VideoDecoder, VideoOutput};
 use player_media::video::{AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUVJ422P, AV_PIX_FMT_YUVJ444P};
 use player_media::{
-    HwRequest, KeyPictures, MediaSession, VideoFrame, VideoSession, AVCOL_RANGE_JPEG,
+    HdrColor, HwRequest, KeyPictures, MediaSession, VideoFrame, VideoSession, AVCOL_RANGE_JPEG,
     AVCOL_SPC_BT2020_NCL, AVCOL_SPC_BT470BG, AVCOL_SPC_BT709, AVCOL_SPC_SMPTE170M,
     AVCOL_SPC_UNSPECIFIED, AV_PIX_FMT_NV12, AV_PIX_FMT_NV21, AV_PIX_FMT_RGB24, AV_PIX_FMT_RGBA,
     AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV444P,
     AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_P010LE,
+    AVCOL_TRC_ARIB_STD_B67,
 };
 use player_output::{
-    ColorSpec, PixelLayout, Plane, PL_COLOR_LEVELS_FULL,
-    PL_COLOR_LEVELS_LIMITED, PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_SYSTEM_BT_601,
-    PL_COLOR_SYSTEM_BT_709,
+    ColorSpec, HdrSpec, PixelLayout, Plane, PL_COLOR_LEVELS_FULL,
+    PL_COLOR_LEVELS_LIMITED, PL_COLOR_PRIM_BT_2020, PL_COLOR_PRIM_BT_709, PL_COLOR_PRIM_DCI_P3,
+    PL_COLOR_PRIM_DISPLAY_P3, PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_SYSTEM_BT_601,
+    PL_COLOR_SYSTEM_BT_709, PL_COLOR_TRC_HLG, PL_COLOR_TRC_PQ,
 };
 use std::collections::VecDeque;
 use std::cell::{RefCell, RefMut};
@@ -57,7 +59,7 @@ impl PresentedFrame {
         let layout = layout_of(format)?;
         let width = frame.width().max(0) as u32;
         let height = frame.height().max(0) as u32;
-        let color = color_of(frame.color_space(), frame.color_range(), (width, height));
+        let color = color_of(frame.color_space(), frame.color_range(), (width, height), frame.hdr());
         Ok(Self { frame, #[cfg(target_os = "macos")] surface, pts, id, layout, color, width, height, geometry })
     }
 
@@ -437,12 +439,12 @@ fn plane_dimensions(layout: PixelLayout, width: i32, height: i32) -> Vec<(i32, i
 }
 
 /// A picture that doesn't say its colours has those of high definition from 1280 across or 577 down.
-fn color_of(space: i32, range: i32, (width, height): (u32, u32)) -> ColorSpec {
+fn color_of(space: i32, range: i32, (width, height): (u32, u32), hdr: Option<HdrColor>) -> ColorSpec {
     let system = if space == AVCOL_SPC_BT709 {
         PL_COLOR_SYSTEM_BT_709
     } else if space == AVCOL_SPC_BT470BG || space == AVCOL_SPC_SMPTE170M {
         PL_COLOR_SYSTEM_BT_601
-    } else if space == AVCOL_SPC_BT2020_NCL {
+    } else if space == AVCOL_SPC_BT2020_NCL || (space == AVCOL_SPC_UNSPECIFIED && hdr.is_some()) {
         PL_COLOR_SYSTEM_BT_2020_NC
     } else if space != AVCOL_SPC_UNSPECIFIED || width >= 1280 || height > 576 {
         PL_COLOR_SYSTEM_BT_709
@@ -454,7 +456,25 @@ fn color_of(space: i32, range: i32, (width, height): (u32, u32)) -> ColorSpec {
     } else {
         PL_COLOR_LEVELS_LIMITED
     };
-    ColorSpec { system, levels }
+    ColorSpec { system, levels, hdr: hdr.map(hdr_of) }
+}
+
+/// Films with high dynamic range have the primaries of BT.2020 if they don't say others.
+fn hdr_of(HdrColor { primaries, transfer, light }: HdrColor) -> HdrSpec {
+    HdrSpec {
+        primaries: match primaries {
+            1 => PL_COLOR_PRIM_BT_709,
+            11 => PL_COLOR_PRIM_DCI_P3,
+            12 => PL_COLOR_PRIM_DISPLAY_P3,
+            _ => PL_COLOR_PRIM_BT_2020,
+        },
+        transfer: if transfer == AVCOL_TRC_ARIB_STD_B67 { PL_COLOR_TRC_HLG } else { PL_COLOR_TRC_PQ },
+        display_primaries: light.primaries,
+        min_luminance: light.min_luminance,
+        max_luminance: light.max_luminance,
+        max_content: light.max_content,
+        max_average: light.max_average,
+    }
 }
 
 impl VideoOutput for EngineVideoOutput {
@@ -480,7 +500,7 @@ impl VideoOutput for EngineVideoOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use player_media::{MediaSession, StreamKind};
+    use player_media::{MediaSession, StreamKind, VideoLight, AVCOL_TRC_SMPTE2084};
 
     fn first_frame() -> PresentedFrame {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -505,7 +525,7 @@ mod tests {
                     return PresentedFrame {
                         geometry: player_output::VideoGeometry::default(),
                         layout: layout_of(frame.format()).expect("layout"),
-                        color: color_of(frame.color_space(), frame.color_range(), (frame.width().max(0) as u32, frame.height().max(0) as u32)),
+                        color: color_of(frame.color_space(), frame.color_range(), (frame.width().max(0) as u32, frame.height().max(0) as u32), frame.hdr()),
                         width: frame.width() as u32,
                         height: frame.height() as u32,
                         frame,
@@ -638,8 +658,30 @@ mod tests {
     }
 
     #[test]
+    fn the_light_of_an_hdr_film_reaches_the_renderer() {
+        let light = VideoLight { min_luminance: 0.005, max_luminance: 1000.0, max_content: 900.0, max_average: 400.0, primaries: [[0.3; 2]; 4] };
+        let spec = |primaries, transfer| color_of(AVCOL_SPC_UNSPECIFIED, 0, (640, 360), Some(HdrColor { primaries, transfer, light }));
+        let pq = spec(9, AVCOL_TRC_SMPTE2084);
+        assert_eq!(pq.system, PL_COLOR_SYSTEM_BT_2020_NC);
+        assert_eq!(pq.hdr, Some(HdrSpec {
+            primaries: PL_COLOR_PRIM_BT_2020,
+            transfer: PL_COLOR_TRC_PQ,
+            display_primaries: [[0.3; 2]; 4],
+            min_luminance: 0.005,
+            max_luminance: 1000.0,
+            max_content: 900.0,
+            max_average: 400.0,
+        }));
+        for (stated, wanted) in [(1, PL_COLOR_PRIM_BT_709), (2, PL_COLOR_PRIM_BT_2020), (11, PL_COLOR_PRIM_DCI_P3), (12, PL_COLOR_PRIM_DISPLAY_P3)] {
+            let hdr = spec(stated, AVCOL_TRC_ARIB_STD_B67).hdr.unwrap();
+            assert_eq!((hdr.primaries, hdr.transfer), (wanted, PL_COLOR_TRC_HLG), "{stated}");
+        }
+        assert_eq!(color_of(AVCOL_SPC_BT2020_NCL, 0, (3840, 2160), None).hdr, None);
+    }
+
+    #[test]
     fn unstated_colors_go_by_the_size_of_the_picture() {
-        let system = |size| color_of(AVCOL_SPC_UNSPECIFIED, 0, size).system;
+        let system = |size| color_of(AVCOL_SPC_UNSPECIFIED, 0, size, None).system;
         // A wide film can have fewer lines than television had.
         for size in [(1280, 720), (1280, 534), (1920, 1080), (720, 577)] {
             assert_eq!(system(size), PL_COLOR_SYSTEM_BT_709, "{size:?}");
@@ -647,7 +689,7 @@ mod tests {
         for size in [(720, 576), (720, 480), (1024, 576)] {
             assert_eq!(system(size), PL_COLOR_SYSTEM_BT_601, "{size:?}");
         }
-        assert_eq!(color_of(AVCOL_SPC_SMPTE170M, 0, (1920, 1080)).system, PL_COLOR_SYSTEM_BT_601);
+        assert_eq!(color_of(AVCOL_SPC_SMPTE170M, 0, (1920, 1080), None).system, PL_COLOR_SYSTEM_BT_601);
     }
 
     #[cfg(target_os = "macos")]

@@ -95,7 +95,7 @@ pub fn target_frame(
         color: sys::PlColorSpace {
             primaries: sys::PL_COLOR_PRIM_BT_709,
             transfer: sys::PL_COLOR_TRC_SRGB,
-            hdr: sys::PlHdrMetadata { opaque: [0; 148] },
+            hdr: sys::PlHdrMetadata::NONE,
         },
         icc: core::ptr::null_mut(),
         profile: sys::PlIccProfile {

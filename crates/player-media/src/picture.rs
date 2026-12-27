@@ -1,19 +1,22 @@
 //! What a video stream itself says about its colours and the shape of its pixels.
 
+use crate::hdr;
 use crate::video::{AVCOL_RANGE_JPEG, AVCOL_RANGE_MPEG, AVCOL_SPC_BT2020_NCL, AVCOL_SPC_BT470BG, AVCOL_SPC_BT709, AVCOL_SPC_RGB, AVCOL_SPC_SMPTE170M};
 use oxideav_mpeg4video::AspectRatio;
 use std::ffi::c_int;
+use symphonia::core::codecs::video::VideoLight;
 
 /// The matrix number of SMPTE 240M.
 const AVCOL_SPC_SMPTE240M: c_int = 7;
 
 /// `None` is not stated. The colours are the numbers of ITU-T H.273, which are ffmpeg's too.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Stated {
     pub range: Option<c_int>,
     pub primaries: Option<c_int>,
     pub transfer: Option<c_int>,
     pub matrix: Option<c_int>,
+    pub light: VideoLight,
     pub pixel_aspect: Option<(i32, i32)>,
 }
 
@@ -25,6 +28,7 @@ impl Stated {
             primaries: self.primaries.or(other.primaries),
             transfer: self.transfer.or(other.transfer),
             matrix: self.matrix.or(other.matrix),
+            light: hdr::joined(self.light, other.light),
             pixel_aspect: self.pixel_aspect.or(other.pixel_aspect),
         }
     }
@@ -34,6 +38,10 @@ impl Stated {
         self.transfer = color_number(transfer);
         self.matrix = color_number(matrix);
         self
+    }
+
+    pub(crate) fn with_light(self, light: VideoLight) -> Self {
+        Self { light: hdr::believable(light), ..self }
     }
 
     fn with_aspect(mut self, (num, den): (u16, u16)) -> Self {
@@ -49,6 +57,7 @@ impl From<symphonia::core::codecs::video::VideoColor> for Stated {
             primaries: color.primaries.and_then(color_number),
             transfer: color.transfer.and_then(color_number),
             matrix: color.matrix.and_then(color_number),
+            light: VideoLight::default(),
             pixel_aspect: None,
         }
     }
@@ -119,6 +128,7 @@ fn hevc(data: &[u8]) -> Option<Stated> {
     let vui = SeqParameterSet::parse(&nal.rbsp).ok()?.vui_parameters?;
     let listed = listed_aspect(vui.aspect_ratio_idc);
     let mut out = Stated::default().with_aspect(vui.sar_width.zip(vui.sar_height).unwrap_or(listed));
+    out.light = hdr::hevc_light(data);
     if let Some(signal) = &vui.video_signal_type {
         out.range = Some(color_range(signal.video_full_range_flag));
         if let Some(color) = &signal.colour_description {

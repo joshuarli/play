@@ -202,3 +202,32 @@ im.convert("CMYK").save("cover-cmyk.jpg", **how)'
 convert cover-444.jpg -sampling-factor 4x1 -quality 80 cover-411.jpg
 convert cover-444.jpg -sampling-factor 1x2 -quality 80 cover-440.jpg
 ```
+
+The `hdr-*` files state the light of an HDR film: a display of 0.005 to 1000 candela per square metre with the primaries of P3, at most 1000 in a pixel, and at most 400 on average. `hdr-hevc-sei.mp4` states it in the video, `hdr-hevc.mp4` and `hdr-vp9.mp4` in atoms, `hdr-hevc.mkv` in elements, and `hdr-av1.mkv` in the video:
+
+```sh
+hdr() { ffmpeg -fflags +bitexact -f lavfi -i "color=0x808080:s=$1:r=10:d=0.2" -flags:v +bitexact -pix_fmt yuv420p10le -colorspace bt2020nc -color_primaries bt2020 -color_trc smpte2084 -color_range tv "${@:2}"; }
+hevc=(-c:v libx265 -tag:v hvc1 -x265-params)
+hdr 32x32 "${hevc[@]}" "info=0:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400" hdr-hevc-sei.mp4
+hdr 32x32 "${hevc[@]}" info=0 hdr-hevc.mp4
+hdr 32x32 -c:v libvpx-vp9 -profile:v 2 hdr-vp9.mp4
+hdr 64x64 -c:v libsvtav1 -svtav1-params "mastering-display=G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)L(1000,0.005):content-light=1000,400" hdr-av1.mkv
+python3 -c '
+from struct import pack, unpack
+def add(path, entry, *atoms):
+    data = bytearray(open(path, "rb").read())
+    atoms = b"".join(pack(">I", len(atom) + 4) + atom for atom in atoms)
+    # The sample entry is in all of the others, and grows with them.
+    for name in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", entry):
+        at = data.rfind(name) - 4
+        size, = unpack(">I", data[at:at + 4])
+        data[at:at + 4] = pack(">I", size + len(atoms))
+    data[at + size:at + size] = atoms
+    open(path, "wb").write(data)
+green, blue, red, white = (13250, 34500), (7500, 3000), (34000, 16000), (15635, 16450)
+add("hdr-hevc.mp4", b"hvc1", b"mdcv" + pack(">8H2I", *green, *blue, *red, *white, 10000000, 50), b"clli" + pack(">2H", 1000, 400))
+parts = [round(part * 65536 / 50000) for part in (*red, *green, *blue, *white)]
+add("hdr-vp9.mp4", b"vp09", b"SmDm" + pack(">I8H2I", 0, *parts, 1000 << 8, 82), b"CoLL" + pack(">I2H", 0, 1000, 400))
+'
+ffmpeg -fflags +bitexact -i hdr-hevc.mp4 -c copy hdr-hevc.mkv
+```
