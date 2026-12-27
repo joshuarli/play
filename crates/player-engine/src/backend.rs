@@ -276,6 +276,10 @@ impl Demuxer for EngineDemux {
         self.selected.is_some()
     }
 
+    fn duration(&self) -> f64 {
+        self.film.duration
+    }
+
     fn has_video(&self) -> bool {
         self.selected_video.is_some()
     }
@@ -1926,7 +1930,7 @@ mod tests {
         assert_eq!(sub.codec, "subrip");
         assert!(sub.selected, "embedded subs auto-select");
         assert_eq!(subtitle_at(&engine, 0.6), "Hello from SubRip.");
-        assert_eq!(subtitle_at(&engine, 2.9), "");
+        assert_eq!(subtitle_at(&engine, 2.81), "");
         assert_eq!(subtitle_at(&engine, 1.8), "Second cue.");
     }
 

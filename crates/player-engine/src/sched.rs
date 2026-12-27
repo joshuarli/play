@@ -54,6 +54,10 @@ pub trait Demuxer {
     fn read(&mut self) -> DemuxEvent;
     /// If this fails, reading goes on where it was.
     fn seek(&mut self, seconds: f64) -> Result<(), String>;
+    /// What the file says, or 0 if it doesn't.
+    fn duration(&self) -> f64 {
+        0.0
+    }
     fn select_audio(&mut self, stream: usize);
     fn deselect_audio(&mut self) {}
     fn selected_audio(&self) -> usize;
@@ -952,6 +956,7 @@ where
         let left = self.pending_frames.drain(..).collect();
         let mut have_video = self.queue_from(target, left) || !self.demux.has_video() || self.video_finished;
         let preroll_start = Instant::now();
+        let mut sound_end = if sought { 0.0 } else { self.audio_cursor };
         for _ in 0..SEEK_PUMP_LIMIT {
             if have_audio && have_video {
                 break;
@@ -972,6 +977,12 @@ where
                             self.output_cursor = target;
                             self.video_cursor = target;
                         }
+                    }
+                    if let Some(pts) = packet.pts
+                        && packet.kind == StreamKind::Audio
+                        && packet.stream == self.demux.selected_audio()
+                    {
+                        sound_end = sound_end.max(pts + packet.duration.unwrap_or(0.0));
                     }
                     if self.route(packet, target, &mut have_audio, &mut have_video) {
                         return;
@@ -998,6 +1009,16 @@ where
                     self.fail(message);
                     return;
                 }
+            }
+        }
+        if self.eof_seen && self.audio_backlog.is_empty() {
+            // Beyond the end is the end, or else it would take as long to come back.
+            let end = self.demux.duration().max(sound_end).max(self.video_end());
+            if end > 0.0 && target > end {
+                target = end;
+                self.output_cursor = target;
+                self.audio_cursor = target;
+                self.video_cursor = target;
             }
         }
         self.stats.seeks_completed += 1;
