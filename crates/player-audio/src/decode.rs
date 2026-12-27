@@ -3,7 +3,7 @@ use crate::resample::Resampler;
 use crate::session::DecoderSession;
 use player_media::{Packet as MediaPacket, StreamInfo};
 use std::sync::Arc;
-use symphonia::core::audio::Channels;
+use symphonia::core::audio::{ChannelLabel, Channels, Position};
 
 /// How far the time of a packet may be from the end of the sound before it, in seconds.
 const UNEVEN_TIMES: f64 = 0.04;
@@ -19,6 +19,8 @@ pub struct ReadyChunk {
 pub struct PacketDecoder {
     decoder: DecoderSession,
     source_channels: Channels,
+    /// The channels in the order of the samples, if the file has an order of its own.
+    ordered_channels: Option<Channels>,
     target_layout: Layout,
     resampler: Resampler,
     target_rate: u32,
@@ -34,7 +36,7 @@ pub struct PacketDecoder {
 
 fn channels_of(info: &StreamInfo) -> Channels {
     if info.channel_mask != 0
-        && let Some(channels) = symphonia::core::audio::Position::from_bits(info.channel_mask)
+        && let Some(channels) = Position::from_bits(info.channel_mask)
             .map(Channels::Positioned)
     {
         return channels;
@@ -71,6 +73,8 @@ impl PacketDecoder {
         if source_channels.count() == 0 {
             return Err(format!("audio stream '{}' has no channels", stream.codec_name));
         }
+        let places = || stream.channel_order.iter().map(|bit| ChannelLabel::Positioned(Position::from_bits_retain(*bit)));
+        let ordered_channels = (!stream.channel_order.is_empty()).then(|| Channels::Custom(places().collect()));
         let resampler = Resampler::new(
             stream.sample_rate as u32,
             target_rate,
@@ -80,6 +84,7 @@ impl PacketDecoder {
         Ok(PacketDecoder {
             decoder,
             source_channels,
+            ordered_channels,
             target_layout,
             resampler,
             target_rate,
@@ -169,7 +174,7 @@ impl PacketDecoder {
         self.mixed.clear();
         mix_into(
             &decoded.pcm,
-            &decoded.channels,
+            self.ordered_channels.as_ref().filter(|ordered| ordered.count() == decoded.channels.count()).unwrap_or(&decoded.channels),
             self.target_layout,
             &mut self.mixed,
         );

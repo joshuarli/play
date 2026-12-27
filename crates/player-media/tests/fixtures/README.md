@@ -163,3 +163,10 @@ raw 96000 0.02 -c:a pcm_s16be sound-iso-s16be.mp4
 raw 8000 0.1 -c:a pcm_f32le sound-iso-f32le.mp4
 raw 96000 0.1 -c:a aac sound-96k.mp4
 ```
+
+`sound-6-channels.mov` and `sound-6-channels.mp4` have a tone of 200, 300 and so on to 700 Hz in each of six channels. The test changes the layout that they state:
+
+```sh
+ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc=0.5*sin(2*PI*200*t)|0.5*sin(2*PI*300*t)|0.5*sin(2*PI*400*t)|0.5*sin(2*PI*500*t)|0.5*sin(2*PI*600*t)|0.5*sin(2*PI*700*t):c=5.1:s=8000:d=0.05" -flags:a +bitexact -map_metadata -1 -c:a pcm_s16le sound-6-channels.mov
+ffmpeg -fflags +bitexact -i sound-6-channels.mov -flags:a +bitexact -map_metadata -1 -c:a pcm_s16le sound-6-channels.mp4
+```

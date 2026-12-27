@@ -102,6 +102,8 @@ pub struct StreamInfo {
     pub duration_seconds: Option<f64>,
     pub extradata: Vec<u8>,
     pub channel_mask: u64,
+    /// The position bit of each channel, if they aren't in the order of the bits.
+    pub channel_order: Vec<u64>,
     pub sample_aspect_ratio: (i32, i32),
     pub framerate: (i32, i32),
     pub field_order: i32,
@@ -139,6 +141,7 @@ impl Default for StreamInfo {
             duration_seconds: None,
             extradata: Vec::new(),
             channel_mask: 0,
+            channel_order: Vec::new(),
             sample_aspect_ratio: (0, 0),
             framerate: (0, 0),
             field_order: 0,
@@ -512,7 +515,7 @@ fn video_extradata(params: &symphonia::core::codecs::video::VideoCodecParameters
 }
 
 fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &[symphonia::core::meta::Visual]) -> Vec<StreamInfo> {
-    use symphonia::core::audio::Channels;
+    use symphonia::core::audio::{ChannelLabel, Channels};
     use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::TrackFlags;
     let mut out = Vec::new();
@@ -533,7 +536,14 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
         };
         match &track.codec_params {
             Some(CodecParameters::Audio(params)) => {
+                let channel_order: Vec<u64> = match &params.channels {
+                    Some(Channels::Custom(labels)) => (labels.iter())
+                        .filter_map(|label| if let ChannelLabel::Positioned(position) = label { Some(position.bits()) } else { None })
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 let channel_mask = match &params.channels {
+                    Some(Channels::Custom(labels)) if labels.len() == channel_order.len() => channel_order.iter().fold(0, |all, bit| all | bit),
                     Some(Channels::Positioned(positions)) => positions.bits(),
                     Some(Channels::Discrete(count)) => symphonia::core::audio::Position::usual_for_count(u32::from(*count)).map_or(0, |positions| positions.bits()),
                     _ => 0,
@@ -550,6 +560,7 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
                     sample_rate: params.sample_rate.map_or(0, |rate| i32::try_from(rate).unwrap_or(0)),
                     channels: params.channels.as_ref().map_or(0, |channels| i32::try_from(channels.count()).unwrap_or(0)),
                     channel_mask,
+                    channel_order,
                     extradata: params.extra_data.as_ref().map_or_else(Vec::new, |data| data.to_vec()),
                     ..base
                 });
@@ -1226,6 +1237,7 @@ impl MediaSession {
                 // SAFETY: ch_layout is plain data set by the probe.
                 channels,
                 channel_mask,
+                channel_order: Vec::new(),
                 time_base,
                 // SAFETY: duration is plain data set by the probe.
                 duration_seconds: unsafe {
