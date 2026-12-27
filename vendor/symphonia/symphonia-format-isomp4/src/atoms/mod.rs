@@ -46,6 +46,7 @@ pub(crate) mod moov;
 pub(crate) mod mvex;
 pub(crate) mod mvhd;
 pub(crate) mod opus;
+pub(crate) mod pcm;
 pub(crate) mod sidx;
 pub(crate) mod smhd;
 pub(crate) mod stbl;
@@ -95,6 +96,7 @@ pub use moov::MoovAtom;
 pub use mvex::MvexAtom;
 pub use mvhd::MvhdAtom;
 pub use opus::OpusAtom;
+pub use pcm::{EndaAtom, PcmCAtom};
 pub use sidx::SidxAtom;
 pub use smhd::SmhdAtom;
 pub use stbl::StblAtom;
@@ -131,6 +133,8 @@ pub enum AtomType {
     AudioSampleEntryF32,
     AudioSampleEntryF64,
     AudioSampleEntryFlac,
+    AudioSampleEntryIsoFloat,
+    AudioSampleEntryIsoInt,
     AudioSampleEntryLpcm,
     AudioSampleEntryMp3,
     AudioSampleEntryMp4a,
@@ -213,6 +217,8 @@ pub enum AtomType {
     MovieHeader,
     NarratorTag,
     OpusDsConfig,
+    PcmByteOrder,
+    PcmConfig,
     OriginalArtistTag,
     OwnerTag,
     PixelAspectRatio,
@@ -307,10 +313,12 @@ impl From<[u8; 4]> for AtomType {
             b"dvvC" => AtomType::DolbyVisionConfiguration,
             b"edts" => AtomType::Edit,
             b"elst" => AtomType::EditList,
+            b"enda" => AtomType::PcmByteOrder,
             b"esds" => AtomType::Esds,
             b"fl32" => AtomType::AudioSampleEntryF32,
             b"fl64" => AtomType::AudioSampleEntryF64,
             b"fLaC" => AtomType::AudioSampleEntryFlac,
+            b"fpcm" => AtomType::AudioSampleEntryIsoFloat,
             b"free" => AtomType::Free,
             b"ftyp" => AtomType::FileType,
             b"hdlr" => AtomType::Handler,
@@ -320,6 +328,7 @@ impl From<[u8; 4]> for AtomType {
             b"ilst" => AtomType::MetaList,
             b"in24" => AtomType::AudioSampleEntryS24,
             b"in32" => AtomType::AudioSampleEntryS32,
+            b"ipcm" => AtomType::AudioSampleEntryIsoInt,
             b"lpcm" => AtomType::AudioSampleEntryLpcm,
             b"mdat" => AtomType::MediaData,
             b"mdhd" => AtomType::MediaHeader,
@@ -339,6 +348,7 @@ impl From<[u8; 4]> for AtomType {
             b"name" => AtomType::MetaTagName,
             b"Opus" => AtomType::AudioSampleEntryOpus,
             b"pasp" => AtomType::PixelAspectRatio,
+            b"pcmC" => AtomType::PcmConfig,
             b"raw " => AtomType::AudioSampleEntryU8,
             b"sbtt" => AtomType::SubtitleSampleEntryText,
             b"sidx" => AtomType::SegmentIndex,

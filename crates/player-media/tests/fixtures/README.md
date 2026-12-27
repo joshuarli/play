@@ -140,3 +140,19 @@ ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc='0.1*sin(2*PI*440*t)+0.8*lt(mod(t
 python3 crates/player-media/tests/fixtures/packed-sound.py unpacked-sound.mkv packed-sound.mkv
 python3 crates/player-media/tests/fixtures/packed-sound.py unpacked-sound.mkv packed-sound-lengths.mkv --lengths
 ```
+
+The `sound-*` files have 440 Hz at half of full scale, stored in ways that are easy to read wrongly:
+
+```sh
+raw() { ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):s=$1:d=$2" -flags:a +bitexact -map_metadata -1 "${@:3}"; }
+raw 8000 0.1 -c:a pcm_s24be sound-s24be.mov
+raw 8000 0.1 -c:a pcm_s24le sound-s24le.mov
+raw 8000 0.1 -c:a pcm_s32be sound-s32be.mov
+raw 8000 0.1 -c:a pcm_f32be sound-f32be.mov
+raw 8000 0.1 -c:a pcm_s8 sound-s8.mov
+raw 8000 0.1 -c:a pcm_u8 sound-u8.mkv
+raw 8000 0.1 -af "pan=4c|c0=c0|c1=c0|c2=c0|c3=c0" -c:a pcm_s16le sound-4-channels.mov
+raw 96000 0.02 -c:a pcm_s16be sound-iso-s16be.mp4
+raw 8000 0.1 -c:a pcm_f32le sound-iso-f32le.mp4
+raw 96000 0.1 -c:a aac sound-96k.mp4
+```

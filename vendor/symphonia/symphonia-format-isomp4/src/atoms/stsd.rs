@@ -33,8 +33,8 @@ use symphonia_core::errors::Error;
 
 use crate::atoms::{
     AlacAtom, Atom, AtomError, AtomHeader, AtomIterator, AtomType, Av1CAtom, AvcCAtom, Dac3Atom,
-    Dec3Atom, DoviAtom, EsdsAtom, FlacAtom, HvcCAtom, OpusAtom, ReadAtom, Result, WaveAtom, decode_error,
-    unsupported_error,
+    Dec3Atom, DoviAtom, EndaAtom, EsdsAtom, FlacAtom, HvcCAtom, OpusAtom, PcmCAtom, ReadAtom, Result,
+    WaveAtom, decode_error, unsupported_error,
 };
 use crate::fp::FpU16;
 
@@ -81,6 +81,8 @@ impl Atom for StsdAtom {
             | AtomType::AudioSampleEntryOpus
             | AtomType::AudioSampleEntryMp3
             | AtomType::AudioSampleEntryLpcm
+            | AtomType::AudioSampleEntryIsoInt
+            | AtomType::AudioSampleEntryIsoFloat
             | AtomType::AudioSampleEntryQtWave
             | AtomType::AudioSampleEntryALaw
             | AtomType::AudioSampleEntryMuLaw
@@ -230,24 +232,11 @@ impl Atom for AudioSampleEntry {
 
         let is_pcm_codec = is_pcm_codec(header.atom_type);
 
-        match version {
-            0 => {
-                // Version 0.
-                if is_pcm_codec {
-                    entry.codec_id = pcm_codec_id(header.atom_type);
-                    let bits_per_sample = 8 * bytes_per_pcm_sample(entry.codec_id)?;
+        // The size of a PCM sample in versions 0 and 1.
+        let mut pcm_sample_bits = u32::from(entry.sample_size);
 
-                    // Validate the codec-derived bytes-per-sample equals the declared
-                    // bytes-per-sample.
-                    if u32::from(entry.sample_size) != bits_per_sample {
-                        return decode_error("isomp4: invalid pcm sample size");
-                    }
-                    entry.bits_per_sample = Some(bits_per_sample);
-                    entry.bits_per_coded_sample = Some(bits_per_sample);
-                    entry.frames_per_packet = Some(1);
-                    entry.channels = Some(pcm_channels(entry.num_channels)?);
-                }
-            }
+        match version {
+            0 => (),
             1 => {
                 // Version 1.
 
@@ -266,23 +255,7 @@ impl Atom for AudioSampleEntry {
                 // The next value, as defined, is seemingly non-sensical.
                 let _ = it.read_u32()?;
 
-                if is_pcm_codec {
-                    entry.codec_id = pcm_codec_id(header.atom_type);
-                    let codec_bytes_per_sample = bytes_per_pcm_sample(entry.codec_id)?;
-
-                    // Validate the codec-derived bytes-per-sample equals the declared
-                    // bytes-per-sample.
-                    if bytes_per_audio_sample != codec_bytes_per_sample {
-                        return decode_error("isomp4: invalid pcm bytes per sample");
-                    }
-
-                    // The new fields describe the PCM sample format and supersede the original
-                    // version 0 fields.
-                    entry.bits_per_sample = Some(8 * codec_bytes_per_sample);
-                    entry.bits_per_coded_sample = Some(8 * codec_bytes_per_sample);
-                    entry.frames_per_packet = Some(1);
-                    entry.channels = Some(pcm_channels(entry.num_channels)?);
-                }
+                pcm_sample_bits = bytes_per_audio_sample.saturating_mul(8);
             }
             2 => {
                 // Version 2.
@@ -312,7 +285,7 @@ impl Atom for AudioSampleEntry {
                     entry.bits_per_sample = Some(bits_per_sample);
                     entry.bits_per_coded_sample = Some(bits_per_sample);
                     entry.frames_per_packet = Some(u64::from(lpcm_frames_per_packet));
-                    entry.channels = Some(lpcm_channels(entry.num_channels)?);
+                    entry.channels = Some(pcm_channels(entry.num_channels)?);
                 }
             }
             _ => {
@@ -320,8 +293,17 @@ impl Atom for AudioSampleEntry {
             }
         };
 
+        // Samples are big-endian unless an atom says otherwise.
+        let mut is_little_endian = false;
+
         while let Some(entry_header) = it.next_header()? {
             match entry_header.atom_type {
+                AtomType::PcmByteOrder => is_little_endian = it.read_atom::<EndaAtom>()?.is_little,
+                AtomType::PcmConfig => {
+                    let atom = it.read_atom::<PcmCAtom>()?;
+                    is_little_endian = atom.is_little;
+                    pcm_sample_bits = u32::from(atom.sample_bits);
+                }
                 AtomType::Esds => {
                     let atom = it.read_atom::<EsdsAtom>()?;
                     atom.fill_audio_sample_entry(&mut entry)?;
@@ -350,12 +332,22 @@ impl Atom for AudioSampleEntry {
                     // The QuickTime WAVE (aka. siDecompressionParam) atom may contain many
                     // different types of sub-atoms to store decoder parameters.
                     let atom = it.read_atom::<WaveAtom>()?;
+                    is_little_endian |= atom.is_little_endian;
                     atom.fill_audio_sample_entry(&mut entry)?;
                 }
                 _ => {
                     debug!("unknown audio sample entry sub-atom: {:?}.", entry_header.atom_type());
                 }
             }
+        }
+
+        if is_pcm_codec && version < 2 {
+            entry.codec_id = pcm_codec_id(header.atom_type, pcm_sample_bits, is_little_endian);
+            let bits_per_sample = 8 * bytes_per_pcm_sample(entry.codec_id)?;
+            entry.bits_per_sample = Some(bits_per_sample);
+            entry.bits_per_coded_sample = Some(bits_per_sample);
+            entry.frames_per_packet = Some(1);
+            entry.channels = Some(pcm_channels(entry.num_channels)?);
         }
 
         // A MP3 sample entry has no codec-specific atom.
@@ -371,19 +363,53 @@ impl Atom for AudioSampleEntry {
 fn is_pcm_codec(atype: AtomType) -> bool {
     // PCM data in version 0 and 1 is signalled by the sample entry atom type. In version 2, the
     // atom type for PCM data is always LPCM.
-    atype == AtomType::AudioSampleEntryLpcm || pcm_codec_id(atype) != CODEC_ID_NULL_AUDIO
+    matches!(
+        atype,
+        AtomType::AudioSampleEntryLpcm
+            | AtomType::AudioSampleEntryU8
+            | AtomType::AudioSampleEntryS16Le
+            | AtomType::AudioSampleEntryS16Be
+            | AtomType::AudioSampleEntryS24
+            | AtomType::AudioSampleEntryS32
+            | AtomType::AudioSampleEntryF32
+            | AtomType::AudioSampleEntryF64
+            | AtomType::AudioSampleEntryIsoInt
+            | AtomType::AudioSampleEntryIsoFloat
+    )
 }
 
 /// Gets the PCM codec from the sample entry atom type for version 0 and 1 sample entries.
-fn pcm_codec_id(atype: AtomType) -> AudioCodecId {
+fn pcm_codec_id(atype: AtomType, bits: u32, is_little_endian: bool) -> AudioCodecId {
+    let signed = |bits, is_little_endian| match bits {
+        8 => CODEC_ID_PCM_S8,
+        16 if is_little_endian => CODEC_ID_PCM_S16LE,
+        24 if is_little_endian => CODEC_ID_PCM_S24LE,
+        32 if is_little_endian => CODEC_ID_PCM_S32LE,
+        16 => CODEC_ID_PCM_S16BE,
+        24 => CODEC_ID_PCM_S24BE,
+        32 => CODEC_ID_PCM_S32BE,
+        _ => CODEC_ID_NULL_AUDIO,
+    };
+    let float = |bits| match bits {
+        32 if is_little_endian => CODEC_ID_PCM_F32LE,
+        64 if is_little_endian => CODEC_ID_PCM_F64LE,
+        32 => CODEC_ID_PCM_F32BE,
+        64 => CODEC_ID_PCM_F64BE,
+        _ => CODEC_ID_NULL_AUDIO,
+    };
+
     match atype {
+        AtomType::AudioSampleEntryU8 if bits == 16 => CODEC_ID_PCM_S16BE,
         AtomType::AudioSampleEntryU8 => CODEC_ID_PCM_U8,
-        AtomType::AudioSampleEntryS16Le => CODEC_ID_PCM_S16LE,
-        AtomType::AudioSampleEntryS16Be => CODEC_ID_PCM_S16BE,
-        AtomType::AudioSampleEntryS24 => CODEC_ID_PCM_S24LE,
-        AtomType::AudioSampleEntryS32 => CODEC_ID_PCM_S32LE,
-        AtomType::AudioSampleEntryF32 => CODEC_ID_PCM_F32LE,
-        AtomType::AudioSampleEntryF64 => CODEC_ID_PCM_F64LE,
+        AtomType::AudioSampleEntryS16Le => signed(bits, true),
+        AtomType::AudioSampleEntryS16Be => signed(bits, false),
+        AtomType::AudioSampleEntryIsoInt => signed(bits, is_little_endian),
+        AtomType::AudioSampleEntryIsoFloat => float(bits),
+        // The type tells the size of these.
+        AtomType::AudioSampleEntryS24 => signed(24, is_little_endian),
+        AtomType::AudioSampleEntryS32 => signed(32, is_little_endian),
+        AtomType::AudioSampleEntryF32 => float(32),
+        AtomType::AudioSampleEntryF64 => float(64),
         _ => CODEC_ID_NULL_AUDIO,
     }
 }
@@ -454,17 +480,8 @@ fn lpcm_codec_id(bits_per_sample: u32, lpcm_flags: u32) -> AudioCodecId {
     }
 }
 
-/// Gets the audio channels for a version 0 or 1 sample entry.
+/// Gets the audio channels for a PCM sample entry.
 fn pcm_channels(num_channels: u32) -> Result<Channels> {
-    match num_channels {
-        1 => Ok(Channels::Positioned(Position::FRONT_LEFT)),
-        2 => Ok(Channels::Positioned(Position::FRONT_LEFT | Position::FRONT_RIGHT)),
-        _ => decode_error("isomp4: invalid number of channels"),
-    }
-}
-
-/// Gets the audio channels for a version 2 LPCM sample entry.
-fn lpcm_channels(num_channels: u32) -> Result<Channels> {
     if num_channels < 1 {
         return decode_error("isomp4: invalid number of channels");
     }
@@ -473,11 +490,15 @@ fn lpcm_channels(num_channels: u32) -> Result<Channels> {
         return unsupported_error("isomp4: maximum 32 channels");
     }
 
-    // TODO: For LPCM, the channels are "auxilary". They do not have a speaker assignment. Symphonia
-    // does not have a way to represent this yet.
-    let channel_mask = !((!0 << 1) << (num_channels - 1));
+    // The channels do not have a speaker assignment. Symphonia does not have a way to represent this
+    // yet, so they get their usual places.
+    let positions = match num_channels {
+        1 => Some(Position::FRONT_LEFT),
+        _ => Position::usual_for_count(num_channels)
+            .or_else(|| Position::from_bits(!((!0 << 1) << (num_channels - 1)))),
+    };
 
-    match Position::from_bits(channel_mask) {
+    match positions {
         Some(positions) => Ok(Channels::Positioned(positions)),
         _ => unsupported_error("isomp4: unsupported number of channels"),
     }
