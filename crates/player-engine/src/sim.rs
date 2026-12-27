@@ -1179,6 +1179,33 @@ mod tests {
         assert_eq!(shown_after(&h, 0).last(), Some(&0.96), "{:?}", h.stats());
     }
 
+    /// When a video of `duration` ends whose last picture states a length of `stated`.
+    fn time_with_last_picture(fps: f64, duration: f64, stated: f64) -> f64 {
+        let mut demux = FakeDemux::build(duration, fps, 0.0, 0, false, false);
+        demux.script.last_mut().unwrap().duration = Some(stated);
+        let mut h = Harness::with_video_delay(demux, 0);
+        h.sim.open();
+        while h.sim.state() != State::Ended {
+            h.step_checked(DT);
+            assert!(h.now < 60.0, "it never ends: {:?}", h.sim.state());
+        }
+        h.now
+    }
+
+    #[test]
+    fn a_wild_length_of_the_last_picture_does_not_hold_up_the_end() {
+        for (fps, duration, stated, expected) in [
+            (25.0, 1.0, 0.04, 1.0),
+            (25.0, 1.0, 3.0, 3.96),
+            (25.0, 1.0, 3600.0, 10.96),
+            (0.2, 15.0, 5.0, 15.0),
+            (0.2, 15.0, 3600.0, 30.0),
+        ] {
+            let time = time_with_last_picture(fps, duration, stated);
+            assert!((time - expected).abs() < 0.1, "{fps} a second, {stated} s: ended after {time} s, not {expected}");
+        }
+    }
+
     /// A clip of 60 s whose video ends after 1 s.
     fn long_sound(delay: usize) -> Harness {
         let mut demux = FakeDemux::av(59.99, 25.0, 0.04).with_keyframes(0.5);

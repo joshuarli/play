@@ -520,17 +520,38 @@ FIXTURE_ATTEMPTS = 2
 FIXTURE_TIMEOUT = 120
 
 
-def run_fixture_generator(timeout):
+def running_commands(group):
+    """The command lines of a process group, the newest process last."""
+    if Path("/proc/self/stat").exists():
+        found = []
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                fields = stat.read_text().rpartition(")")[2].split()
+                line = (stat.parent / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+            except OSError:
+                continue  # It ended.
+            if int(fields[2]) == group and line:
+                found.append((int(stat.parent.name), line))
+        return [line for _, line in sorted(found)]
+    listing = subprocess.run(["ps", "-ax", "-o", "pgid=,args="], capture_output=True, text=True, timeout=30).stdout
+    rows = (line.split(None, 1) for line in listing.splitlines())
+    return [row[1] for row in rows if len(row) == 2 and row[0] == str(group)]
+
+
+def run_fixture_generator(timeout, command=(str(ROOT / "tests" / "fixtures" / "gen.sh"),)):
     proc = subprocess.Popen(
-        [str(ROOT / "tests" / "fixtures" / "gen.sh")], cwd=str(ROOT),
+        list(command), cwd=str(ROOT),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         start_new_session=True,
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        # What it was doing is all there is to tell why.
+        commands = running_commands(proc.pid)
         os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
+        stdout, stderr = proc.communicate()
+        exc.output = tail((stdout + stderr).splitlines() + ["running: " + line for line in commands[-3:]])
         raise
     return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
@@ -540,12 +561,12 @@ def gate_fixtures(results, args):
         try:
             proc = run_fixture_generator(FIXTURE_TIMEOUT)
             break
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             if attempt == FIXTURE_ATTEMPTS:
                 results.check("fixtures: generation", False,
-                              f"timed out after {FIXTURE_ATTEMPTS} attempts")
+                              f"timed out after {FIXTURE_ATTEMPTS} attempts\n{exc.output}")
                 return
-            print("RETRY fixtures: generator timed out; retrying", flush=True)
+            print(f"RETRY fixtures: generator timed out; retrying\n{exc.output}", flush=True)
     results.check("fixtures: generation", proc.returncode == 0,
                   tail((proc.stdout + proc.stderr).splitlines()))
 

@@ -20,6 +20,7 @@ pub mod limits {
 }
 
 pub(crate) mod alac;
+pub(crate) mod av1c;
 pub(crate) mod avcc;
 pub(crate) mod co64;
 pub(crate) mod ctts;
@@ -68,6 +69,7 @@ use crate::atoms::limits::MAX_ITERATION_DEPTH;
 
 pub use self::meta::MetaAtom;
 pub use alac::AlacAtom;
+pub use av1c::Av1CAtom;
 pub use avcc::AvcCAtom;
 pub use co64::Co64Atom;
 #[allow(unused_imports)]
@@ -141,6 +143,7 @@ pub enum AtomType {
     AudioSampleEntryS32,
     AudioSampleEntryU8,
     AuthorTag,
+    Av1Configuration,
     AvcConfiguration,
     BitRate,
     ChunkOffset,
@@ -267,6 +270,7 @@ pub enum AtomType {
     VisualSampleEntryDvhe,
     VisualSampleEntryHev1,
     VisualSampleEntryHvc1,
+    VisualSampleEntryJpeg,
     VisualSampleEntryMp4v,
     VisualSampleEntryVp8,
     VisualSampleEntryVp9,
@@ -285,6 +289,7 @@ impl From<[u8; 4]> for AtomType {
             b"alaw" => AtomType::AudioSampleEntryALaw,
             b"av01" => AtomType::VisualSampleEntryAv1,
             b"avc1" => AtomType::VisualSampleEntryAvc1,
+            b"av1C" => AtomType::Av1Configuration,
             b"avcC" => AtomType::AvcConfiguration,
             b"btrt" => AtomType::BitRate,
             b"ec-3" => AtomType::AudioSampleEntryEc3,
@@ -327,6 +332,7 @@ impl From<[u8; 4]> for AtomType {
             b"moof" => AtomType::MovieFragment,
             b"moov" => AtomType::Movie,
             b"mp4a" => AtomType::AudioSampleEntryMp4a,
+            b"jpeg" => AtomType::VisualSampleEntryJpeg,
             b"mp4v" => AtomType::VisualSampleEntryMp4v,
             b"mvex" => AtomType::MovieExtends,
             b"mvhd" => AtomType::MovieHeader,
