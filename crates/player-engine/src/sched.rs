@@ -206,6 +206,8 @@ pub struct Scheduler<D, A, V, AO, VO> {
     audio_cursor: f64,
     output_cursor: f64,
     video_cursor: f64,
+    /// Where the last picture ends, of those that were read.
+    video_end: f64,
     eof_seen: bool,
     /// The video decoder was told that no packets follow. A flush takes that back.
     video_finished: bool,
@@ -262,6 +264,7 @@ where
             audio_cursor: 0.0,
             output_cursor: 0.0,
             video_cursor: 0.0,
+            video_end: 0.0,
             eof_seen: false,
             video_finished: false,
             stats: Stats::default(),
@@ -353,9 +356,17 @@ where
         self.pending_frames.clear();
     }
 
+    fn read_demux(&mut self) -> DemuxEvent {
+        let event = self.demux.read();
+        if let DemuxEvent::Packet(Packet { kind: StreamKind::Video, pts: Some(pts), duration: Some(duration), .. }) = &event {
+            self.video_end = self.video_end.max(pts + duration);
+        }
+        event
+    }
+
     fn read(&mut self) -> DemuxEvent {
         let Some(event) = self.read_ahead.pop_front() else {
-            return self.demux.read();
+            return self.read_demux();
         };
         if let DemuxEvent::Packet(packet) = &event {
             self.read_ahead_bytes -= packet.payload.len();
@@ -385,7 +396,7 @@ where
             if has_new || !self.video_search_wanted(now) {
                 return;
             }
-            match self.demux.read() {
+            match self.read_demux() {
                 DemuxEvent::Packet(packet) if packet.kind == StreamKind::Audio => {
                     self.read_ahead_bytes += packet.payload.len();
                     self.read_ahead.push_back(DemuxEvent::Packet(packet));
@@ -1158,6 +1169,9 @@ where
         if self.prerolling_video {
             return Some(0.0);
         }
+        if state == State::Draining && self.pending_frames.is_empty() && speed > 0.0 && position < self.video_end {
+            wait = (self.video_end - position) / speed;
+        }
         if state == State::Playing && (self.packets_wanted(now) || self.video_search_wanted(now)) {
             return Some(0.0);
         }
@@ -1354,12 +1368,14 @@ where
             return;
         }
         let audio_drained = self.audio_backlog.is_empty() && self.audio_out.drained();
-        if self.clock.is_audio_driven() && audio_drained && !self.pending_frames.is_empty() {
+        let is_picture_due = self.clock.position(now) < self.video_end;
+        if self.clock.is_audio_driven() && audio_drained && (is_picture_due || !self.pending_frames.is_empty()) {
             self.clock.use_system_time(now);
         }
         self.present_due(now);
         self.observe(now);
-        if self.pending_frames.is_empty() && audio_drained {
+        // The last picture has a length too, such as that of a slide.
+        if self.pending_frames.is_empty() && audio_drained && !is_picture_due {
             let _ = self.machine.apply(Event::Drained);
             // Sound that ends right at the target of a seek never plays.
             self.complete_seek();

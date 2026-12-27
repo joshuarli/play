@@ -126,3 +126,9 @@ ffmpeg "${picture[@]/64x64/64x48}" -c:v libvpx-vp9 -crf 50 -b:v 0 vp9.mp4
 ffmpeg "${picture[@]/64x64/64x48}" -c:v mjpeg -q:v 20 jpeg.mov
 ffmpeg "${picture[@]/64x64/64x48}" -c:v mjpeg -q:v 20 jpeg.mp4
 ```
+
+`slides.mp4` has two pictures of a second each, and no sound:
+
+```sh
+ffmpeg -fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=1:d=2 -c:v libx264 -crf 40 -flags:v +bitexact slides.mp4
+```

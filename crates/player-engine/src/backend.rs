@@ -1815,6 +1815,18 @@ mod tests {
         }
     }
 
+    /// Two pictures of a second each, without sound.
+    #[test]
+    fn the_last_picture_stays_for_its_time() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../player-media/tests/fixtures/slides.mp4");
+        let engine = SchedulerEngine::load_null_video(path, SinkKind::Null, StartState::default()).expect("engine loads");
+        let started = Instant::now();
+        let status = poll_until(&engine, StdDuration::from_secs(10), |status| status.ended);
+        let took = started.elapsed().as_secs_f64();
+        assert!(status.error.is_none(), "{status:?}");
+        assert!((1.9..3.0).contains(&took), "two seconds played for {took} s: {status:?}");
+    }
+
     /// The video ends after 24 frames, and the sound plays for 7 s more. The decoder holds back the last frames.
     #[test]
     fn the_last_frames_show_in_time_when_the_sound_runs_on() {
