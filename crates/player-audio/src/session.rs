@@ -207,6 +207,9 @@ impl DecoderSession {
     }
 
     pub fn decode(&mut self, packet: &player_media::Packet) -> Result<DecodedAudio, String> {
+        if packet.data.is_empty() {
+            return Err("a piece of the sound is missing".to_owned());
+        }
         self.go_to_part(packet.part.as_ref())?;
         let (num, den) = self.time_base;
         let den = if den == 0 { 1 } else { den };

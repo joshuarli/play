@@ -2591,6 +2591,25 @@ mod tests {
         assert!(sound(read_all(&mut session)) == all);
     }
 
+    #[test]
+    fn sound_after_a_lost_chunk_of_an_avi_keeps_its_time() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mp3-in-even-chunks.avi");
+        let mut film = std::fs::read(path).expect("reads");
+        let sound = |path: &str| read_all(&mut MediaSession::open(path).expect("opens")).into_iter().filter(|packet| packet.0 == 1).collect::<Vec<_>>();
+        let whole = sound(path);
+        let chunks: Vec<_> = film.windows(8).enumerate().filter(|(_, head)| head == b"01wb\xf4\x01\0\0").map(|(at, _)| at + 8).collect();
+        assert_eq!(chunks.len(), 8);
+        film[chunks[3]..][..500].fill(0);
+        let copy = std::env::temp_dir().join(format!("lost-chunk-{}.avi", std::process::id()));
+        std::fs::write(&copy, film).expect("copy writes");
+        let (lost, rest): (Vec<_>, Vec<_>) = sound(copy.to_str().expect("a UTF-8 path")).into_iter().partition(|packet| packet.2.is_empty());
+        std::fs::remove_file(&copy).expect("copy removes");
+        // One packet stands for all that is missing, so that there is one message.
+        assert_eq!(lost.len(), 1);
+        assert_eq!(rest.len(), whole.len() - 8);
+        assert!(rest[..20] == whole[..20] && rest[20..] == whole[28..]);
+    }
+
     /// The second file is the first one cut off before its index, as an interrupted recording is.
     #[test]
     fn avi_without_an_index_seeks_like_one_with_it() {
