@@ -2367,6 +2367,31 @@ mod tests {
         }
     }
 
+    /// Unlike for H.264, the type of the sample entry alone says what these are.
+    #[test]
+    fn av1_vp9_and_motion_jpeg_in_an_mp4_have_all_their_pictures() {
+        for (name, codec) in [("av1.mp4", "av1"), ("vp9.mp4", "vp9"), ("jpeg.mov", "mjpeg"), ("jpeg.mp4", "mjpeg")] {
+            let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            let streams = MediaSession::open(&path).expect("opens").streams();
+            let stream = streams.iter().find(|stream| stream.kind == StreamKind::Video).expect("a video stream");
+            assert_eq!(stream.codec_name, codec, "{name}");
+
+            let mut decoder = VideoSession::open(&path, stream.index, HwRequest::None).expect("a decoder");
+            let mut num_frames = 0;
+            loop {
+                match decoder.pump().expect("decodes") {
+                    PumpResult::Frame(frame) => {
+                        assert_eq!((frame.width(), frame.height()), (stream.width, stream.height), "{name}");
+                        num_frames += 1;
+                    }
+                    PumpResult::NeedMore => (),
+                    PumpResult::Ended => break,
+                }
+            }
+            assert_eq!(num_frames, 5, "{name}");
+        }
+    }
+
     fn fixtures() -> PathBuf {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")

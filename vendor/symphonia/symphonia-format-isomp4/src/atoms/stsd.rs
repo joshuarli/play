@@ -24,13 +24,16 @@ use symphonia_core::codecs::audio::{
 };
 use symphonia_core::codecs::subtitle::SubtitleCodecParameters;
 use symphonia_core::codecs::subtitle::well_known::CODEC_ID_MOV_TEXT;
+use symphonia_core::codecs::video::well_known::{
+    CODEC_ID_AV1, CODEC_ID_MJPEG, CODEC_ID_VP8, CODEC_ID_VP9,
+};
 use symphonia_core::codecs::video::{VideoCodecId, VideoCodecParameters, VideoExtraData};
 use symphonia_core::codecs::{CodecParameters, CodecProfile};
 use symphonia_core::errors::Error;
 
 use crate::atoms::{
-    AlacAtom, Atom, AtomError, AtomHeader, AtomIterator, AtomType, AvcCAtom, Dac3Atom, Dec3Atom, DoviAtom,
-    EsdsAtom, FlacAtom, HvcCAtom, OpusAtom, ReadAtom, Result, WaveAtom, decode_error,
+    AlacAtom, Atom, AtomError, AtomHeader, AtomIterator, AtomType, Av1CAtom, AvcCAtom, Dac3Atom,
+    Dec3Atom, DoviAtom, EsdsAtom, FlacAtom, HvcCAtom, OpusAtom, ReadAtom, Result, WaveAtom, decode_error,
     unsupported_error,
 };
 use crate::fp::FpU16;
@@ -96,6 +99,7 @@ impl Atom for StsdAtom {
             | AtomType::VisualSampleEntryDvhe
             | AtomType::VisualSampleEntryHev1
             | AtomType::VisualSampleEntryHvc1
+            | AtomType::VisualSampleEntryJpeg
             | AtomType::VisualSampleEntryMp4v
             | AtomType::VisualSampleEntryVp8
             | AtomType::VisualSampleEntryVp9 => {
@@ -518,7 +522,7 @@ impl VisualSampleEntry {
 }
 
 impl Atom for VisualSampleEntry {
-    fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
+    fn read<R: ReadAtom>(it: &mut AtomIterator<R>, header: &AtomHeader) -> Result<Self> {
         // SampleEntry portion
 
         // Reserved. All 0.
@@ -537,6 +541,14 @@ impl Atom for VisualSampleEntry {
             height: it.read_u16()?,
             horiz_res: f64::from(FpU16::parse_raw(it.read_u32()?)),
             vert_res: f64::from(FpU16::parse_raw(it.read_u32()?)),
+            // The type of the entry says it for these. For the others, the settings do.
+            codec_id: match header.atom_type() {
+                AtomType::VisualSampleEntryAv1 => CODEC_ID_AV1,
+                AtomType::VisualSampleEntryJpeg => CODEC_ID_MJPEG,
+                AtomType::VisualSampleEntryVp8 => CODEC_ID_VP8,
+                AtomType::VisualSampleEntryVp9 => CODEC_ID_VP9,
+                _ => Default::default(),
+            },
             ..Default::default()
         };
 
@@ -571,6 +583,10 @@ impl Atom for VisualSampleEntry {
                 AtomType::Esds => {
                     let atom = it.read_atom::<EsdsAtom>()?;
                     atom.fill_video_sample_entry(&mut entry)?;
+                }
+                AtomType::Av1Configuration => {
+                    let atom = it.read_atom::<Av1CAtom>()?;
+                    atom.fill_video_sample_entry(&mut entry);
                 }
                 AtomType::AvcConfiguration => {
                     let atom = it.read_atom::<AvcCAtom>()?;

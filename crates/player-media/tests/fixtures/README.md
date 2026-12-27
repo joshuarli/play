@@ -116,3 +116,13 @@ printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=%s\nEND=%s\ntitle=%s\n[CHAP
 ffmpeg -fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=10:d=2 -f lavfi -i sine=r=16000:d=2 -i chapters.txt -map 0 -map 1 -map_chapters 2 -c:v libx264 -crf 40 -g 10 -c:a aac -b:a 16k -flags:v +bitexact -flags:a +bitexact -output_ts_offset 1000 late-clock.mkv
 ffmpeg -fflags +bitexact -f lavfi -i sine=r=48000:d=2 -c:a libopus -b:a 16k -flags:a +bitexact -page_duration 200000 -output_ts_offset 1000 late-clock.ogg
 ```
+
+Four are for codecs that an MP4 names only by the type of the entry, or by its object type:
+
+```sh
+picture=(-fflags +bitexact -f lavfi -i testsrc2=s=64x64:r=10:d=0.5 -flags:v +bitexact)
+ffmpeg "${picture[@]}" -c:v libsvtav1 -preset 12 -crf 55 av1.mp4
+ffmpeg "${picture[@]/64x64/64x48}" -c:v libvpx-vp9 -crf 50 -b:v 0 vp9.mp4
+ffmpeg "${picture[@]/64x64/64x48}" -c:v mjpeg -q:v 20 jpeg.mov
+ffmpeg "${picture[@]/64x64/64x48}" -c:v mjpeg -q:v 20 jpeg.mp4
+```
