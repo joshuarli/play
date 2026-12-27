@@ -129,18 +129,26 @@ fn h264(data: &[u8]) -> Option<Stated> {
     Some(out)
 }
 
-/// Whether an H.264 packet starts anew, or `None` if it has no picture. Each unit has its length in so many bytes in front,
-/// or a start code.
-pub(crate) fn h264_slice_is_idr(data: &[u8], length_size: Option<u8>) -> Option<bool> {
+/// Whether the picture in an H.264 packet is a B-frame, or `None` if there is no picture. Each unit has its length in so
+/// many bytes in front, or a start code.
+pub(crate) fn h264_is_b_frame(data: &[u8], length_size: Option<u8>) -> Option<bool> {
     use oxideav_h264::nal::{AnnexBSplitter, AvccSplitter};
-    let kind = |nal: &[u8]| match nal.first()? & 0x1f {
-        1 | 2 => Some(false),
-        5 => Some(true),
-        _ => None,
+    let slice = |nal: &[u8]| {
+        let (header, slice) = nal.split_first()?;
+        if !matches!(header & 0x1f, 1 | 2 | 5) {
+            return None;
+        }
+        // Two numbers in Exp-Golomb code: the first macroblock, and the type.
+        let mut bits = slice.iter().take(8).fold(0u64, |bits, byte| bits << 8 | u64::from(*byte));
+        bits <<= 64 - 8 * slice.len().clamp(1, 8);
+        bits = bits.checked_shl(2 * bits.leading_zeros() + 1).unwrap_or(0);
+        let zeros = bits.leading_zeros();
+        let kind = bits.checked_shr(63 - (2 * zeros).min(63)).unwrap_or(0).saturating_sub(1);
+        Some(kind % 5 == 1)
     };
     match length_size {
-        Some(size) => AvccSplitter::new(data, size).ok()?.map_while(Result::ok).find_map(kind),
-        None => AnnexBSplitter::new(data).find_map(kind),
+        Some(size) => AvccSplitter::new(data, size).ok()?.map_while(Result::ok).find_map(slice),
+        None => AnnexBSplitter::new(data).find_map(slice),
     }
 }
 

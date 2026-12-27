@@ -888,8 +888,9 @@ enum Decoder {
 
 /// Gives each picture its time, if those of the packets only count them, as in an AVI.
 ///
-/// With B-frames, H.264 pictures aren't shown in the order in which they are decoded. The picture that is shown first has
-/// the first time, and so on.
+/// With B-frames, H.264 pictures aren't shown in the order in which they are decoded. The packets have a P-frame, and then
+/// the B-frames that are shown before it. So the P-frame has the last time before the next one, and the B-frames have the
+/// others in their order. That also holds after a picture was lost.
 #[derive(Default)]
 struct ShownTimes {
     is_needed: bool,
@@ -897,8 +898,8 @@ struct ShownTimes {
     length_size: Option<u8>,
     /// The times that no picture has yet.
     free: std::collections::BTreeSet<i64>,
-    /// The times of the packets that nothing before them is shown after.
-    starts: std::collections::BTreeSet<i64>,
+    /// The times of the packets that don't have a B-frame.
+    others: std::collections::BTreeSet<i64>,
 }
 
 impl ShownTimes {
@@ -914,26 +915,30 @@ impl ShownTimes {
     fn sent(&mut self, data: &[u8], ticks: Option<i64>) {
         let Some(ticks) = ticks.filter(|_| self.is_needed) else { return };
         // Some programs write packets without a picture.
-        let Some(is_start) = crate::picture::h264_slice_is_idr(data, self.length_size) else { return };
+        let Some(is_b_frame) = crate::picture::h264_is_b_frame(data, self.length_size) else { return };
         self.free.insert(ticks);
-        if is_start {
-            self.starts.insert(ticks);
+        if !is_b_frame {
+            self.others.insert(ticks);
         }
     }
 
     /// The time of a picture whose packet had this time.
     fn take(&mut self, ticks: i64) -> i64 {
-        if self.starts.remove(&ticks) {
-            // Those before it didn't become pictures.
-            self.free = self.free.split_off(&ticks);
-            self.starts = self.starts.split_off(&ticks);
-        }
-        self.free.pop_first().unwrap_or(ticks)
+        let time = if self.others.contains(&ticks) {
+            self.others = self.others.split_off(&(ticks + 1));
+            let next = self.others.first().copied().unwrap_or(i64::MAX);
+            self.free.range(..next).next_back().copied()
+        } else {
+            self.free.first().copied()
+        };
+        let Some(time) = time else { return ticks };
+        self.free = self.free.split_off(&(time + 1));
+        time
     }
 
     fn clear(&mut self) {
         self.free.clear();
-        self.starts.clear();
+        self.others.clear();
     }
 }
 
@@ -3626,19 +3631,40 @@ mod tests {
     fn a_lost_picture_does_not_move_the_ones_after_it() {
         let info = StreamInfo { codec_name: "h264".to_string(), times_count_packets: true, ..StreamInfo::default() };
         let mut times = ShownTimes::of(&info);
-        let (start, other, none) = ([0, 0, 1, 0x65, 0x88], [0, 0, 1, 0x41, 0x9a], [0x7f]);
+        let (start, p_frame, b_frame, none) =
+            ([0, 0, 1, 0x65, 0x88], [0, 0, 1, 0x41, 0x9a], [0, 0, 1, 0x01, 0x9e], [0x7f]);
+        // A long film has a P-frame and the three B-frames before it again and again. The packets of these are in
+        // another order: the second one is a reference of the others.
+        let mut pictures = Vec::new();
         times.sent(&start, Some(0));
-        for (at, data) in (1..).zip([&other, &other, &other, &start, &other, &other]) {
+        pictures.push((times.take(0), 0));
+        for first in (1..800).step_by(4) {
+            // The decoder gives the pictures once it has the next P-frame.
+            for at in if first == 1 { 0..5 } else { 1..5 } {
+                times.sent(if at % 4 == 0 { &p_frame } else { &b_frame }, Some(first + at));
+            }
+            for (at, shown) in [(2, 0), (1, 1), (3, 2), (0, 3)] {
+                // These are lost: two B-frames of one group, a P-frame, and the last B-frame of a group.
+                if ![122, 123, 517, 700].contains(&(first + at)) {
+                    pictures.push((times.take(first + at), first + shown));
+                }
+            }
+        }
+        assert_eq!(pictures.len(), 797);
+        assert!(pictures.is_sorted_by(|a, b| a.0 < b.0), "{pictures:?}");
+        let moved: Vec<_> = pictures.iter().filter(|(time, right)| time != right).copied().collect();
+        assert_eq!(moved, [(121, 123), (520, 521), (521, 522), (522, 523)]);
+
+        // A packet has no picture. Then the film goes on elsewhere.
+        times.clear();
+        for (at, data) in (0..).zip([&start[..], &none, &p_frame, &b_frame]) {
             times.sent(data, Some(at));
         }
-        // The picture of the last packet before the second start is lost.
-        assert_eq!([0, 2, 1, 4, 6, 5].map(|at| times.take(at)), [0, 1, 2, 4, 5, 6]);
-        // One packet has no picture.
-        times.sent(&other, Some(7));
-        times.sent(&none, Some(8));
-        times.sent(&other, Some(9));
-        times.sent(&other, Some(10));
-        assert_eq!([7, 10, 9].map(|at| times.take(at)), [7, 9, 10]);
+        assert_eq!([0, 3, 2].map(|at| times.take(at)), [0, 2, 3]);
+        times.sent(&start, Some(40));
+        times.clear();
+        times.sent(&start, Some(20));
+        assert_eq!(times.take(20), 20);
         // The times of an MKV are those at which its pictures are shown.
         let mut times = ShownTimes::of(&StreamInfo { times_count_packets: false, ..info });
         times.sent(&start, Some(5));
