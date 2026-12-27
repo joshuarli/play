@@ -54,8 +54,13 @@ pub struct MpaReader<'s> {
     /// Where the padding ends. No later packet is trimmed.
     trim_end: Option<Timestamp>,
     first_header: FrameHeader,
-    /// The bitrate is constant, so each position has a time that can be calculated.
+    /// The bitrate of the first frame that was read after a tag, which can have another one.
+    bitrate: Option<u32>,
+    /// The bitrate is constant as far as is known, so each position has a time that can be
+    /// calculated.
     is_cbr: bool,
+    /// The frames before this place were counted, so its time is right with any bitrate.
+    is_counted: bool,
     /// The number of frames is not stated for the whole file.
     is_estimate: bool,
     /// Where some of the frames start that were read, in order.
@@ -291,6 +296,8 @@ impl FormatReader for MpaReader<'_> {
             _ => (),
         };
 
+        let is_calculated = !self.is_counted;
+
         // Step 2
         //
         // Following the pre-seek operation above, parse MPEG frames (packets) one-by-one from the
@@ -305,6 +312,10 @@ impl FormatReader for MpaReader<'_> {
             let (header, packet) = match self.read_frame() {
                 Ok(frame) => frame,
                 Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if is_calculated && !self.is_cbr {
+                        return self.seek(mode, to);
+                    }
+
                     // MPEG streams have no well-defined end, so if no more frames can be read then
                     // assume the seek position is out-of-range. This would normally only happen if
                     // the duration of the track is unknown, or it is was longer than the track
@@ -356,7 +367,13 @@ impl FormatReader for MpaReader<'_> {
                 self.next_packet_ts, pos, main_data_begin, place.ts, place.pos,
             );
 
+            let was_cbr = self.is_cbr;
             self.go_to(&place)?;
+
+            // The bitrate turned out to change, so the calculated position was wrong.
+            if is_calculated && !was_cbr {
+                return self.seek(mode, to);
+            }
             break;
         }
 
@@ -531,7 +548,10 @@ impl<'s> MpaReader<'s> {
             last_header: header,
             trim_end,
             first_header: header,
+            // If the length is estimated without a tag, the first header is that of a frame.
+            bitrate: is_estimate.then_some(header.bitrate),
             is_cbr,
+            is_counted: true,
             is_estimate,
             places: Vec::new(),
         })
@@ -600,6 +620,7 @@ impl<'s> MpaReader<'s> {
         // Resync to the start of the next MPEG frame.
         let (header, _) = read_mpeg_frame_strict(&mut self.reader)?;
         self.last_header = header;
+        self.is_counted = false;
 
         // The byte position of the next MPEG frame relative to the start of the audio data.
         let audio_byte_pos = u128::from(self.reader.pos() - self.first_packet_pos);
@@ -637,7 +658,8 @@ impl<'s> MpaReader<'s> {
         let num_before = self.places.partition_point(|place| place.ts <= latest_ts);
         let known = num_before.checked_sub(1).map(|index| self.places[index]);
 
-        if self.next_packet_ts <= latest_ts
+        if self.is_counted
+            && self.next_packet_ts <= latest_ts
             && known.is_none_or(|place| place.ts <= self.next_packet_ts)
         {
             return Ok(());
@@ -649,6 +671,7 @@ impl<'s> MpaReader<'s> {
             ts_remainder: 0,
             last_header: self.first_header,
         };
+        self.is_counted = true;
         self.go_to(&known.unwrap_or(start))
     }
 
@@ -673,6 +696,7 @@ impl<'s> MpaReader<'s> {
         let last_ts = self.places.last().map_or(Timestamp::ZERO, |place| place.ts);
 
         if !self.is_cbr
+            && self.is_counted
             && self.next_packet_ts > last_ts.saturating_add(Duration::from(PLACE_DISTANCE))
         {
             self.places.push(Place {
@@ -701,6 +725,7 @@ impl<'s> MpaReader<'s> {
                 warn!("found an unexpected vbri tag, discarding");
             }
             else {
+                self.is_cbr &= *self.bitrate.get_or_insert(header.bitrate) == header.bitrate;
                 break Ok((header, data));
             }
 

@@ -2596,33 +2596,44 @@ mod tests {
     #[test]
     fn an_mp3_with_a_changing_bitrate_seeks_to_the_right_frame() {
         const FRAME_SECONDS: f64 = 1152.0 / 44_100.0;
-        // 32, 320 and 128 kbit/s, and each frame has its number after the header and side information.
-        let frame = |number: u32| {
-            let (bitrate, size) = match number {
-                0..1000 => (0x10, 104),
-                1000..4000 => (0xe0, 1044),
-                _ => (0x90, 417),
-            };
-            let mut frame = vec![0; size];
-            frame[..4].copy_from_slice(&[0xff, 0xfb, bitrate, 0]);
-            frame[40..44].copy_from_slice(&number.to_be_bytes());
-            frame
+        // The header's third byte and the size of a frame.
+        const QUIET: (u8, usize) = (0x10, 104);
+        const MIDDLE: (u8, usize) = (0x90, 417);
+        const LOUD: (u8, usize) = (0xe0, 1044);
+
+        // Each frame has its number after the header and side information.
+        let sound = |parts: &[((u8, usize), usize)]| {
+            let frames = parts.iter().flat_map(|(kind, count)| std::iter::repeat_n(*kind, *count));
+            Vec::from_iter((0u32..).zip(frames).flat_map(|(number, (bitrate, size))| {
+                let mut frame = vec![0; size];
+                frame[..4].copy_from_slice(&[0xff, 0xfb, bitrate, 0]);
+                frame[40..44].copy_from_slice(&number.to_be_bytes());
+                frame
+            }))
         };
-        let plain = Vec::from_iter((0..5000).flat_map(frame));
+        let changing = sound(&[(QUIET, 1000), (LOUD, 3000), (MIDDLE, 1000)]);
         let mut tag = vec![0; 417];
         tag[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
         tag[36..48].copy_from_slice(b"Xing\0\0\0\x03\0\0\x13\x88");
-        let size = u32::try_from(plain.len() + tag.len()).unwrap();
+        let size = u32::try_from(changing.len() + tag.len()).unwrap();
         tag[48..52].copy_from_slice(&size.to_be_bytes());
+        // The start and the middles of the last three quarters, where the reader looks for another bitrate.
+        let hidden = [MIDDLE, LOUD, LOUD, MIDDLE, LOUD, MIDDLE, LOUD, MIDDLE];
+        let hidden = hidden.map(|kind| (kind, if kind == LOUD { 399 } else { 1000 }));
 
-        for (name, bytes) in [("plain", plain.clone()), ("tagged", [tag, plain].concat())] {
+        for (name, bytes, length_error) in [
+            ("plain", changing.clone(), 0.05),
+            ("tagged", [tag, changing].concat(), 0.001),
+            ("hidden", sound(&hidden), 0.5),
+        ] {
+            let count: u32 = if name == "hidden" { 4 * 1000 + 4 * 399 } else { 5000 };
             let path = std::env::temp_dir().join(format!("{name}-bitrates-{}.mp3", std::process::id()));
             std::fs::write(&path, bytes).expect("writes");
             let mut session = MediaSession::open(path.to_str().expect("a UTF-8 path")).expect("opens");
             let length = session.duration_seconds().expect("a length");
-            assert!((length / (5000.0 * FRAME_SECONDS) - 1.0).abs() < 0.05, "{name} says {length}");
+            assert!((length / (f64::from(count) * FRAME_SECONDS) - 1.0).abs() < length_error, "{name} says {length}");
 
-            for number in [4990u32, 10, 2500, 999, 4500, 0, 1001] {
+            for number in [2500u32, 10, 4990, count - 1, 999, 4500, 0, 1001] {
                 session.seek_seconds((f64::from(number) + 0.5) * FRAME_SECONDS).expect("seeks");
                 let packet = session.read_packet().expect("a packet");
                 let time = packet.pts_seconds.expect("a time");
