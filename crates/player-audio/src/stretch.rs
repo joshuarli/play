@@ -1,3 +1,5 @@
+use crate::dot::dot;
+
 pub struct TimeStretch {
     channels: usize,
     hop: usize,
@@ -13,7 +15,9 @@ pub struct TimeStretch {
 impl TimeStretch {
     pub fn new(rate: u32, channels: usize) -> Self {
         let hop = (rate as usize / 100).max(1);
-        Self { channels, hop, search: (hop / 2).max(1), speed: 1.0, input: Vec::new(), input_start: 0, input_frames: 0, output_frames: 0, overlap: Vec::new() }
+        // The pieces must fit together for the lowest sounds of a voice too. A search of 10 ms to each side finds a
+        // whole wave of all that is above 50 Hz.
+        Self { channels, hop, search: hop, speed: 1.0, input: Vec::new(), input_start: 0, input_frames: 0, output_frames: 0, overlap: Vec::new() }
     }
 
     pub fn reset(&mut self, speed: f64) -> Result<(), String> {
@@ -74,6 +78,29 @@ impl TimeStretch {
         self.input[(frame - self.input_start) as usize * self.channels + channel]
     }
 
+    /// How far after `low`, `reach` at most, the input is most like the end of the last piece.
+    fn best_match(&self, low: u64, reach: usize) -> u64 {
+        let length = self.overlap.len();
+        let start = (low - self.input_start) as usize * self.channels;
+        let mut input = self.input[start..self.input.len().min(start + reach * self.channels + length)].to_vec();
+        input.resize(reach * self.channels + length, 0.0);
+        let power = |samples: &[f32]| samples.iter().map(|sample| f64::from(sample * sample)).sum::<f64>();
+        let mut energy = power(&input[..length]);
+        let (mut best, mut best_score) = (0, f64::NEG_INFINITY);
+        for offset in 0..=reach {
+            let first = offset * self.channels;
+            // All scores have the energy of the last piece as a factor, which changes nothing.
+            let score = f64::from(dot(&self.overlap, &input[first..first + length])) / energy.max(1e-20).sqrt();
+            if score > best_score {
+                (best, best_score) = (offset as u64, score);
+            }
+            if offset < reach {
+                energy += power(&input[first + length..first + length + self.channels]) - power(&input[first..first + self.channels]);
+            }
+        }
+        best
+    }
+
     fn produce(&mut self, output: &mut Vec<f32>, finishing: bool) {
         let target = (self.input_frames as f64 / self.speed).round() as u64;
         let limit = self.output_frames.saturating_add((self.hop * 4) as u64);
@@ -87,25 +114,8 @@ impl TimeStretch {
             if !self.overlap.is_empty() {
                 let low = expected.saturating_sub(self.search as u64).max(self.input_start);
                 let high = expected.saturating_add(self.search as u64).min(self.input_frames.saturating_sub(1));
-                let mut best_score = f64::NEG_INFINITY;
-                for candidate in low..=high {
-                    let mut dot = 0.0f64;
-                    let mut aa = 1e-20f64;
-                    let mut bb = 1e-20f64;
-                    for i in 0..self.hop {
-                        for ch in 0..self.channels {
-                            let a = self.overlap[i * self.channels + ch] as f64;
-                            let b = self.sample(candidate + i as u64, ch) as f64;
-                            dot += a * b;
-                            aa += a * a;
-                            bb += b * b;
-                        }
-                    }
-                    let score = dot / (aa * bb).sqrt();
-                    if score > best_score {
-                        best_score = score;
-                        best = candidate;
-                    }
+                if low <= high {
+                    best = low + self.best_match(low, (high - low) as usize);
                 }
             }
             let count = (target - self.output_frames).min(self.hop as u64) as usize;
@@ -160,6 +170,30 @@ mod tests {
             assert!(output.len() - before <= 320);
         }
         assert_eq!(output.len(), 32_000);
+    }
+
+    #[test]
+    fn deep_voices_stay_smooth() {
+        for (period, channels) in [(145, 1), (100, 2), (70, 1)] {
+            // One wave of 8000 / period Hz with many overtones, again and again. The channels differ.
+            let wave = |at: usize| {
+                let place = std::f32::consts::TAU * at as f32 / period as f32;
+                (1..20).map(|overtone| (place * overtone as f32 + (overtone * overtone) as f32).sin() / 20.0).sum::<f32>()
+            };
+            let input: Vec<f32> = (0..8000).flat_map(|at| (0..channels).map(move |channel| wave(at + 30 * channel))).collect();
+            for speed in [0.8, 1.25, 1.5, 2.0] {
+                let mut stretch = TimeStretch::new(8000, channels);
+                stretch.reset(speed).unwrap();
+                let mut output = Vec::new();
+                stretch.push(&input, &mut output).unwrap();
+                while !stretch.finished() {
+                    stretch.finish(&mut output);
+                }
+                let body = &output[..output.len() * 9 / 10];
+                let furthest = body.iter().zip(&body[period * channels..]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(furthest < 0.01, "{} Hz at speed {speed}: {furthest}", 8000 / period);
+            }
+        }
     }
 
     #[test]

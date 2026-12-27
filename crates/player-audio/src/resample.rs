@@ -1,10 +1,67 @@
+use std::f64::consts::PI;
+
+use crate::dot::{LANES, dot};
+
+/// Changes the sample rate with a windowed sinc filter, which leaves out what the lower one of the rates can't have.
 pub struct Resampler {
     in_rate: u32,
     out_rate: u32,
     channels: usize,
+    filter: Vec<f32>,
+    /// How many input frames one output frame needs, half of them on each side.
+    taps: usize,
     emitted: u64,
-    dropped: u64,
-    scratch: Vec<f32>,
+    pushed: u64,
+    /// The input frame that `scratch` starts with. The first one is repeated in front of the input.
+    start: i64,
+    /// The input that is still needed, by channel.
+    scratch: Vec<Vec<f32>>,
+    /// The filter at the place of an output frame.
+    weights: Vec<f32>,
+}
+
+/// The filter is made for this many places between two input frames, and for those in between by interpolation.
+const PHASES: usize = 512;
+/// How many zero crossings of the sinc the filter has on each side. More make the edge of the pass band steeper.
+const CROSSINGS: usize = 32;
+/// The shape of the Kaiser window: what the filter should leave out is at least 90 dB lower.
+const KAISER_BETA: f64 = 9.0;
+/// A higher ratio of rates only comes from damaged files, and would need a very long filter.
+const LARGEST_RATIO: f64 = 16.0;
+
+/// The filter for each place, one after the other.
+fn filter(ratio: f64) -> (Vec<f32>, usize) {
+    let stretch = ratio.clamp(1.0, LARGEST_RATIO);
+    // The filter has whole groups of `LANES`.
+    let half = ((CROSSINGS as f64 * stretch).ceil() as usize).next_multiple_of(LANES / 2);
+    let window_top = bessel_i0(KAISER_BETA);
+    let mut out = Vec::with_capacity((PHASES + 1) * 2 * half);
+    for phase in 0..=PHASES {
+        let place = phase as f64 / PHASES as f64;
+        let row = (0..2 * half).map(|tap| {
+            let distance = tap as f64 + 1.0 - half as f64 - place;
+            let edge = distance / half as f64;
+            let x = PI * distance / stretch;
+            let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
+            sinc * bessel_i0(KAISER_BETA * (1.0 - edge * edge).max(0.0).sqrt()) / window_top
+        });
+        let row: Vec<f64> = row.collect();
+        let sum: f64 = row.iter().sum();
+        out.extend(row.iter().map(|value| (value / sum) as f32));
+    }
+    (out, 2 * half)
+}
+
+/// The modified Bessel function of the first kind, of order 0.
+fn bessel_i0(x: f64) -> f64 {
+    let quarter = x * x / 4.0;
+    let (mut sum, mut term, mut at) = (1.0, 1.0, 1.0);
+    while term > sum * 1e-12 {
+        term *= quarter / (at * at);
+        sum += term;
+        at += 1.0;
+    }
+    sum
 }
 
 impl Resampler {
@@ -15,13 +72,22 @@ impl Resampler {
         if channels == 0 {
             return Err("resampler needs at least one channel".to_string());
         }
+        let (filter, taps) = if in_rate == out_rate {
+            (Vec::new(), 0)
+        } else {
+            filter(f64::from(in_rate) / f64::from(out_rate))
+        };
         Ok(Resampler {
             in_rate,
             out_rate,
             channels,
+            filter,
+            taps,
             emitted: 0,
-            dropped: 0,
-            scratch: Vec::new(),
+            pushed: 0,
+            start: 0,
+            scratch: vec![Vec::new(); channels],
+            weights: Vec::new(),
         })
     }
 
@@ -35,16 +101,13 @@ impl Resampler {
 
     pub fn reset(&mut self) {
         self.emitted = 0;
-        self.dropped = 0;
-        self.scratch.clear();
+        self.pushed = 0;
+        self.start = 0;
+        self.scratch.iter_mut().for_each(Vec::clear);
     }
 
     pub fn buffered_input_frames(&self) -> usize {
-        self.scratch.len() / self.channels
-    }
-
-    fn position(&self) -> f64 {
-        self.emitted as f64 * self.in_rate as f64 / self.out_rate as f64 - self.dropped as f64
+        self.scratch[0].len()
     }
 
     pub fn push(&mut self, input: &[f32], output: &mut Vec<f32>) -> Result<(), String> {
@@ -55,76 +118,69 @@ impl Resampler {
             output.extend_from_slice(input);
             return Ok(());
         }
-        self.scratch.extend_from_slice(input);
-        let available = (self.scratch.len() / self.channels) as f64;
-        while self.position() < available - 2.0 {
-            let position = self.position();
-            let base = position.floor() as usize;
-            let frac = (position - base as f64) as f32;
-            for channel in 0..self.channels {
-                let at = |frame: isize| {
-                    if frame < 0 {
-                        self.scratch[channel]
-                    } else if frame as usize * self.channels + channel >= self.scratch.len() {
-                        let last = self.scratch.len() - self.channels + channel;
-                        self.scratch[last]
-                    } else {
-                        self.scratch[frame as usize * self.channels + channel]
-                    }
-                };
-                let base = base as isize;
-                output.push(catmull_rom(
-                    at(base - 1),
-                    at(base),
-                    at(base + 1),
-                    at(base + 2),
-                    frac,
-                ));
+        if input.is_empty() {
+            return Ok(());
+        }
+        let ahead = if self.pushed == 0 { self.taps / 2 } else { 0 };
+        self.start -= ahead as i64;
+        for (channel, samples) in self.scratch.iter_mut().enumerate() {
+            samples.extend(std::iter::repeat_n(input[channel], ahead));
+            samples.extend(input.iter().skip(channel).step_by(self.channels));
+        }
+        self.pushed += (input.len() / self.channels) as u64;
+        self.emit(output);
+        Ok(())
+    }
+
+    /// The first input frame that the next output frame needs, and its place after the input frame before it.
+    fn position(&self) -> (i64, f64) {
+        let place = self.emitted * u64::from(self.in_rate);
+        let out_rate = u64::from(self.out_rate);
+        ((place / out_rate) as i64 + 1 - self.taps as i64 / 2, (place % out_rate) as f64 / out_rate as f64)
+    }
+
+    /// Gives the output frames for which there is enough input.
+    fn emit(&mut self, output: &mut Vec<f32>) {
+        let frames = self.scratch[0].len();
+        loop {
+            let (first, place) = self.position();
+            let first = (first - self.start) as usize;
+            if first + self.taps > frames {
+                let done = first.min(frames);
+                for samples in &mut self.scratch {
+                    samples.drain(..done);
+                }
+                self.start += done as i64;
+                return;
             }
+            let phase = place * PHASES as f64;
+            let row = phase as usize * self.taps;
+            let share = phase.fract() as f32;
+            let (before, after) = self.filter[row..row + 2 * self.taps].split_at(self.taps);
+            self.weights.clear();
+            self.weights.extend(before.iter().zip(after).map(|(before, after)| before + (after - before) * share));
+            let needed = first..first + self.taps;
+            output.extend(self.scratch.iter().map(|samples| dot(&samples[needed.clone()], &self.weights)));
             self.emitted += 1;
         }
-        let drop_frames = (self.position().floor() as usize)
-            .saturating_sub(1)
-            .min(self.scratch.len() / self.channels);
-        self.dropped += drop_frames as u64;
-        self.scratch.drain(..drop_frames * self.channels);
-        Ok(())
     }
 
     pub fn finish(&mut self, output: &mut Vec<f32>) -> Result<(), String> {
-        if self.is_passthrough() {
-            self.scratch.clear();
-            self.emitted = 0;
-            self.dropped = 0;
-            return Ok(());
+        if self.pushed > 0 {
+            let whole = (u128::from(self.pushed) * u128::from(self.out_rate)).div_ceil(u128::from(self.in_rate));
+            let remaining = whole.saturating_sub(u128::from(self.emitted)) as usize;
+            let output_start = output.len();
+            // The last frame is repeated, as the first one is in front.
+            for samples in &mut self.scratch {
+                let last = samples.last().copied().unwrap_or(0.0);
+                samples.extend(std::iter::repeat_n(last, self.taps / 2 + 1));
+            }
+            self.emit(output);
+            output.truncate(output_start + remaining * self.channels);
         }
-        if self.scratch.is_empty() {
-            return Ok(());
-        }
-        let input_frames = self.dropped as u128 + (self.scratch.len() / self.channels) as u128;
-        let target = (input_frames * self.out_rate as u128).div_ceil(self.in_rate as u128);
-        let remaining = target.saturating_sub(self.emitted as u128) as usize;
-        let output_start = output.len();
-        let mut pad = Vec::new();
-        pad.resize(4 * self.channels, 0.0);
-        let last = self.scratch.len() - self.channels;
-        for frame in pad.chunks_exact_mut(self.channels) {
-            frame.copy_from_slice(&self.scratch[last..]);
-        }
-        self.push(&pad, output)?;
-        output.truncate(output_start + remaining * self.channels);
-        self.scratch.clear();
-        self.emitted = 0;
-        self.dropped = 0;
+        self.reset();
         Ok(())
     }
-}
-
-fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    0.5 * (2.0 * p1 + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
 }
 
 #[cfg(test)]
@@ -200,6 +256,67 @@ mod tests {
         );
     }
 
+    /// How far the output is from a tone of full scale, in dB.
+    fn noise(in_rate: u32, out_rate: u32, freq: f64) -> f64 {
+        let tone = |frame: usize, rate: u32| (std::f64::consts::TAU * freq * frame as f64 / f64::from(rate)).sin();
+        let input: Vec<f32> = (0..in_rate as usize / 4).map(|frame| tone(frame, in_rate) as f32).collect();
+        let mut resampler = Resampler::new(in_rate, out_rate, 1).unwrap();
+        let mut output = Vec::new();
+        resampler.push(&input, &mut output).unwrap();
+        resampler.finish(&mut output).unwrap();
+        assert_eq!(output.len(), (input.len() as u64 * u64::from(out_rate)).div_ceil(u64::from(in_rate)) as usize);
+        // Without the ends, where the sound starts and stops.
+        let middle = output.len() / 4..output.len() * 3 / 4;
+        let is_kept = 2.0 * freq < f64::from(out_rate);
+        let off: f64 = (middle.clone())
+            .map(|frame| f64::from(output[frame]) - if is_kept { tone(frame, out_rate) } else { 0.0 })
+            .map(|off| off * off)
+            .sum();
+        10.0 * (2.0 * off / middle.len() as f64).log10()
+    }
+
+    #[test]
+    fn tones_stay_clean_and_in_time() {
+        for (in_rate, out_rate, highest) in [
+            (44100, 48000, 19500.0),
+            (48000, 44100, 19500.0),
+            (96000, 48000, 21000.0),
+            (96000, 44100, 19500.0),
+            (192000, 48000, 21000.0),
+            (8000, 48000, 3500.0),
+            (11025, 48000, 4900.0),
+            (22050, 44100, 9800.0),
+        ] {
+            for freq in [100.0, 1000.0, highest / 2.0, highest] {
+                let noise = noise(in_rate, out_rate, freq);
+                assert!(noise < -85.0, "{freq} Hz from {in_rate} to {out_rate} Hz: {noise:.0} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn tones_above_the_new_rate_are_left_out() {
+        for (in_rate, out_rate, freq) in [
+            (96000, 48000, 27000.0),
+            (96000, 48000, 40000.0),
+            (192000, 44100, 60000.0),
+            (48000, 32000, 18000.0),
+        ] {
+            let left = noise(in_rate, out_rate, freq);
+            assert!(left < -85.0, "{freq} Hz from {in_rate} to {out_rate} Hz: {left:.0} dB");
+        }
+    }
+
+    #[test]
+    fn rates_of_damaged_files_are_quick() {
+        for (in_rate, out_rate) in [(u32::MAX, 48000), (u32::MAX, 1), (1, 48000)] {
+            let mut resampler = Resampler::new(in_rate, out_rate, 2).unwrap();
+            let mut output = Vec::new();
+            resampler.push(&[0.5; 64], &mut output).unwrap();
+            assert!(output.iter().all(|sample| (sample - 0.5).abs() < 1e-5));
+        }
+    }
+
     #[test]
     fn split_push_matches_whole_push() {
         let input = sine(48000, 440.0, 8192, 2);
@@ -232,10 +349,10 @@ mod tests {
         for _ in 0..4 {
             resampler.push(&chunk, &mut output).unwrap();
         }
-        let capacity = resampler.scratch.capacity();
+        let capacity = resampler.scratch[0].capacity();
         for _ in 0..32 {
             resampler.push(&chunk, &mut output).unwrap();
         }
-        assert_eq!(resampler.scratch.capacity(), capacity);
+        assert_eq!(resampler.scratch[0].capacity(), capacity);
     }
 }
