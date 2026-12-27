@@ -10,6 +10,7 @@ use std::slice;
 
 use player_core::input::classify_input;
 use player_core::local_file::{LocalFile, LocalFileError, SeekWhence};
+use symphonia::core::codecs::video::VideoLight;
 
 use crate::error::MediaError;
 use crate::picture;
@@ -112,6 +113,7 @@ pub struct StreamInfo {
     pub color_primaries: i32,
     pub color_trc: i32,
     pub color_space: i32,
+    pub light: VideoLight,
     pub chroma_location: i32,
     pub video_delay: i32,
     pub rotation: i32,
@@ -150,6 +152,7 @@ impl Default for StreamInfo {
             color_primaries: 0,
             color_trc: 0,
             color_space: 0,
+            light: VideoLight::default(),
             chroma_location: 0,
             video_delay: 0,
             rotation: 0,
@@ -570,7 +573,7 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
                 let extradata = video_extradata(params);
                 // The stream itself knows its colours best, and the container the shape of the pixels.
                 let own = picture::stated(video_codec_name(params.codec).unwrap_or("unknown"), &extradata);
-                let color = own.or(params.color.into());
+                let color = own.or(picture::Stated::from(params.color).with_light(params.light));
                 out.push(StreamInfo {
                     kind: StreamKind::Video,
                     codec_name: video_codec_name(params.codec).unwrap_or("unknown").to_string(),
@@ -581,6 +584,7 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
                     color_primaries: color.primaries.unwrap_or(2),
                     color_trc: color.transfer.unwrap_or(2),
                     color_space: color.matrix.unwrap_or(2),
+                    light: color.light,
                     sample_aspect_ratio: params.sample_aspect_ratio
                         .and_then(|(num, den)| Some((i32::try_from(num).ok()?, i32::try_from(den).ok()?)))
                         .or(own.pixel_aspect)
@@ -943,6 +947,7 @@ fn avi_opened_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer, path: &std::pa
         stream.color_primaries = own.primaries.unwrap_or(2);
         stream.color_trc = own.transfer.unwrap_or(2);
         stream.color_space = own.matrix.unwrap_or(2);
+        stream.light = own.light;
         stream.sample_aspect_ratio = avi_pixel_aspect(demuxer, stream).or(own.pixel_aspect).unwrap_or((0, 0));
     }
     streams
@@ -1298,6 +1303,7 @@ impl MediaSession {
                 color_primaries: params.color_primaries,
                 color_trc: params.color_trc,
                 color_space: params.color_space,
+                light: VideoLight::default(),
                 chroma_location: params.chroma_location,
                 video_delay: params.video_delay,
                 rotation: 0,

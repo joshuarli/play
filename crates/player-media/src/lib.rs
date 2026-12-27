@@ -1,4 +1,5 @@
 mod error;
+mod hdr;
 mod keyframe;
 mod picture;
 mod session;
@@ -9,6 +10,7 @@ pub mod video;
 mod vt;
 
 pub use error::MediaError;
+pub use hdr::{HdrColor, AVCOL_TRC_ARIB_STD_B67, AVCOL_TRC_SMPTE2084};
 pub use keyframe::KeyPictures;
 pub use session::{Attachment, ChapterInfo, MediaSession, Packet, StreamInfo, StreamKind};
 pub use video::{
@@ -18,3 +20,4 @@ pub use video::{
     AV_PIX_FMT_NV21, AV_PIX_FMT_RGB24, AV_PIX_FMT_RGBA, AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P,
     AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_P010LE,
 };
+pub use symphonia::core::codecs::video::VideoLight;

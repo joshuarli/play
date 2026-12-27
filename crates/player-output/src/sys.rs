@@ -22,8 +22,13 @@ pub const PL_COLOR_SYSTEM_BT_2020_NC: c_int = 4;
 pub(crate) const PL_COLOR_SYSTEM_RGB: c_int = 12;
 pub const PL_COLOR_LEVELS_LIMITED: c_int = 1;
 pub const PL_COLOR_LEVELS_FULL: c_int = 2;
-pub(crate) const PL_COLOR_PRIM_BT_709: c_int = 3;
+pub const PL_COLOR_PRIM_BT_709: c_int = 3;
+pub const PL_COLOR_PRIM_BT_2020: c_int = 6;
+pub const PL_COLOR_PRIM_DCI_P3: c_int = 11;
+pub const PL_COLOR_PRIM_DISPLAY_P3: c_int = 12;
 pub(crate) const PL_COLOR_TRC_SRGB: c_int = 2;
+pub const PL_COLOR_TRC_PQ: c_int = 12;
+pub const PL_COLOR_TRC_HLG: c_int = 13;
 pub(crate) const PL_ALPHA_INDEPENDENT: c_int = 1;
 
 pub(crate) const PL_TEX_ADDRESS_CLAMP: c_int = 0;
@@ -59,7 +64,24 @@ pub struct PlColorRepr {
 
 #[repr(C)]
 pub struct PlHdrMetadata {
-    pub opaque: [u8; 148],
+    /// x and y of red, green, blue and white.
+    pub prim: [[f32; 2]; 4],
+    pub min_luma: f32,
+    pub max_luma: f32,
+    pub max_cll: f32,
+    pub max_fall: f32,
+    pub opaque: [u8; 100],
+}
+
+impl PlHdrMetadata {
+    pub const NONE: Self = Self {
+        prim: [[0.0; 2]; 4],
+        min_luma: 0.0,
+        max_luma: 0.0,
+        max_cll: 0.0,
+        max_fall: 0.0,
+        opaque: [0; 100],
+    };
 }
 
 #[repr(C)]
@@ -438,6 +460,34 @@ mod tests {
     use super::*;
     use core::mem::{align_of, offset_of, size_of};
 
+    unsafe extern "C" {
+        static pl_color_space_hdr10: PlColorSpace;
+        static pl_color_space_bt2020_hlg: PlColorSpace;
+        static pl_hdr_metadata_hdr10: PlHdrMetadata;
+        fn pl_raw_primaries_get(prim: c_int) -> *const [[f32; 2]; 4];
+    }
+
+    #[test]
+    fn hdr_numbers_match_linked_library() {
+        // SAFETY: the library never changes these.
+        let (pq, hlg, light) = unsafe { (&pl_color_space_hdr10, &pl_color_space_bt2020_hlg, &pl_hdr_metadata_hdr10) };
+        assert_eq!((pq.primaries, pq.transfer), (PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ));
+        assert_eq!((hlg.primaries, hlg.transfer), (PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_HLG));
+        assert_eq!((light.prim[0], light.max_luma, light.max_cll), ([0.708, 0.292], 10_000.0, 10_000.0));
+        assert!(light.min_luma < 0.001 && light.max_fall == 0.0);
+        for (primaries, red, white) in [
+            (PL_COLOR_PRIM_BT_709, [0.64, 0.33], [0.3127, 0.329]),
+            (PL_COLOR_PRIM_BT_2020, [0.708, 0.292], [0.3127, 0.329]),
+            (PL_COLOR_PRIM_DCI_P3, [0.68, 0.32], [0.314, 0.351]),
+            (PL_COLOR_PRIM_DISPLAY_P3, [0.68, 0.32], [0.3127, 0.329]),
+        ] {
+            // SAFETY: the library returns a table entry that is never freed.
+            let points = unsafe { *pl_raw_primaries_get(primaries) };
+            assert_eq!(points[0], red, "primaries {primaries}");
+            assert!((0..2).all(|axis| (points[3][axis] - white[axis]).abs() < 0.0001), "primaries {primaries}: {points:?}");
+        }
+    }
+
     #[test]
     fn transcribed_layouts_match_pinned_headers() {
         assert_eq!(size_of::<PlTexParams>(), 120);
@@ -546,6 +596,8 @@ mod tests {
         assert_eq!(VK_PRESENT_MODE_MAILBOX_KHR, 1);
         assert_eq!(VK_API_VERSION_1_2, 4202496);
         assert_eq!(size_of::<PlHdrMetadata>(), 148);
+        assert_eq!(offset_of!(PlHdrMetadata, min_luma), 32);
+        assert_eq!(offset_of!(PlHdrMetadata, max_cll), 40);
         assert_eq!(size_of::<PlIccProfile>(), 24);
 
         assert_eq!(size_of::<PlFrame>(), 744);

@@ -442,6 +442,16 @@ impl Picture {
             .unwrap()
     }
 
+    /// How bright the video gets.
+    pub fn content_light(&self) -> Option<&ContentLightLevel> {
+        self.inner.content_light.as_deref()
+    }
+
+    /// The display that the video was made on.
+    pub fn mastering_display(&self) -> Option<&MasteringDisplay> {
+        self.inner.mastering_display.as_deref()
+    }
+
     /// YUV color range.
     pub fn color_range(&self) -> pixel::YUVRange {
         Rav1dColorRange::from_dav1d(self.inner.seq_hdr.as_ref().unwrap().color_range).into()

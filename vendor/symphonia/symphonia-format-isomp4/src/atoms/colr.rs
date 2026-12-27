@@ -5,10 +5,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use symphonia_core::codecs::video::VideoColor;
+use symphonia_core::codecs::video::{VideoColor, VideoLight};
 
 use crate::atoms::stsd::VisualSampleEntry;
-use crate::atoms::{Atom, AtomHeader, AtomIterator, ReadAtom, Result};
+use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, ReadAtom, Result};
 
 /// Colour information atom.
 #[derive(Debug)]
@@ -83,6 +83,68 @@ impl VpcCAtom {
         if entry.color == VideoColor::default() {
             entry.color = self.color;
         }
+    }
+}
+
+/// Content light level atom, `clli`, or `CoLL` of VP9.
+#[derive(Debug)]
+pub struct ContentLightAtom {
+    max_content: u16,
+    max_average: u16,
+}
+
+impl Atom for ContentLightAtom {
+    fn read<R: ReadAtom>(it: &mut AtomIterator<R>, header: &AtomHeader) -> Result<Self> {
+        if header.atom_type() == AtomType::ContentLightLevelVp {
+            it.read_extended_header()?;
+        }
+        Ok(Self { max_content: it.read_u16()?, max_average: it.read_u16()? })
+    }
+}
+
+impl ContentLightAtom {
+    pub fn fill_video_sample_entry(self, entry: &mut VisualSampleEntry) {
+        entry.light.max_content = f32::from(self.max_content);
+        entry.light.max_average = f32::from(self.max_average);
+    }
+}
+
+/// Mastering display atom, `mdcv`, or `SmDm` of VP9.
+#[derive(Debug)]
+pub struct MasteringDisplayAtom {
+    light: VideoLight,
+}
+
+impl Atom for MasteringDisplayAtom {
+    fn read<R: ReadAtom>(it: &mut AtomIterator<R>, header: &AtomHeader) -> Result<Self> {
+        let is_vp = header.atom_type() == AtomType::MasteringDisplayVp;
+        // Where the colours of the file belong, and the steps in one.
+        let (order, per_one, per_max, per_min) = if is_vp {
+            it.read_extended_header()?;
+            ([0, 1, 2, 3], 65536.0, 256.0, 16384.0)
+        }
+        else {
+            ([1, 2, 0, 3], 50000.0, 10000.0, 10000.0)
+        };
+
+        let mut light = VideoLight::default();
+        for color in order {
+            light.primaries[color] =
+                [f32::from(it.read_u16()?) / per_one, f32::from(it.read_u16()?) / per_one];
+        }
+        light.max_luminance = it.read_u32()? as f32 / per_max;
+        light.min_luminance = it.read_u32()? as f32 / per_min;
+        Ok(Self { light })
+    }
+}
+
+impl MasteringDisplayAtom {
+    pub fn fill_video_sample_entry(self, entry: &mut VisualSampleEntry) {
+        entry.light = VideoLight {
+            max_content: entry.light.max_content,
+            max_average: entry.light.max_average,
+            ..self.light
+        };
     }
 }
 

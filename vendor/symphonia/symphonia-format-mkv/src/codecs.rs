@@ -149,6 +149,7 @@ fn make_video_codec_params(
         sample_aspect_ratio: pixel_aspect_ratio(&video),
         rotation: video.rotation,
         color: video.color,
+        light: video.light,
         ..Default::default()
     };
 

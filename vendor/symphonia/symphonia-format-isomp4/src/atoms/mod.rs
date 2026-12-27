@@ -76,7 +76,7 @@ pub use av1c::Av1CAtom;
 pub use avcc::AvcCAtom;
 pub use chan::{ChanAtom, ChnlAtom};
 pub use co64::Co64Atom;
-pub use colr::{ColrAtom, PaspAtom, VpcCAtom};
+pub use colr::{ColrAtom, ContentLightAtom, MasteringDisplayAtom, PaspAtom, VpcCAtom};
 #[allow(unused_imports)]
 pub use ctts::CttsAtom;
 pub use dac3::Dac3Atom;
@@ -158,6 +158,10 @@ pub enum AtomType {
     ChannelLayout,
     ChannelLayoutIso,
     ColorInformation,
+    ContentLightLevel,
+    ContentLightLevelVp,
+    MasteringDisplay,
+    MasteringDisplayVp,
     ChunkOffset64,
     CleanAperture,
     CommentTag,
@@ -310,6 +314,10 @@ impl From<[u8; 4]> for AtomType {
             b"chan" => AtomType::ChannelLayout,
             b"chnl" => AtomType::ChannelLayoutIso,
             b"colr" => AtomType::ColorInformation,
+            b"clli" => AtomType::ContentLightLevel,
+            b"CoLL" => AtomType::ContentLightLevelVp,
+            b"mdcv" => AtomType::MasteringDisplay,
+            b"SmDm" => AtomType::MasteringDisplayVp,
             b"clap" => AtomType::CleanAperture,
             b"co64" => AtomType::ChunkOffset64,
             b"ctts" => AtomType::CompositionTimeToSample,

@@ -10,7 +10,7 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use symphonia_core::codecs::video::{VideoColor, VideoExtraData};
+use symphonia_core::codecs::video::{VideoColor, VideoExtraData, VideoLight};
 use symphonia_core::codecs::video::well_known::extra_data::{
     VIDEO_EXTRA_DATA_ID_DOLBY_VISION_CONFIG, VIDEO_EXTRA_DATA_ID_DOLBY_VISION_EL_HEVC,
 };
@@ -640,6 +640,7 @@ pub(crate) struct VideoElement {
     pub(crate) display_width: Option<u64>,
     pub(crate) display_height: Option<u64>,
     pub(crate) color: VideoColor,
+    pub(crate) light: VideoLight,
     /// Clockwise degrees to turn the picture by.
     pub(crate) rotation: Option<i32>,
 }
@@ -654,6 +655,7 @@ impl EbmlElement<MkvSchema> for VideoElement {
         let mut display_height = None;
         let mut is_known_unit = true;
         let mut color = VideoColor::default();
+        let mut light = VideoLight::default();
         let mut rotation = None;
 
         while let Some(child) = it.next_header()? {
@@ -679,7 +681,11 @@ impl EbmlElement<MkvSchema> for VideoElement {
                 MkvElement::DisplayUnit => {
                     is_known_unit = it.read_u64().unwrap_or(None).unwrap_or(0) < 4;
                 }
-                MkvElement::Colour => color = it.read_master_element::<ColourElement>()?.color,
+                MkvElement::Colour => {
+                    let element = it.read_master_element::<ColourElement>()?;
+                    color = element.color;
+                    light = element.light;
+                }
                 MkvElement::Projection => {
                     rotation = it.read_master_element::<ProjectionElement>()?.rotation;
                 }
@@ -697,6 +703,7 @@ impl EbmlElement<MkvSchema> for VideoElement {
             display_width: display_width.filter(|_| is_known_unit),
             display_height: display_height.filter(|_| is_known_unit),
             color,
+            light,
             rotation,
         })
     }
@@ -705,6 +712,7 @@ impl EbmlElement<MkvSchema> for VideoElement {
 #[derive(Debug)]
 struct ColourElement {
     color: VideoColor,
+    light: VideoLight,
 }
 
 impl EbmlElement<MkvSchema> for ColourElement {
@@ -712,6 +720,7 @@ impl EbmlElement<MkvSchema> for ColourElement {
 
     fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, _hdr: &MkvEbmlElementHeader) -> Result<Self> {
         let mut color = VideoColor::default();
+        let mut light = VideoLight::default();
 
         while let Ok(Some(child)) = it.next_header() {
             let number = |value: Option<u64>| value.and_then(|value| u8::try_from(value).ok());
@@ -727,11 +736,53 @@ impl EbmlElement<MkvSchema> for ColourElement {
                         _ => None,
                     };
                 }
+                MkvElement::MaxCll => light.max_content = it.read_u64().unwrap_or(None).unwrap_or(0) as f32,
+                MkvElement::MaxFall => light.max_average = it.read_u64().unwrap_or(None).unwrap_or(0) as f32,
+                MkvElement::MasteringMetadata => {
+                    let display = it.read_master_element::<MasteringMetadataElement>()?.light;
+                    light = VideoLight {
+                        max_content: light.max_content,
+                        max_average: light.max_average,
+                        ..display
+                    };
+                }
                 _ => {}
             }
         }
 
-        Ok(Self { color })
+        Ok(Self { color, light })
+    }
+}
+
+#[derive(Debug)]
+struct MasteringMetadataElement {
+    light: VideoLight,
+}
+
+impl EbmlElement<MkvSchema> for MasteringMetadataElement {
+    const TYPE: MkvElement = MkvElement::MasteringMetadata;
+
+    fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, _hdr: &MkvEbmlElementHeader) -> Result<Self> {
+        let mut light = VideoLight::default();
+
+        while let Ok(Some(child)) = it.next_header() {
+            let value = match child.element_type() {
+                MkvElement::PrimaryRChromaticityX => &mut light.primaries[0][0],
+                MkvElement::PrimaryRChromaticityY => &mut light.primaries[0][1],
+                MkvElement::PrimaryGChromaticityX => &mut light.primaries[1][0],
+                MkvElement::PrimaryGChromaticityY => &mut light.primaries[1][1],
+                MkvElement::PrimaryBChromaticityX => &mut light.primaries[2][0],
+                MkvElement::PrimaryBChromaticityY => &mut light.primaries[2][1],
+                MkvElement::WhitePointChromaticityX => &mut light.primaries[3][0],
+                MkvElement::WhitePointChromaticityY => &mut light.primaries[3][1],
+                MkvElement::LuminanceMin => &mut light.min_luminance,
+                MkvElement::LuminanceMax => &mut light.max_luminance,
+                _ => continue,
+            };
+            *value = it.read_f64().unwrap_or(None).unwrap_or(0.0) as f32;
+        }
+
+        Ok(Self { light })
     }
 }
 
