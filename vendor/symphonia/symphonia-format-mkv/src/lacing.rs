@@ -183,6 +183,8 @@ pub(crate) fn extract_frames(
         _ => return Ok(false),
     };
 
+    let first = frames.len();
+
     match lacing {
         Lacing::None => {
             let data = reader.read_boxed_slice_exact(block.len() - reader.pos() as usize)?;
@@ -249,6 +251,20 @@ pub(crate) fn extract_frames(
                     Some(pts) => pts,
                     None => return Ok(false),
                 };
+            }
+        }
+    }
+
+    // Without a default duration, the frames can have different lengths, as those of Vorbis do. Only
+    // the time of the first one is known then, and how long all of them are together.
+    if track.default_frame_duration.is_none() {
+        let mut laced = frames.range_mut(first..);
+
+        if let Some(first) = laced.next() {
+            for frame in laced {
+                first.dur = TrackTicks::from(first.dur.get().saturating_add(frame.dur.get()));
+                frame.pts = first.pts;
+                frame.dur = TrackTicks::from(0);
             }
         }
     }

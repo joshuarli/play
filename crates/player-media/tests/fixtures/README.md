@@ -132,3 +132,11 @@ ffmpeg "${picture[@]/64x64/64x48}" -c:v mjpeg -q:v 20 jpeg.mp4
 ```sh
 ffmpeg -fflags +bitexact -f lavfi -i testsrc2=s=64x48:r=1:d=2 -c:v libx264 -crf 40 -flags:v +bitexact slides.mp4
 ```
+
+`unpacked-sound.mkv` has two seconds of Vorbis, with a packet in each block and no packet lengths. `packed-sound.mkv` has eight packets in each block, so only the first packet of a block has a time. In `packed-sound-lengths.mkv`, each block also says how long its packets are together. The clicks in the sound make packets of different lengths:
+
+```sh
+ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc='0.1*sin(2*PI*440*t)+0.8*lt(mod(t,0.37),0.004)*sin(9000*t)':s=44100:d=2" -c:a libvorbis -q:a 0 -flags:a +bitexact unpacked-sound.mkv
+python3 crates/player-media/tests/fixtures/packed-sound.py unpacked-sound.mkv packed-sound.mkv
+python3 crates/player-media/tests/fixtures/packed-sound.py unpacked-sound.mkv packed-sound-lengths.mkv --lengths
+```

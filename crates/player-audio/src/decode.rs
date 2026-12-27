@@ -110,6 +110,10 @@ impl PacketDecoder {
     }
 
     pub fn feed(&mut self, packet: &MediaPacket) -> Result<Vec<ReadyChunk>, String> {
+        // The first packet after a seek can give no sound, and those that follow may have no time of their own.
+        if self.expected_source_pts.is_none() {
+            self.expected_source_pts = packet.pts_seconds.filter(|pts| pts.is_finite());
+        }
         let packet_pts = packet.pts_seconds.or(self.expected_source_pts).unwrap_or(0.0);
         let decoded = self.decoder.decode(packet)?;
         if decoded.frames == 0 {
@@ -389,5 +393,42 @@ mod tests {
         let (_, spans) = play_changed("h264.mp4", |at, packet| (at != 40).then_some(packet));
         assert!(widest_break(&whole, 48_000.0) < 0.01);
         assert!((widest_break(&spans, 48_000.0) - 1024.0).abs() < 0.01, "a break of {}", widest_break(&spans, 48_000.0));
+    }
+
+    #[test]
+    fn several_packets_in_a_block_of_an_mkv_play_without_a_break() {
+        // Vorbis, whose packets are 3 to 23 ms long. Only the first one of each block has a time.
+        for name in ["packed-sound.mkv", "packed-sound-lengths.mkv"] {
+            let (samples, spans) = play_changed(&format!("../../crates/player-media/tests/fixtures/{name}"), |_, packet| Some(packet));
+            assert!((87_000..90_000).contains(&samples.len()), "{name}: {} samples", samples.len());
+            assert!(spans.len() > 40, "{name}: {} spans", spans.len());
+            assert!(widest_break(&spans, 44_100.0) < 0.01, "{name}: a break of {}", widest_break(&spans, 44_100.0));
+        }
+    }
+
+    #[test]
+    fn sound_starts_at_its_time_after_a_seek_to_the_packet_read_last() {
+        for name in ["packed-sound.mkv", "packed-sound-lengths.mkv"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../player-media/tests/fixtures").join(name);
+            let mut session = MediaSession::open(path.to_str().unwrap()).unwrap();
+            let info = session.streams().remove(0);
+            let mut decoder = PacketDecoder::open(&info, info.sample_rate as u32).unwrap();
+            // Up to the first packet of a later block, which has a time.
+            let time = loop {
+                let packet = session.read_packet().unwrap();
+                decoder.feed(&packet).unwrap();
+                if let Some(time) = packet.pts_seconds.filter(|time| *time > 0.5) {
+                    break time;
+                }
+            };
+            session.seek_seconds(time).unwrap();
+            decoder.reset();
+            let first = loop {
+                if let Some(chunk) = decoder.feed(&session.read_packet().unwrap()).unwrap().into_iter().next() {
+                    break chunk;
+                }
+            };
+            assert!((time - 0.2..time + 0.05).contains(&first.pts), "{name}: {} after a seek to {time}", first.pts);
+        }
     }
 }
