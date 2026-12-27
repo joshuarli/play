@@ -213,40 +213,51 @@ fn parse_timing(line: &str) -> Option<(i64, i64)> {
     Some((parse_timestamp(start)?, parse_timestamp(end)?))
 }
 
-/// Parses a SubRip file into cues sorted by start time. Cue numbers are
-/// optional, text runs to the next blank line, and cues with no text or an
-/// end before their start are skipped.
+/// Parses a SubRip file into cues sorted by start time. Cue numbers are optional. Text runs to the next cue, whether or
+/// not an empty line is before that one, and empty lines in it are left out, as in ffmpeg. Cues with no text, a broken
+/// time, or an end before their start are skipped.
 pub fn parse_srt(content: &str) -> Result<Vec<Cue>, String> {
     // Some programs write two carriage returns before the line feed.
     let normalized = content.replace("\r\r\n", "\n").replace("\r\n", "\n").replace('\r', "\n");
     let mut cues = Vec::new();
-    let mut lines = normalized.lines().peekable();
-    while let Some(line) = lines.next() {
-        let timing = match parse_timing(line) {
-            Some(timing) => timing,
-            None => match lines.peek().and_then(|next| parse_timing(next)) {
-                Some(timing) if line.trim().bytes().all(|byte| byte.is_ascii_digit()) => {
-                    lines.next();
-                    timing
-                }
-                _ => continue,
-            },
-        };
-        let mut body = Vec::new();
-        while let Some(next) = lines.next_if(|line| !line.trim().is_empty()) {
-            body.push(next);
-        }
-        let (start_ms, end_ms) = timing;
+    let mut add = |timing: Option<(i64, i64)>, body: &[&str]| {
         let text = markup_free(&body.join("\n"));
-        if end_ms > start_ms && !text.trim().is_empty() {
+        if let Some((start_ms, end_ms)) = timing
+            && end_ms > start_ms
+            && !text.trim().is_empty()
+        {
             cues.push(Cue { start_ms, end_ms, text });
         }
+    };
+    let mut timing = None;
+    let mut body: Vec<&str> = Vec::new();
+    let mut is_after_number = false;
+    for line in normalized.lines() {
+        if is_timing(line) {
+            if is_after_number {
+                body.pop();
+            }
+            add(timing, &body);
+            body.clear();
+            timing = parse_timing(line);
+        } else if !line.trim().is_empty() {
+            body.push(line);
+        }
+        is_after_number = !line.trim().is_empty() && line.trim().bytes().all(|byte| byte.is_ascii_digit());
     }
+    add(timing, &body);
     if cues.is_empty() {
         return Err("no SubRip cues found".to_owned());
     }
     cues.sort_by_key(|cue| cue.start_ms);
     Ok(cues)
+}
+
+/// Whether a cue starts here, also if its time is broken. An arrow in a text isn't between two times.
+fn is_timing(line: &str) -> bool {
+    line.split_once("-->").is_some_and(|(start, end)| {
+        [start, end].iter().all(|time| time.trim_start().starts_with(|first: char| first.is_ascii_digit()) && time.contains(':'))
+    })
 }
 
 /// Removes SubRip's HTML-style formatting tags (`<i>`, `<b>`, `<u>`,
@@ -383,6 +394,21 @@ mod tests {
     fn a_second_carriage_return_is_no_empty_line() {
         let srt = "1\r\r\n00:00:01,000 --> 00:00:02,000\r\r\na\r\r\nb\r\r\n\r\r\n2\r\r\n00:00:03,000 --> 00:00:04,000\r\r\nc";
         assert_eq!(parse_srt(srt).unwrap(), vec![cue(1000, 2000, "a\nb"), cue(3000, 4000, "c")]);
+    }
+
+    #[test]
+    fn text_runs_to_the_next_cue_whatever_the_empty_lines() {
+        for (name, srt) in [
+            ("an empty line first", "1\n00:00:01,000 --> 00:00:02,000\n\na\nb\n\n2\n00:00:03,000 --> 00:00:04,000\nc\n"),
+            ("empty lines inside", "1\n00:00:01,000 --> 00:00:02,000\na\n \n\nb\n\n2\n00:00:03,000 --> 00:00:04,000\nc\n"),
+            ("none between the cues", "1\n00:00:01,000 --> 00:00:02,000\na\nb\n2\n00:00:03,000 --> 00:00:04,000\nc"),
+            ("neither lines nor numbers", "00:00:01,000 --> 00:00:02,000\na\nb\n00:00:03,000 --> 00:00:04,000\nc"),
+        ] {
+            assert_eq!(parse_srt(srt).unwrap(), vec![cue(1000, 2000, "a\nb"), cue(3000, 4000, "c")], "{name}");
+        }
+        // Numbers and arrows can be text too.
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nIt was\n\n1984\n\n2\n00:00:03,000 --> 00:00:04,000\n1985\n\n3\n00:00:05,000 --> 00:00:06,000\n1 --> 2\na --> b: c\n";
+        assert_eq!(parse_srt(srt).unwrap(), vec![cue(1000, 2000, "It was\n1984"), cue(3000, 4000, "1985"), cue(5000, 6000, "1 --> 2\na --> b: c")]);
     }
 
     #[test]

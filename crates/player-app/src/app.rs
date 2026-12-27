@@ -43,6 +43,8 @@ struct Observer {
 pub struct App {
     pub options: Options,
     pub playlist: Playlist,
+    /// Nothing can play any more, whatever the file.
+    is_broken: bool,
     pub probe: Option<Probe>,
     /// The sound tracks of each `--audio-file`.
     sound_files: Vec<Vec<player_media::StreamInfo>>,
@@ -120,6 +122,7 @@ impl App {
             subs_visible: true,
             options,
             playlist: Playlist::new(),
+            is_broken: false,
             probe: None,
             sound_files: Vec::new(),
             backend: None,
@@ -373,7 +376,10 @@ impl App {
             };
             self.unload();
             match error {
-                LoadError::Player(message) => return Err(message),
+                LoadError::Player(message) => {
+                    self.is_broken = true;
+                    return Err(message);
+                }
                 LoadError::Entry(message) => {
                     self.report_failure(&message);
                     self.unopened += 1;
@@ -801,14 +807,32 @@ impl App {
         }
     }
 
+    /// Files that are dropped on the window, or opened from the Finder. As in mpv, subtitles alone go to the film that
+    /// plays. Fails if some of the paths have nothing to play, after the others were opened.
     fn open_files(&mut self, paths: Vec<String>, append: bool) -> Result<(), String> {
+        let is_subtitle = |path: &String| Path::new(path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("srt"));
+        if let Some(backend) = &self.backend
+            && !paths.is_empty()
+            && paths.iter().all(is_subtitle)
+        {
+            self.subs_disabled = false;
+            return paths.iter().try_for_each(|path| backend.add_sub(path));
+        }
         let mut entries = Vec::new();
+        let mut failure = Ok(());
         for path in paths {
-            entries.extend(playlist::entries_for_path(&path)?);
+            match playlist::entries_for_path(&path) {
+                Ok(found) => entries.extend(found),
+                Err(message) => failure = Err(message),
+            }
         }
-        if entries.is_empty() {
-            return Ok(());
+        if !entries.is_empty() {
+            self.open_entries(entries, append)?;
         }
+        failure
+    }
+
+    fn open_entries(&mut self, entries: Vec<playlist::Entry>, append: bool) -> Result<(), String> {
         if append && self.playlist.count() > 0 {
             let first = self.playlist.count();
             for entry in entries {
@@ -848,6 +872,42 @@ impl App {
         Ok(())
     }
 
+    /// Fails only if nothing can play any more. What else can't be done is told, and playback goes on.
+    fn host_event(&mut self, event: HostEvent) -> Result<(), String> {
+        let done = match event {
+            HostEvent::Key { pressed: false, .. } => Ok(()),
+            HostEvent::Key { name, .. } if name != "ESCAPE" => self.keypress(&name),
+            HostEvent::Key { .. } if self.fullscreen => self.keypress("f"),
+            HostEvent::Key { .. } => {
+                self.quit = true;
+                Ok(())
+            }
+            HostEvent::PointerMotion { x, y } => self.mouse_move(x, y),
+            HostEvent::PointerButton { pressed } => self.pointer_button(pressed),
+            HostEvent::Wheel { up } => self.wheel(up),
+            HostEvent::PointerLeave => {
+                if let Some(osc) = &mut self.osc {
+                    osc.pointer_leave(Instant::now());
+                }
+                Ok(())
+            }
+            HostEvent::OpenFiles { paths, append } => self.open_files(paths, append),
+        };
+        match done {
+            Err(message) if !self.is_broken => {
+                self.tell(&message);
+                Ok(())
+            }
+            done => done,
+        }
+    }
+
+    /// Says on the terminal and over the picture what couldn't be done.
+    fn tell(&mut self, message: &str) {
+        eprintln!("player: {}", printable(message));
+        self.show_text(message, LEFT_OUT_DURATION);
+    }
+
     fn present_window(&mut self) -> Result<(), String> {
         let events = {
             let Some(window) = self.window.as_mut() else {
@@ -860,33 +920,7 @@ impl App {
             window.drain_input()?
         };
         for event in events {
-            match event {
-                HostEvent::Key { name, pressed } => {
-                    if !pressed {
-                        continue;
-                    }
-                    if name == "ESCAPE" {
-                        if self.fullscreen {
-                            self.keypress("f")?;
-                        } else {
-                            self.quit = true;
-                        }
-                    } else {
-                        self.keypress(&name)?;
-                    }
-                }
-                HostEvent::PointerMotion { x, y } => self.mouse_move(x, y)?,
-                HostEvent::PointerButton { pressed } => self.pointer_button(pressed)?,
-                HostEvent::Wheel { up } => self.wheel(up)?,
-                HostEvent::PointerLeave => {
-                    if let Some(osc) = &mut self.osc {
-                        osc.pointer_leave(Instant::now());
-                    }
-                }
-                HostEvent::OpenFiles { paths, append } => {
-                    self.open_files(paths, append)?;
-                }
-            }
+            self.host_event(event)?;
         }
         self.tick()?;
         let wanted = self.fullscreen;
@@ -1797,11 +1831,12 @@ impl App {
 
     fn cycle_sub(&mut self) -> Result<(), String> {
         let status = self.status();
-        let subtitles: Vec<_> = status
-            .tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Subtitle)
-            .collect();
+        let all = || status.tracks.iter().filter(|track| track.kind == TrackKind::Subtitle);
+        // Those that can be shown.
+        let subtitles: Vec<_> = all().filter(|track| track.sub_index.is_some()).collect();
+        if subtitles.is_empty() && all().next().is_some() {
+            return Err("these subtitles can't be shown: only SubRip is supported".to_owned());
+        }
         let current = subtitles.iter().position(|track| track.selected);
         let next = match current {
             Some(index) if index + 1 < subtitles.len() => Some(index + 1),
@@ -2315,6 +2350,54 @@ mod tests {
             assert_eq!(selected(&status, TrackKind::Subtitle), wanted, "{sid:?}, {count} subtitles");
         }
         std::fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn what_a_key_or_a_dropped_file_cannot_do_leaves_the_film_playing() {
+        let folder = std::env::temp_dir().join(format!("dropped-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("empty")).unwrap();
+        let path = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        std::fs::write(path("outside.SRT"), "1\n00:00:00,000 --> 00:00:01,000\noutside\n").unwrap();
+        std::fs::write(path("no-times.srt"), "text\n").unwrap();
+        // The film's own subtitles are of a kind that no reader knows.
+        let film = std::fs::read(fixture("second-tracks.mkv")).unwrap();
+        let mut unknown = film.clone();
+        let codec = b"S_TEXT/UTF8";
+        for at in 0..unknown.len() - codec.len() {
+            if unknown[at..].starts_with(codec) {
+                unknown[at..][..codec.len()].copy_from_slice(b"S_TEXT/ASS\0");
+            }
+        }
+        std::fs::write(path("unknown.mkv"), unknown).unwrap();
+
+        let mut app = App::new(film_options());
+        app.open_files(vec![path("unknown.mkv")], false).unwrap();
+        let subtitle = |app: &App| selected(&settled(app), TrackKind::Subtitle);
+        let drop = |app: &mut App, names: &[&str], append| {
+            app.host_event(HostEvent::OpenFiles { paths: names.iter().map(|name| path(name)).collect(), append }).unwrap();
+        };
+        let key = |app: &mut App| app.host_event(HostEvent::Key { name: "j".to_owned(), pressed: true }).unwrap();
+        key(&mut app);
+        assert!(app.backend.as_mut().unwrap().has_message());
+        assert_eq!(subtitle(&app), None);
+        for names in [&["empty"][..], &["no-times.srt"]] {
+            for append in [false, true] {
+                drop(&mut app, names, append);
+                assert_eq!((app.playlist.count(), app.backend.is_some(), app.unopened), (1, true, 0), "{names:?}");
+            }
+        }
+        // Subtitles alone go to the film, and `j` passes over those that can't be shown.
+        app.select_sub(None).unwrap();
+        drop(&mut app, &["outside.SRT"], false);
+        assert_eq!((app.playlist.count(), subtitle(&app), app.subs_disabled), (1, Some(3), false));
+        key(&mut app);
+        assert_eq!(subtitle(&app), None);
+        key(&mut app);
+        assert_eq!(subtitle(&app), Some(3));
+        // What can be opened is, beside what can't.
+        drop(&mut app, &["empty", "unknown.mkv"], true);
+        assert_eq!((app.playlist.count(), app.backend.is_some()), (2, true));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
