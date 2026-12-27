@@ -7,6 +7,7 @@ use crate::sub::{EngineSub, TrackInfo, TrackKind};
 use crate::video::{EngineVideo, EngineVideoOutput, PresentedFrame};
 use player_audio::decode::PacketDecoder;
 use player_audio::sink::{AudioSink, NullSink, SinkKind};
+use player_audio::steady::SteadySink;
 use player_core::eprintln;
 use player_output::GpuApi;
 use player_media::{MediaError, MediaSession, Packet as MediaPacket, StreamInfo, StreamKind as MediaKind};
@@ -492,6 +493,11 @@ impl EngineOutput {
         self.sink.underruns()
     }
 
+    /// Why nothing is heard, if no device takes the sound.
+    pub fn silent_because(&self) -> Option<&str> {
+        self.sink.silent_because()
+    }
+
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume;
     }
@@ -614,6 +620,8 @@ pub struct EngineStatus {
     pub error: Option<String>,
     /// The first thing that was left out because it can't be read or decoded.
     pub damage: Option<String>,
+    /// Why the film plays without its sound, if no device takes that.
+    pub silent_because: Option<String>,
     pub subtitle_text: String,
     pub tracks: Vec<TrackInfo>,
 }
@@ -651,6 +659,7 @@ impl Default for EngineStatus {
             video_height: 0,
             error: None,
             damage: None,
+            silent_because: None,
             subtitle_text: String::new(),
             tracks: Vec::new(),
         }
@@ -912,41 +921,31 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
     let build = || -> Result<BuiltWorker, String> {
         let demux = EngineDemux::open_with(&path, include_video, &start.audio_files)?;
         let duration = demux.duration();
-        let (sink, audio, audio_output): (Box<dyn AudioSink>, EngineAudio, Option<&'static str>) =
-            if let Some(selected) = demux.selected_audio_stream() {
-                let info = demux.stream_info(selected).ok_or_else(|| {
-                    format!("{} has no usable audio format", path.display())
-                })?;
-                let layout = player_audio::decode::target_layout(&info)?;
-                let sink: Box<dyn AudioSink> = match &kind {
-                    SinkKind::Null => Box::new(NullSink::new(
-                        layout.channels(),
-                        info.sample_rate.max(1) as u32,
-                    )),
-                    SinkKind::Default | SinkKind::Device(_) => player_audio::open_sink(
-                        &kind,
-                        layout.channels(),
-                        info.sample_rate.max(1) as u32,
-                        layout.channel_mask(),
-                    )?,
-                };
-                let audio_output = Some(sink.backend_name());
-                let rate = sink.rate();
-                let output_layout = match sink.channels() {
-                    1 => player_audio::mix::Layout::Mono,
-                    2 => player_audio::mix::Layout::Stereo,
-                    count => return Err(format!("unsupported playback layout with {count} channels")),
-                };
-                let audio = EngineAudio::open(&info, rate, output_layout)?;
-                (sink, audio, audio_output)
-            } else {
-                let sink: Box<dyn AudioSink> = Box::new(NullSink::new(2, 48_000));
-                let rate = sink.rate();
-                (sink, EngineAudio::silent(rate), None)
+        let (sink, audio) = if let Some(selected) = demux.selected_audio_stream() {
+            let info = demux.stream_info(selected).ok_or_else(|| {
+                format!("{} has no usable audio format", path.display())
+            })?;
+            let layout = player_audio::decode::target_layout(&info)?;
+            let open = move |channels, rate| player_audio::open_sink(&kind, channels, rate, layout.channel_mask());
+            let has_picture = demux.selected_video().is_some();
+            let sink = SteadySink::open(Box::new(open), layout.channels(), info.sample_rate.max(1) as u32, has_picture)?;
+            let output_layout = match sink.channels() {
+                1 => player_audio::mix::Layout::Mono,
+                2 => player_audio::mix::Layout::Stereo,
+                count => return Err(format!("unsupported playback layout with {count} channels")),
             };
+            let audio = EngineAudio::open(&info, sink.rate(), output_layout)?;
+            (sink, audio)
+        } else {
+            let open = |channels, rate| Ok(Box::new(NullSink::new(channels, rate)) as Box<dyn AudioSink>);
+            let sink = SteadySink::open(Box::new(open), 2, 48_000, true)?;
+            let rate = sink.rate();
+            (sink, EngineAudio::silent(rate))
+        };
+        let audio_output = demux.selected_audio_stream().map(|_| sink.backend_name());
         let stretch = player_audio::stretch::TimeStretch::new(sink.rate(), sink.channels());
         let output = EngineOutput {
-            sink,
+            sink: Box::new(sink),
             stretch,
             finishing: false,
             written: 0,
@@ -1233,6 +1232,8 @@ impl Worker {
         let (ended, failed) = terminal_flags(self.scheduler.state());
         let error = self.scheduler.failure().map(str::to_string);
         let damage = self.scheduler.damage().map(str::to_string);
+        let silent_because = self.scheduler.audio_output().silent_because().map(str::to_string);
+        let sink_name = self.scheduler.audio_output().sink.backend_name();
         let stats = self.scheduler.stats();
         let fps_sample = stats
             .last_presented_pts_ns
@@ -1254,6 +1255,8 @@ impl Worker {
             status.failed = failed;
             status.error = error;
             status.damage = damage;
+            status.silent_because = silent_because;
+            status.audio_output = status.audio_output.map(|_| sink_name);
             status.decoded = stats.decoded;
             status.delivered = stats.delivered;
             status.dropped_late = stats.dropped_late;
@@ -2216,6 +2219,20 @@ mod tests {
             assert!(after.error.is_none() && after.paused, "{name}: {after:?}");
             assert_eq!(after.discarded, before.discarded + 1, "{name}: {after:?}");
         }
+    }
+
+    #[test]
+    fn a_film_plays_without_a_sound_device_and_music_does_not() {
+        let no_device = || SinkKind::Device("pcmC4294967295D0p".to_owned());
+        let engine = SchedulerEngine::load_null_video(&fixture("h264.mp4"), no_device(), StartState::default()).expect("the film loads");
+        let status = poll_until(&engine, StdDuration::from_secs(10), |status| status.position >= 0.5);
+        assert!(status.error.is_none() && status.discarded > 0, "{status:?}");
+        assert!(status.silent_because.is_some(), "{status:?}");
+        assert_eq!(status.audio_output, Some("null"));
+        assert!(SchedulerEngine::load(fixture("audio-wav.wav"), no_device(), StartState::default()).is_err());
+        let engine = SchedulerEngine::load_null_video(&fixture("h264.mp4"), SinkKind::Null, StartState::default()).expect("the film loads");
+        let status = poll_until(&engine, StdDuration::from_secs(10), |status| status.position >= 0.1);
+        assert_eq!(status.silent_because, None);
     }
 
     #[test]

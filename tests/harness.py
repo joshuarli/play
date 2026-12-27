@@ -1409,6 +1409,14 @@ def gate_linux_audio(results, args):
         )
         output = run.stdout + run.stderr
         results.check(f"linux-audio: reject {device}", run.returncode != 0 and reason in output, output)
+    film = fixture_path(load_manifest()["fixtures"]["h264"])
+    run = subprocess.run(
+        [str(MPV), "--no-config", "--vo=null", "--ao=alsa", f"--audio-device={device}", str(film)],
+        env=environment, capture_output=True, text=True, timeout=30,
+    )
+    output = run.stdout + run.stderr
+    results.check("linux-audio: a film plays without a device, and says so once",
+                  run.returncode == 0 and output.count(f"no sound: {reason}") == 1, output)
 
 
 VAAPI_FIXTURES = ("h264", "hevc", "vp9", "av1")
