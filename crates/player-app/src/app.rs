@@ -399,7 +399,47 @@ impl App {
         Ok(())
     }
 
+    /// How a file starts, and with which sound output.
+    fn start_state(&self, audio_files: Vec<PathBuf>) -> Result<(SinkKind, StartState), String> {
+        let sink = if self.options.null_audio || self.options.no_audio {
+            SinkKind::Null
+        } else if let Some(device) = &self.options.audio_device {
+            let device = device.strip_prefix("alsa/").unwrap_or(device);
+            SinkKind::Device(device.to_owned())
+        } else {
+            SinkKind::Default
+        };
+        let start = StartState {
+            volume: (self.volume / 100.0) as f32,
+            muted: self.muted,
+            paused: self.paused,
+            gpu_api: self.options.gpu_api,
+            hwdec: options::hardware_request(&self.options.hwdec)?,
+            audio_files,
+        };
+        Ok((sink, start))
+    }
+
+    /// Lets the next file of an album go on without a gap. What a file starts with besides the volume would interrupt it.
+    fn prepare_next(&mut self) {
+        let is_plain = !self.paused
+            && self.pending_pause.is_none()
+            && self.speed == 1.0
+            && !self.aid_disabled
+            && matches!(self.options.start, Start::Unset)
+            && self.options.audio_files.is_empty()
+            && self.options.sub_files.is_empty();
+        let next = self.playlist.next_index().filter(|_| is_plain).and_then(|index| self.playlist.entry(index));
+        let next = next.map(|entry| entry.path.clone()).zip(self.start_state(Vec::new()).ok());
+        let Some(backend) = &mut self.backend else { return };
+        match next {
+            Some((path, (sink, start))) => backend.follow_with(&path, sink, start),
+            None => backend.unfollow(),
+        }
+    }
+
     fn load_current(&mut self) -> Result<(), LoadError> {
+        let follower = self.backend.take().and_then(EngineBackend::into_follower);
         self.unload();
         self.defer_event(ipc::event(
             "start-file",
@@ -433,23 +473,10 @@ impl App {
                 window.set_title(&title);
             }
         }
-        let sink = if self.options.null_audio || self.options.no_audio {
-            SinkKind::Null
-        } else if let Some(device) = &self.options.audio_device {
-            let device = device.strip_prefix("alsa/").unwrap_or(device);
-            SinkKind::Device(device.to_owned())
-        } else {
-            SinkKind::Default
-        };
-        let start = StartState {
-            volume: (self.volume / 100.0) as f32,
-            muted: self.muted,
-            paused: self.paused,
-            gpu_api: self.options.gpu_api,
-            hwdec: options::hardware_request(&self.options.hwdec).map_err(LoadError::Player)?,
-            audio_files,
-        };
-        let engine = if self.options.tui
+        let (sink, start) = self.start_state(audio_files).map_err(LoadError::Player)?;
+        let engine = if let Some((_, engine)) = follower.filter(|(path, _)| *path == entry.path) {
+            Ok(engine)
+        } else if self.options.tui
             || self.options.no_video
             || (has_audio && !displays_video && self.window.is_none())
         {
@@ -1207,7 +1234,7 @@ impl App {
         }
         // Until the last seek is over, this may still be the end that was there before it. Every seek in an open
         // file gets there, unless the engine has failed.
-        if !failed && status.seek_completed_generation < status.seek_generation {
+        if !failed && !status.is_followed && status.seek_completed_generation < status.seek_generation {
             return Ok(());
         }
         self.sync_eof(status.ended, status.paused);
@@ -1221,9 +1248,11 @@ impl App {
             if !stayed {
                 self.report_end(status.error.as_deref(), failed);
             }
+            // An engine that went on with an entry which was removed just then can't play this one again.
+            let can_stay = !status.is_followed;
             let action = end_action(
-                self.options.tui,
-                self.options.keep_open,
+                self.options.tui && can_stay,
+                self.options.keep_open && can_stay,
                 self.playlist.next_index().is_some(),
                 status.error.is_some(),
                 status.duration,
@@ -1234,6 +1263,8 @@ impl App {
                 EndAction::Replay if !stayed => self.seek_absolute(0.0),
                 EndAction::Replay | EndAction::Unload => self.unload(),
             }
+        } else if !status.ended {
+            self.prepare_next();
         }
         Ok(())
     }

@@ -638,6 +638,10 @@ where
         &mut self.audio_out
     }
 
+    pub(crate) fn into_audio_output(self) -> AO {
+        self.audio_out
+    }
+
     pub(crate) fn video_decoder(&self) -> &V {
         &self.video
     }
