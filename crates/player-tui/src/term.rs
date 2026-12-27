@@ -402,9 +402,51 @@ pub enum Key {
     Resize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Wait {
+    /// There is input, a signal came, or the time is over.
+    Over,
+    /// The terminal is gone, as when its window was closed.
+    Gone,
+    /// The system can't wait for this kind of terminal. Some versions of macOS can't for `/dev/tty`.
+    Unsupported,
+}
+
+fn wait_for_input(input: &impl AsFd, timeout: Duration) -> io::Result<Wait> {
+    use rustix::event::PollFlags;
+    let timeout = rustix::event::Timespec::try_from(timeout).map_err(io::Error::other)?;
+    let mut fds = [rustix::event::PollFd::new(input, PollFlags::IN)];
+    match rustix::event::poll(&mut fds, Some(&timeout)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => return Ok(Wait::Over),
+        Ok(_) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let found = fds[0].revents();
+    if found.contains(PollFlags::NVAL) {
+        return Ok(Wait::Unsupported);
+    }
+    // What was typed before it went away is of no use any more.
+    let is_gone = found.intersects(PollFlags::HUP | PollFlags::ERR);
+    let has_input = !is_gone && rustix::io::ioctl_fionread(input).is_ok_and(|len| len > 0);
+    Ok(if has_input { Wait::Over } else { Wait::Gone })
+}
+
+/// The next key, or `Quit` if the terminal is gone. `event::poll` would read from such a terminal for ever, so it isn't
+/// left to wait there.
 pub fn read_key(timeout: Duration) -> io::Result<Option<Key>> {
-    if !event::poll(timeout)? {
-        return Ok(None);
+    let stdin = io::stdin();
+    if wait_for_input(&stdin, Duration::ZERO)? == Wait::Gone {
+        return Ok(Some(Key::Quit));
+    }
+    if !event::poll(Duration::ZERO)? {
+        let rest = match wait_for_input(&stdin, timeout)? {
+            Wait::Gone => return Ok(Some(Key::Quit)),
+            Wait::Over => Duration::ZERO,
+            Wait::Unsupported => timeout,
+        };
+        if !event::poll(rest)? {
+            return Ok(None);
+        }
     }
     let event = event::read()?;
     if matches!(event, Event::Resize(_, _)) {
@@ -455,6 +497,17 @@ mod tests {
         assert_eq!(key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)), Some(Key::Quit));
         assert_eq!(pressed(KeyCode::Char('c')), None);
         assert_eq!(key(KeyEvent::new_with_kind(KeyCode::Char('+'), KeyModifiers::NONE, KeyEventKind::Release)), None);
+    }
+
+    #[test]
+    fn a_terminal_that_is_gone_is_noticed() {
+        let (input, mut terminal) = io::pipe().expect("a pipe");
+        let wait = |millis| wait_for_input(&input, Duration::from_millis(millis)).expect("waits");
+        assert_eq!(wait(1), Wait::Over);
+        terminal.write_all(b"q").expect("writes");
+        assert_eq!(wait(1000), Wait::Over);
+        drop(terminal);
+        assert_eq!(wait(1000), Wait::Gone);
     }
 
     #[test]

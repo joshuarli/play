@@ -832,6 +832,28 @@ def gate_tui(results, args):
             except OSError:
                 pass
 
+    proc = None
+    try:
+        proc, master, _ = pty_session(
+            ["--no-config", "--tui", "--ao=null", "--volume=0", "--pause=yes", str(path)],
+            env_extra={"PLAYER_TUI_ART": "blocks"},
+            wait_for=b"Paper Satellites",
+        )
+        os.close(master)
+        try:
+            code = proc.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            code = "none, it still runs"
+        results.check("tui: ends with its terminal", code == 0, f"exit {code}")
+    except Exception as exc:
+        results.check("tui: ends with its terminal", False, str(exc))
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            proc.stderr.close()
+
     # Kitty transfer is not decoded here; the test only checks the protocol bytes.
     proc = None
     master = None
