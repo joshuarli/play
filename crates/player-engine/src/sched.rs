@@ -180,6 +180,8 @@ const SUBTITLE_PRIME_WINDOW: f64 = 30.0;
 const SUBTITLE_PRIME_PACKETS: usize = 8192;
 /// Frames are stored out of order, so subtitles before the target can follow a frame slightly after it.
 const SUBTITLE_PRIME_MARGIN: f64 = 1.0;
+/// How far before the end to go for a time beyond it, in seconds.
+const END_MARGIN: f64 = 1.0;
 /// The first picture is at most this much later than the first video packet, in seconds, if none before it was lost.
 const LOST_START: f64 = 0.5;
 const AUDIO_LOW_WATER: f64 = AUDIO_HIGH_WATER * 0.5;
@@ -1126,7 +1128,14 @@ where
     }
 
     fn seek_and_drop_read(&mut self, seconds: f64) -> Result<(), String> {
-        self.demux.seek(seconds)?;
+        self.demux.seek(seconds).or_else(|error| {
+            // Some readers refuse a time beyond the end. From close to the end, there is little left to read.
+            let near_end = self.demux.duration() - END_MARGIN;
+            if near_end <= 0.0 || seconds <= near_end {
+                return Err(error);
+            }
+            self.demux.seek(near_end)
+        })?;
         self.read_ahead.clear();
         self.read_ahead_bytes = 0;
         Ok(())

@@ -451,6 +451,25 @@ mod tests {
             assert!(play(name, "wav", &bytes) == right, "{name}");
         }
 
+        // Files that can be longer than 4 GB have their lengths in a chunk of their own.
+        let large = |marker: &[u8; 4], sizes: &[u8], after: &[u8]| {
+            let data = chunk(b"data", 0xffff_ffff, &sound);
+            [chunk(marker, 0xffff_ffff, b"WAVE").as_slice(), sizes, &fmt, &data, after].concat()
+        };
+        let sizes = |data_len: usize| {
+            let lens = [all as u64, data_len as u64, 22050].map(u64::to_le_bytes).concat();
+            chunk(b"ds64", 28, &[lens.as_slice(), &[0; 4]].concat())
+        };
+        let list = chunk(b"LIST", 4, b"INFO");
+        for (name, bytes) in [
+            ("RF64", large(b"RF64", &sizes(sound.len()), &list)),
+            ("BW64", large(b"BW64", &sizes(sound.len()), &list)),
+            ("RF64 that was cut off", large(b"RF64", &sizes(0), &[])),
+            ("RF64 without its lengths", large(b"RF64", &[], &[])),
+        ] {
+            assert!(play(name, "wav", &bytes) == right, "{name}");
+        }
+
         let flac = std::fs::read(fixture("audio-flac.flac")).expect("fixture reads");
         let right = play("right", "flac", &flac);
         // The marker, and the first block of 34 bytes with its 4 of header.

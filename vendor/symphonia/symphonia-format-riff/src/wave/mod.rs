@@ -29,6 +29,8 @@ use chunks::*;
 
 /// WAVE is actually a RIFF stream, with a "RIFF" ASCII stream marker.
 const WAVE_STREAM_MARKER: [u8; 4] = *b"RIFF";
+/// The markers of a wave file that can be longer than 4 GB. The second one is the newer name.
+const LARGE_WAVE_STREAM_MARKERS: [[u8; 4]; 2] = [*b"RF64", *b"BW64"];
 /// A possible RIFF form is "wave".
 const WAVE_RIFF_FORM: [u8; 4] = *b"WAVE";
 
@@ -66,7 +68,7 @@ impl<'s> WavReader<'s> {
         // The top-level chunk has the RIFF chunk ID. This is also the file marker.
         let marker = mss.read_quad_bytes()?;
 
-        if marker != WAVE_STREAM_MARKER {
+        if marker != WAVE_STREAM_MARKER && !LARGE_WAVE_STREAM_MARKERS.contains(&marker) {
             return unsupported_error("wav: missing wave riff stream marker");
         }
 
@@ -81,6 +83,9 @@ impl<'s> WavReader<'s> {
 
             return unsupported_error("wav: riff form is not wave");
         }
+
+        let large_data_len =
+            if marker == WAVE_STREAM_MARKER { None } else { read_large_data_len(&mut mss)? };
 
         // The length of the riff (parent) chunk is not used. It is only right once the writer has
         // finished: a recorder that was cut off leaves 0, and ffmpeg writes (2^32)-1 to stdout.
@@ -162,7 +167,8 @@ impl<'s> WavReader<'s> {
 
                     // Record the bounds of the data chunk.
                     let data_start_pos = mss.pos();
-                    let data_len = usable_data_len(&mut mss, data.len)?;
+                    let stated_len = data.len.map(u64::from).or(large_data_len);
+                    let data_len = usable_data_len(&mut mss, stated_len)?;
                     let data_end_pos = data_len.map(|len| data_start_pos + len);
 
                     // Create the track.
@@ -223,11 +229,27 @@ fn find_data_chunk(mss: &mut MediaSourceStream<'_>) -> bool {
     false
 }
 
+/// Reads the chunk that has the lengths of a file longer than 4 GB, and returns that of the data chunk. It is the first
+/// chunk, and the data chunk then says that its length is unknown. If it is missing, the sound goes on to the end.
+fn read_large_data_len(mss: &mut MediaSourceStream<'_>) -> Result<Option<u64>> {
+    let tag = mss.read_quad_bytes()?;
+    let len = u64::from(mss.read_u32()?);
+
+    if tag != *b"ds64" || len < 16 {
+        mss.seek_buffered_rev(8);
+        return Ok(None);
+    }
+
+    let _riff_len = mss.read_u64()?;
+    let data_len = mss.read_u64()?;
+    mss.ignore_bytes(len - 16)?;
+
+    Ok(Some(data_len))
+}
+
 /// The length of the data chunk's body, which starts at the current position. The stated length is
 /// wrong if the writer was cut off: 0, more than there is, or unknown.
-fn usable_data_len(mss: &mut MediaSourceStream<'_>, stated: Option<u32>) -> Result<Option<u64>> {
-    let stated = stated.map(u64::from);
-
+fn usable_data_len(mss: &mut MediaSourceStream<'_>, stated: Option<u64>) -> Result<Option<u64>> {
     let Some(rest) = mss.byte_len().map(|len| len.saturating_sub(mss.pos()))
     else {
         return Ok(stated);
@@ -254,7 +276,10 @@ impl Scoreable for WavReader<'_> {
         src.ignore_bytes(4)?;
         let riff_form = src.read_quad_bytes()?;
 
-        if riff_marker != WAVE_STREAM_MARKER || riff_form != WAVE_RIFF_FORM {
+        let is_wave =
+            riff_marker == WAVE_STREAM_MARKER || LARGE_WAVE_STREAM_MARKERS.contains(&riff_marker);
+
+        if !is_wave || riff_form != WAVE_RIFF_FORM {
             return Ok(Score::Unsupported);
         }
 
@@ -277,7 +302,7 @@ impl ProbeableFormat<'_> for WavReader<'_> {
                 WAVE_FORMAT_INFO,
                 &["wav", "wave"],
                 &["audio/vnd.wave", "audio/x-wav", "audio/wav", "audio/wave"],
-                &[b"RIFF"]
+                &[b"RIFF", b"RF64", b"BW64"]
             ),
         ]
     }
