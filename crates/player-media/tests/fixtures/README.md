@@ -259,3 +259,15 @@ ffmpeg -fflags +bitexact -bitexact -f lavfi -i testsrc2=s=64x48:r=10:d=2.5 -f la
 ```
 
 The second one is a film in fragments. Its titles are in the first part, before the fragments.
+
+`b-frames.avi` has two B-frames after each other picture:
+
+```sh
+ffmpeg -fflags +bitexact -bitexact -f lavfi -i testsrc2=s=64x48:r=25:d=1 -c:v mpeg4 -vtag DX50 -bf 2 -b_strategy 0 -g 13 -sc_threshold 1000000000 -q:v 12 -flags:v +bitexact b-frames.avi
+```
+
+`odd-size.avi` is 50x38, which isn't a multiple of 16:
+
+```sh
+ffmpeg -fflags +bitexact -bitexact -f lavfi -i "color=gray:s=50x38:r=10:d=0.2,geq=lum='if(lt(X,25),50,200)':cb='if(lt(X,12),60,190)':cr=128" -pix_fmt yuv420p -c:v mpeg4 -q:v 2 -flags:v +bitexact odd-size.avi
+```
