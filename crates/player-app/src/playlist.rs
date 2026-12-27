@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use player_core::input::{classify_input, InputPath};
 use player_core::eprintln;
 use player_core::local_file::read_bounded;
+use player_engine::sub::{decode_text, windows_1252};
 
 const MAX_PLAYLIST_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -217,6 +218,10 @@ pub fn read_playlist(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {
     };
     let bytes = read_bounded(&source, MAX_PLAYLIST_BYTES)
         .map_err(|error| format!("cannot read playlist {}: {error}", source.display()))?;
+    let bytes = match bytes.as_slice() {
+        [0xff, 0xfe, ..] | [0xfe, 0xff, ..] => decode_text(&bytes).into_bytes(),
+        _ => bytes,
+    };
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     let base = source.parent().unwrap_or_else(|| Path::new("."));
     let extension = source
@@ -234,14 +239,18 @@ pub fn read_playlist(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
-/// Classic m3u and pls files are Latin-1 or a system code page and often carry
-/// a UTF-8 byte order mark. Valid UTF-8 is kept as written; each byte that is
-/// not part of a valid sequence is read as the Latin-1 character with that value.
+/// The lines of a playlist. iTunes on a Mac ends them with a carriage return alone.
+fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split(|byte| matches!(byte, b'\n' | b'\r'))
+}
+
+/// Classic m3u and pls files are in a system code page, most often Windows-1252, and often carry a UTF-8 byte order
+/// mark. Valid UTF-8 is kept as written; each byte that is not part of a valid sequence is read as Windows-1252.
 fn decode_line(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
-        text.extend(chunk.invalid().iter().map(|byte| char::from(*byte)));
+        text.extend(chunk.invalid().iter().map(|byte| windows_1252(*byte)));
     }
     text
 }
@@ -249,7 +258,7 @@ fn decode_line(bytes: &[u8]) -> String {
 fn parse_m3u(bytes: &[u8], base: &Path) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut title = None;
-    for bytes in bytes.split(|byte| *byte == b'\n') {
+    for bytes in lines(bytes) {
         let line = decode_line(bytes);
         let line = line.trim();
         if line.is_empty() {
@@ -274,7 +283,7 @@ fn parse_m3u(bytes: &[u8], base: &Path) -> Vec<Entry> {
 
 fn parse_pls(bytes: &[u8], base: &Path) -> Vec<Entry> {
     let mut entries = Vec::new();
-    for bytes in bytes.split(|byte| *byte == b'\n') {
+    for bytes in lines(bytes) {
         let line = decode_line(bytes);
         let line = line.trim();
         let Some((key, value)) = line.split_once('=') else {
@@ -292,14 +301,21 @@ fn parse_pls(bytes: &[u8], base: &Path) -> Vec<Entry> {
 }
 
 /// `bytes` is `value` as the playlist has it. If it is not UTF-8 and names a file, that is the file meant. Otherwise
-/// the file has been renamed to UTF-8 since the playlist was written.
+/// the file has been renamed to UTF-8 since the playlist was written. A backslash can be part of a name here, but a
+/// playlist from Windows has it between folders.
 fn resolve_entry(value: &str, bytes: &[u8], base: &Path, title: Option<String>) -> Option<Entry> {
     if let Err(error) = classify_input(value, false) {
         eprintln!("Refusing non-local playlist entry: {error}");
         return None;
     }
     let written = base.join(OsStr::from_bytes(bytes.trim_ascii()));
-    let path = if std::str::from_utf8(bytes).is_err() && written.exists() { written } else { base.join(value) };
+    let mut path = if std::str::from_utf8(bytes).is_err() && written.exists() { written } else { base.join(value) };
+    if value.contains('\\') && !path.exists() {
+        let folders = base.join(value.replace('\\', "/"));
+        if folders.exists() {
+            path = folders;
+        }
+    }
     local_entry(&path).ok().map(|entry| Entry { title, ..entry })
 }
 
@@ -442,6 +458,46 @@ mod read_tests {
         let scratch = Scratch::new();
         let entries = scratch.read("latin1.m3u", b"#EXTM3U\ncaf\xe9.wav\na.wav\n").unwrap();
         assert_eq!(paths(&entries), scratch.paths(&["caf\u{e9}.wav", "a.wav"]));
+    }
+
+    #[test]
+    fn windows_1252_entries_keep_their_quotes_and_dashes() {
+        let scratch = Scratch::new();
+        let entries = scratch.read("quotes.m3u", b"#EXTINF:1,Don\x92t \x96 Stop\r\nDon\x92t \x96 Stop.mp3\r\n").unwrap();
+        assert_eq!(paths(&entries), scratch.paths(&["Don\u{2019}t \u{2013} Stop.mp3"]));
+        assert_eq!(entries[0].title.as_deref(), Some("Don\u{2019}t \u{2013} Stop"));
+    }
+
+    #[test]
+    fn a_carriage_return_alone_ends_a_line() {
+        let scratch = Scratch::new();
+        let entries = scratch.read("itunes.m3u", b"#EXTM3U\r#EXTINF:1,One\ra.mp3\r#EXTINF:1,Two\rb.mp3").unwrap();
+        assert_eq!(paths(&entries), scratch.paths(&["a.mp3", "b.mp3"]));
+        assert_eq!(entries[1].title.as_deref(), Some("Two"));
+        let entries = scratch.read("itunes.pls", b"[playlist]\rFile1=a.mp3\rFile2=b.mp3\r").unwrap();
+        assert_eq!(paths(&entries), scratch.paths(&["a.mp3", "b.mp3"]));
+    }
+
+    #[test]
+    fn a_utf16_playlist_is_read_by_its_byte_order_mark() {
+        let scratch = Scratch::new();
+        let text = "\u{feff}#EXTINF:1,Caf\u{e9}\r\ncaf\u{e9}.mp3\r\n\u{65e5}.mp3\r\n";
+        for unit in [u16::to_le_bytes, u16::to_be_bytes] {
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(unit).collect();
+            let entries = scratch.read("list.m3u", &bytes).unwrap();
+            assert_eq!(paths(&entries), scratch.paths(&["caf\u{e9}.mp3", "\u{65e5}.mp3"]));
+            assert_eq!(entries[0].title.as_deref(), Some("Caf\u{e9}"));
+        }
+    }
+
+    #[test]
+    fn a_backslash_separates_folders_only_if_that_names_a_file() {
+        let scratch = Scratch::new();
+        std::fs::create_dir(scratch.0.join("Disc 1")).unwrap();
+        std::fs::write(scratch.0.join("Disc 1/a.mp3"), b"").unwrap();
+        std::fs::write(scratch.0.join("b\\c.mp3"), b"").unwrap();
+        let entries = scratch.read("windows.m3u", b"Disc 1\\a.mp3\r\nb\\c.mp3\r\ngone\\d.mp3\r\n").unwrap();
+        assert_eq!(paths(&entries), scratch.paths(&["Disc 1/a.mp3", "b\\c.mp3", "gone\\d.mp3"]));
     }
 
     #[test]
