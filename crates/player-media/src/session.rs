@@ -3046,10 +3046,10 @@ mod tests {
             std::fs::File::options().write(true).open(&path).and_then(|file| file.set_len(len)).expect("copy grows");
             let mut session = MediaSession::open(&path).expect("opens");
             let titles: Vec<_> = session.chapters().into_iter().map(|chapter| chapter.title).collect();
-            let packet = session.read_packet();
+            let packets = read_all(&mut session);
             std::fs::remove_file(&path).expect("copy removes");
             assert_eq!(titles, [Some("Eins".to_owned()), None, None], "{len} bytes");
-            packet.expect("the sound plays");
+            assert_eq!(packets.len(), 21, "all of the sound and no title");
         }
     }
 
@@ -3060,12 +3060,12 @@ mod tests {
         let chapters: Vec<_> = session.chapters().into_iter().map(|chapter| (chapter.start_seconds, chapter.title.unwrap_or_default())).collect();
         assert_eq!(chapters, [(0.0, "Eins".to_owned()), (1.0, "Fünf".to_owned()), (1.5, "Three".to_owned())]);
         assert!(session.is_chapters(2));
-        // As many pictures and sounds as ffprobe finds. The player leaves the track of the titles out.
+        // As many pictures and sounds as ffprobe finds. The titles aren't there to be played.
         let count = |packets: &[(usize, Option<i64>, Vec<u8>)]| [0, 1, 2].map(|index| packets.iter().filter(|(of, _, _)| *of == index).count());
-        assert_eq!(count(&read_all(&mut session)), [25, 21, 3]);
+        assert_eq!(count(&read_all(&mut session)), [25, 21, 0]);
         session.seek_seconds(1.2).expect("seeks");
-        let [pictures, sounds, _] = count(&read_all(&mut session));
-        assert!((13..=15).contains(&pictures) && sounds > 9, "{pictures} pictures and {sounds} sounds");
+        let [pictures, sounds, titles] = count(&read_all(&mut session));
+        assert!((13..=15).contains(&pictures) && sounds > 9 && titles == 0, "{pictures} pictures and {sounds} sounds");
     }
 
     fn open_small(name: &str) -> MediaSession {

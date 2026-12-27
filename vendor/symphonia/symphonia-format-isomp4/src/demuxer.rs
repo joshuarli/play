@@ -630,7 +630,10 @@ impl<'s> IsoMp4Reader<'s> {
         // TODO: Consider returning samples based on lowest byte position in the track instead of
         // timestamp. This may be important if video tracks are ever decoded (i.e., DTS vs. PTS).
 
-        for (state, track) in self.track_states.iter().zip(&self.tracks) {
+        // The titles of the chapters have been read.
+        let is_played = |track: &Track| !track.flags.contains(TrackFlags::CHAPTERS);
+
+        for (state, track) in self.track_states.iter().zip(&self.tracks).filter(|(_, track)| is_played(track)) {
             // Get the timebase of the track used to calculate the presentation time.
             let tb = track.time_base.expect("track always created with a timebase");
 
