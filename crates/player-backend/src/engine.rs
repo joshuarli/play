@@ -269,7 +269,7 @@ mod tests {
                 .iter()
                 .all(|track| track.kind != TrackKind::Subtitle || !track.selected)
         });
-        backend.select_first_sub();
+        backend.select_starting_sub();
         poll_while(&mut backend, |status| {
             status
                 .tracks
