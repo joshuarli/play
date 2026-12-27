@@ -40,6 +40,16 @@ impl EngineBackend {
         self.engine.seek(seconds, precision);
     }
 
+    /// From where playback is after the seeks that were asked for before.
+    pub fn seek_by(&self, seconds: f64, precision: SeekPrecision) {
+        self.engine.seek_by(seconds, precision);
+    }
+
+    /// To the next picture, or to the one before.
+    pub fn step(&self, is_forward: bool) {
+        self.engine.step(is_forward);
+    }
+
     pub fn set_speed(&self, speed: f64) {
         self.engine.set_speed(speed);
     }

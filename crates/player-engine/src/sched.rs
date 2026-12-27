@@ -121,6 +121,10 @@ pub trait VideoOutput {
 pub enum Command {
     Pause(bool),
     Seek(f64, SeekPrecision, u64),
+    /// From where playback is once the commands before this one are done.
+    SeekBy(f64, SeekPrecision, u64),
+    /// So many pictures on, or back if it is negative.
+    Step(i64, u64),
     SetSpeed(f64),
     SwitchAudio(usize),
     DisableAudio,
@@ -164,6 +168,8 @@ pub(crate) const FRUITLESS_FAILURES: u64 = 2000;
 const PUMP_PACKETS_PER_STEP: usize = 8;
 const SEEK_PUMP_LIMIT: usize = 16384;
 const SEEK_TIME_ROUNDING: f64 = 0.001;
+/// The length of a step if that of a picture isn't known.
+const STEP_WITHOUT_PICTURE: f64 = 1.0 / 24.0;
 const SEEK_AUDIO_PRIMING: f64 = 0.2;
 const SEEK_PREROLL_CHUNKS: u64 = 8;
 const SUBTITLE_PRIME_WINDOW: f64 = 30.0;
@@ -214,6 +220,8 @@ pub struct Scheduler<D, A, V, AO, VO> {
     last_picture: Option<(f64, f64)>,
     /// The longest time from one picture to the next.
     longest_picture: f64,
+    /// The first and the last picture that were decoded in a row, and how many they are.
+    decoded_run: Option<(f64, f64, u64)>,
     eof_seen: bool,
     /// The video decoder was told that no packets follow. A flush takes that back.
     video_finished: bool,
@@ -272,6 +280,7 @@ where
             video_cursor: 0.0,
             last_picture: None,
             longest_picture: 0.0,
+            decoded_run: None,
             eof_seen: false,
             video_finished: false,
             stats: Stats::default(),
@@ -291,13 +300,36 @@ where
     }
 
     pub fn send(&mut self, command: Command) {
-        if let Command::Seek(_, _, generation) = &command {
-            self.stats.seek_generation = *generation;
-            if let Some(last @ Command::Seek(..)) = self.commands.last_mut() {
-                *last = command;
+        // A new speed starts the sound again, so of several in a row only the last one counts.
+        if let (Command::SetSpeed(_), Some(last @ Command::SetSpeed(_))) = (&command, self.commands.last_mut()) {
+            *last = command;
+            return;
+        }
+        // Each step comes with a pause, which would keep it apart from the step before.
+        if let (Command::Pause(true), [.., Command::Pause(true), Command::Step(..)]) = (&command, &self.commands[..]) {
+            return;
+        }
+        let (Command::Seek(_, _, generation) | Command::SeekBy(_, _, generation) | Command::Step(_, generation)) = command else {
+            self.commands.push(command);
+            return;
+        };
+        self.stats.seek_generation = generation;
+        // Of seeks or steps in a row, such as those of a key that is held down, only where they end counts.
+        let command = match (self.commands.last(), command) {
+            (Some(&Command::Seek(target, ..)), Command::SeekBy(offset, precision, _)) => {
+                Command::Seek((target + offset).max(0.0), precision, generation)
+            }
+            (Some(&Command::SeekBy(before, ..)), Command::SeekBy(offset, precision, _)) => {
+                Command::SeekBy(before + offset, precision, generation)
+            }
+            (Some(&Command::Step(before, _)), Command::Step(count, _)) => Command::Step(before + count, generation),
+            (Some(Command::Seek(..) | Command::SeekBy(..) | Command::Step(..)), command @ Command::Seek(..)) => command,
+            (_, command) => {
+                self.commands.push(command);
                 return;
             }
-        }
+        };
+        self.commands.pop();
         self.commands.push(command);
     }
 
@@ -359,6 +391,7 @@ where
         let outstanding = self.pending_frames.len() as u64 + self.video.undrained();
         self.stats.flushed += outstanding;
         self.video.flush();
+        self.decoded_run = None;
         self.video_finished = false;
         self.pending_frames.clear();
     }
@@ -451,7 +484,7 @@ where
         if !std::mem::replace(&mut self.video_finished, true) {
             match self.video.finish() {
                 Ok(frames) => {
-                    self.has_decoded |= !frames.is_empty();
+                    self.note_decoded(&frames);
                     return frames;
                 }
                 Err(message) => _ = self.leave_out(message),
@@ -460,10 +493,18 @@ where
         self.drain_video()
     }
 
+    fn note_decoded(&mut self, frames: &[DecodedFrame]) {
+        self.has_decoded |= !frames.is_empty();
+        for DecodedFrame { pts, .. } in frames {
+            let (first, _, count) = self.decoded_run.unwrap_or((*pts, *pts, 0));
+            self.decoded_run = Some((first, *pts, count + 1));
+        }
+    }
+
     fn drain_video(&mut self) -> Vec<DecodedFrame> {
         match self.video.drain() {
             Ok(frames) => {
-                self.has_decoded |= !frames.is_empty();
+                self.note_decoded(&frames);
                 frames
             }
             Err(message) => {
@@ -646,6 +687,17 @@ where
     fn run_commands(&mut self, now: f64) {
         let commands = std::mem::take(&mut self.commands);
         for command in commands {
+            let command = match command {
+                Command::SeekBy(offset, precision, generation) => {
+                    Command::Seek((self.clock.position(now) + offset).max(0.0), precision, generation)
+                }
+                Command::Step(count, generation) => {
+                    let target = self.step_target(count, now);
+                    if matches!(self.machine.state(), State::Error) { return; }
+                    Command::Seek(target, SeekPrecision::Exact, generation)
+                }
+                command => command,
+            };
             match command {
                 Command::Pause(pause) => {
                     let event = if pause { Event::Pause } else { Event::Resume };
@@ -674,15 +726,16 @@ where
                         }
                     }
                 }
+                Command::SeekBy(..) | Command::Step(..) => unreachable!("these have become seeks"),
                 Command::SetSpeed(speed) => {
                     if matches!(
                         *self.machine.state(),
-                        State::Playing | State::Paused { .. } | State::Draining
+                        State::Playing | State::Paused { .. } | State::Draining | State::Ended
                     ) && speed.is_finite() && (0.01..=100.0).contains(&speed) {
                         if speed != self.clock.speed() {
                             self.observe(now);
                             let position = self.clock.position(now);
-                            if self.has_active_audio() {
+                            if self.has_active_audio() && *self.machine.state() != State::Ended {
                                 self.restart_audio(position, now);
                                 if matches!(self.machine.state(), State::Error) { return; }
                             }
@@ -744,6 +797,74 @@ where
                 }
             }
         }
+    }
+
+    /// The time of the picture that is `count` after the one that shows, or before it if that is negative.
+    fn step_target(&mut self, count: i64, now: f64) -> f64 {
+        let position = self.clock.position(now);
+        if count > 0 {
+            return self.later_picture(position, count, now).unwrap_or_else(|| position + self.picture_length());
+        }
+        if count == 0 {
+            return position;
+        }
+        let shown = self.stats.last_presented_pts_ns.filter(|_| self.demux.has_video()).map(|shown| shown as f64 / 1e9);
+        let Some(shown) = shown else {
+            return (position + count as f64 * self.picture_length()).max(0.0);
+        };
+        // The latest picture before the target shows. For more than one step that is about in the middle of it.
+        let back = if count == -1 { 2.0 * SEEK_TIME_ROUNDING } else { (-count as f64 - 0.5) * self.picture_length() };
+        (shown.min(position) - back).max(0.0)
+    }
+
+    fn picture_length(&self) -> f64 {
+        let average = self.decoded_run.filter(|(first, last, _)| last > first).map(|(first, last, count)| (last - first) / (count - 1) as f64);
+        average.or(self.last_picture.map(|(_, length)| length).filter(|length| *length > 0.0)).unwrap_or(STEP_WITHOUT_PICTURE)
+    }
+
+    /// The time of the picture that is `count` after `position`, or of the last one if there are fewer. Reads on until
+    /// it is decoded, and drops those before it.
+    fn later_picture(&mut self, mut position: f64, mut count: i64, now: f64) -> Option<f64> {
+        let mut found = None;
+        for _ in 0..SEEK_PUMP_LIMIT {
+            while let Some(index) = self.pending_frames.iter().position(|frame| frame.pts > position + SEEK_TIME_ROUNDING) {
+                for frame in self.pending_frames.drain(..index) {
+                    self.video.release(frame.id);
+                    self.stats.flushed += 1;
+                }
+                position = self.pending_frames[0].pts;
+                found = Some(position);
+                count -= 1;
+                if count == 0 {
+                    return found;
+                }
+            }
+            if !self.demux.has_video() || self.video_finished {
+                break;
+            }
+            match self.read() {
+                DemuxEvent::Packet(packet) => {
+                    if self.feed(packet, now) {
+                        break;
+                    }
+                }
+                DemuxEvent::Damaged(message) => {
+                    if self.leave_out(message) {
+                        break;
+                    }
+                }
+                DemuxEvent::Eof => {
+                    self.eof_seen = true;
+                    let frames = self.finish_video();
+                    self.pending_frames.extend(frames);
+                }
+                DemuxEvent::Error(message) => {
+                    self.fail(message);
+                    break;
+                }
+            }
+        }
+        found
     }
 
     /// Starts the sound again at `position`, after a change to how it is played.

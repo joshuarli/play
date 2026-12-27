@@ -124,8 +124,8 @@ pub fn local_entry(path: &Path) -> Result<Entry, String> {
 }
 
 const DIRECTORY_MEDIA_EXTENSIONS: &[&str] = &[
-    "mp4", "m4v", "m4a", "m4b", "mov", "mkv", "mka", "webm", "avi", "mp3", "flac", "wav", "ogg",
-    "oga", "opus",
+    "mp4", "m4v", "m4a", "m4b", "m4r", "mov", "qt", "3gp", "3g2", "f4v", "mkv", "mka", "mk3d", "webm", "avi", "mp3",
+    "flac", "wav", "wave", "ogg", "oga", "opus",
 ];
 
 pub fn entries_for_path(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {
@@ -147,7 +147,11 @@ pub fn entries_for_path(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {
     }
 }
 
+/// Leaves out hidden files, as mpv does. macOS keeps one beside each file on some drives.
 fn directory_entries(directory: &Path) -> Result<Vec<Entry>, String> {
+    fn name(file: &Path) -> &[u8] {
+        file.file_name().unwrap_or_default().as_encoded_bytes()
+    }
     let listing = std::fs::read_dir(directory)
         .map_err(|error| format!("cannot read directory {}: {error}", directory.display()))?;
     let mut files = Vec::new();
@@ -161,15 +165,12 @@ fn directory_entries(directory: &Path) -> Result<Vec<Entry>, String> {
             .is_some_and(|extension| {
                 DIRECTORY_MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
             });
-        if media && file.is_file() {
+        if media && !name(&file).starts_with(b".") && file.is_file() {
             files.push(file);
         }
     }
     if files.is_empty() {
         return Err(format!("directory {} has no playable files", directory.display()));
-    }
-    fn name(file: &Path) -> &[u8] {
-        file.file_name().unwrap_or_default().as_encoded_bytes()
     }
     files.sort_by(|one, other| natural_order(name(one), name(other)));
     Ok(files
@@ -471,12 +472,12 @@ mod read_tests {
     #[test]
     fn a_directory_lists_its_media_files_in_order() {
         let scratch = Scratch::new();
-        for name in ["b.MKV", "a.mp3", "notes.txt", "c.opus", "noext"] {
+        for name in ["b.MKV", "a.mp3", "notes.txt", "c.opus", "noext", "._a.mp3", ".mp4", "e.3gp", "f.WAVE"] {
             std::fs::write(scratch.0.join(name), b"").unwrap();
         }
         std::fs::create_dir(scratch.0.join("d.mp4")).unwrap();
         let entries = entries_for_path(scratch.0.to_str().unwrap()).unwrap();
-        assert_eq!(paths(&entries), scratch.paths(&["a.mp3", "b.MKV", "c.opus"]));
+        assert_eq!(paths(&entries), scratch.paths(&["a.mp3", "b.MKV", "c.opus", "e.3gp", "f.WAVE"]));
         let empty = Scratch::new();
         std::fs::write(empty.0.join("notes.txt"), b"").unwrap();
         assert!(entries_for_path(empty.0.to_str().unwrap()).unwrap_err().ends_with("has no playable files"));

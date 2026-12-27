@@ -43,6 +43,8 @@ struct Observer {
 pub struct App {
     pub options: Options,
     pub playlist: Playlist,
+    /// Nothing can play any more, whatever the file.
+    is_broken: bool,
     pub probe: Option<Probe>,
     /// The sound tracks of each `--audio-file`.
     sound_files: Vec<Vec<player_media::StreamInfo>>,
@@ -120,6 +122,7 @@ impl App {
             subs_visible: true,
             options,
             playlist: Playlist::new(),
+            is_broken: false,
             probe: None,
             sound_files: Vec::new(),
             backend: None,
@@ -373,7 +376,10 @@ impl App {
             };
             self.unload();
             match error {
-                LoadError::Player(message) => return Err(message),
+                LoadError::Player(message) => {
+                    self.is_broken = true;
+                    return Err(message);
+                }
                 LoadError::Entry(message) => {
                     self.report_failure(&message);
                     self.unopened += 1;
@@ -591,17 +597,31 @@ impl App {
     }
 
     pub fn seek_relative(&mut self, seconds: f64) {
-        let position = self.status().position;
-        self.seek_to(position + seconds, EngineSeek::Exact);
+        self.seek_by(seconds, EngineSeek::Exact);
+    }
+
+    fn seek_by(&mut self, seconds: f64, precision: EngineSeek) {
+        self.seek(|backend| backend.seek_by(seconds, precision));
+    }
+
+    /// Pauses, and shows the next picture or the one before.
+    fn step(&mut self, is_forward: bool) -> Result<(), String> {
+        self.set_paused(true)?;
+        self.seek(|backend| backend.step(is_forward));
+        Ok(())
     }
 
     fn seek_to(&mut self, seconds: f64, precision: EngineSeek) {
+        self.seek(|backend| backend.seek_to(seconds.max(0.0), precision));
+    }
+
+    fn seek(&mut self, ask: impl FnOnce(&EngineBackend)) {
         if let Some(completed) = self.unreported_seek_completion() {
             self.seek_restarted = completed;
             self.send_event(ipc::event("playback-restart", Vec::new()));
         }
         if let Some(backend) = &self.backend {
-            backend.seek_to(seconds.max(0.0), precision);
+            ask(backend);
         }
         self.eof_reached = false;
         self.leaving_end |= self.end_sent;
@@ -801,14 +821,32 @@ impl App {
         }
     }
 
+    /// Files that are dropped on the window, or opened from the Finder. As in mpv, subtitles alone go to the film that
+    /// plays. Fails if some of the paths have nothing to play, after the others were opened.
     fn open_files(&mut self, paths: Vec<String>, append: bool) -> Result<(), String> {
+        let is_subtitle = |path: &String| Path::new(path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("srt"));
+        if let Some(backend) = &self.backend
+            && !paths.is_empty()
+            && paths.iter().all(is_subtitle)
+        {
+            self.subs_disabled = false;
+            return paths.iter().try_for_each(|path| backend.add_sub(path));
+        }
         let mut entries = Vec::new();
+        let mut failure = Ok(());
         for path in paths {
-            entries.extend(playlist::entries_for_path(&path)?);
+            match playlist::entries_for_path(&path) {
+                Ok(found) => entries.extend(found),
+                Err(message) => failure = Err(message),
+            }
         }
-        if entries.is_empty() {
-            return Ok(());
+        if !entries.is_empty() {
+            self.open_entries(entries, append)?;
         }
+        failure
+    }
+
+    fn open_entries(&mut self, entries: Vec<playlist::Entry>, append: bool) -> Result<(), String> {
         if append && self.playlist.count() > 0 {
             let first = self.playlist.count();
             for entry in entries {
@@ -848,6 +886,42 @@ impl App {
         Ok(())
     }
 
+    /// Fails only if nothing can play any more. What else can't be done is told, and playback goes on.
+    fn host_event(&mut self, event: HostEvent) -> Result<(), String> {
+        let done = match event {
+            HostEvent::Key { pressed: false, .. } => Ok(()),
+            HostEvent::Key { name, .. } if name != "ESCAPE" => self.keypress(&name),
+            HostEvent::Key { .. } if self.fullscreen => self.keypress("f"),
+            HostEvent::Key { .. } => {
+                self.quit = true;
+                Ok(())
+            }
+            HostEvent::PointerMotion { x, y } => self.mouse_move(x, y),
+            HostEvent::PointerButton { pressed } => self.pointer_button(pressed),
+            HostEvent::Wheel { up } => self.wheel(up),
+            HostEvent::PointerLeave => {
+                if let Some(osc) = &mut self.osc {
+                    osc.pointer_leave(Instant::now());
+                }
+                Ok(())
+            }
+            HostEvent::OpenFiles { paths, append } => self.open_files(paths, append),
+        };
+        match done {
+            Err(message) if !self.is_broken => {
+                self.tell(&message);
+                Ok(())
+            }
+            done => done,
+        }
+    }
+
+    /// Says on the terminal and over the picture what couldn't be done.
+    fn tell(&mut self, message: &str) {
+        eprintln!("player: {}", printable(message));
+        self.show_text(message, LEFT_OUT_DURATION);
+    }
+
     fn present_window(&mut self) -> Result<(), String> {
         let events = {
             let Some(window) = self.window.as_mut() else {
@@ -860,33 +934,7 @@ impl App {
             window.drain_input()?
         };
         for event in events {
-            match event {
-                HostEvent::Key { name, pressed } => {
-                    if !pressed {
-                        continue;
-                    }
-                    if name == "ESCAPE" {
-                        if self.fullscreen {
-                            self.keypress("f")?;
-                        } else {
-                            self.quit = true;
-                        }
-                    } else {
-                        self.keypress(&name)?;
-                    }
-                }
-                HostEvent::PointerMotion { x, y } => self.mouse_move(x, y)?,
-                HostEvent::PointerButton { pressed } => self.pointer_button(pressed)?,
-                HostEvent::Wheel { up } => self.wheel(up)?,
-                HostEvent::PointerLeave => {
-                    if let Some(osc) = &mut self.osc {
-                        osc.pointer_leave(Instant::now());
-                    }
-                }
-                HostEvent::OpenFiles { paths, append } => {
-                    self.open_files(paths, append)?;
-                }
-            }
+            self.host_event(event)?;
         }
         self.tick()?;
         let wanted = self.fullscreen;
@@ -1090,9 +1138,6 @@ impl App {
             Some(_) => self.paused,
             None => status.paused,
         };
-        self.volume = status.volume as f64 * 100.0;
-        self.muted = status.muted;
-        self.speed = status.speed;
         self.update_osc(&status);
         let failed = status.failed || status.error.is_some();
         if let Some(damage) = status.damage.as_deref().filter(|_| !failed && !self.damage_reported) {
@@ -1425,13 +1470,11 @@ impl App {
                 Ok(NativeValue::None)
             }
             "frame-step" => {
-                self.set_paused(true)?;
-                self.seek_relative(1.0 / 24.0);
+                self.step(true)?;
                 Ok(NativeValue::None)
             }
             "frame-back-step" => {
-                self.set_paused(true)?;
-                self.seek_relative(-1.0 / 24.0);
+                self.step(false)?;
                 Ok(NativeValue::None)
             }
             "observe_property" => {
@@ -1710,22 +1753,19 @@ impl App {
                 if duration <= 0.0 && matches!(mode, SeekMode::AbsolutePercent | SeekMode::RelativePercent) {
                     return Err("cannot seek to a part of an unknown length".to_owned());
                 }
-                let position = self.status().position;
-                let target = match mode {
-                    SeekMode::Absolute => amount,
-                    SeekMode::AbsolutePercent => duration * amount / 100.0,
-                    SeekMode::RelativePercent => position + duration * amount / 100.0,
-                    SeekMode::Relative => position + amount,
-                };
                 let precision = match precision {
                     SeekPrecision::Keyframes => EngineSeek::Keyframe,
                     SeekPrecision::Default | SeekPrecision::Exact => EngineSeek::Exact,
                 };
-                self.seek_to(target, precision);
+                match mode {
+                    SeekMode::Absolute => self.seek_to(amount, precision),
+                    SeekMode::AbsolutePercent => self.seek_to(duration * amount / 100.0, precision),
+                    SeekMode::Relative => self.seek_by(amount, precision),
+                    SeekMode::RelativePercent => self.seek_by(duration * amount / 100.0, precision),
+                }
             }
             CoreCommand::FrameStep(direction) => {
-                self.set_paused(true)?;
-                self.seek_relative(direction as f64 / 24.0);
+                self.step(direction > 0)?;
             }
             CoreCommand::Volume(adjust) => {
                 let volume = match adjust {
@@ -1797,11 +1837,12 @@ impl App {
 
     fn cycle_sub(&mut self) -> Result<(), String> {
         let status = self.status();
-        let subtitles: Vec<_> = status
-            .tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Subtitle)
-            .collect();
+        let all = || status.tracks.iter().filter(|track| track.kind == TrackKind::Subtitle);
+        // Those that can be shown.
+        let subtitles: Vec<_> = all().filter(|track| track.sub_index.is_some()).collect();
+        if subtitles.is_empty() && all().next().is_some() {
+            return Err("these subtitles can't be shown: only SubRip is supported".to_owned());
+        }
         let current = subtitles.iter().position(|track| track.selected);
         let next = match current {
             Some(index) if index + 1 < subtitles.len() => Some(index + 1),
@@ -1924,8 +1965,8 @@ impl TuiPlayer for App {
             pos: status.position,
             duration,
             playing: !self.paused && !path.as_os_str().is_empty(),
-            volume: status.volume as f64,
-            muted: status.muted,
+            volume: self.volume / 100.0,
+            muted: self.muted,
             failure: self.failure.as_ref().map(|(text, _)| text.clone()),
         }
     }
@@ -2315,6 +2356,78 @@ mod tests {
             assert_eq!(selected(&status, TrackKind::Subtitle), wanted, "{sid:?}, {count} subtitles");
         }
         std::fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn every_press_of_a_key_counts_while_the_player_is_busy() {
+        let mut app = App::new(Options { volume: 40.0, ..film_options() });
+        app.open_files(vec![fixture("chirp.mp4")], false).unwrap();
+        for _ in 0..5 {
+            for key in ["RIGHT", "LEFT", "UP", "]", "m"] {
+                app.keypress(key).unwrap();
+                app.tick().unwrap();
+            }
+        }
+        let check = |app: &App| {
+            assert_eq!((app.volume, (app.speed * 10.0).round(), app.muted), (50.0, 15.0, true));
+        };
+        check(&app);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (app.status().volume - 0.5).abs() > 1e-6 || (app.status().speed - 1.5).abs() > 1e-6 || !app.status().muted {
+            assert!(Instant::now() < deadline, "{:?}", app.status());
+            app.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.tick().unwrap();
+        check(&app);
+    }
+
+    #[test]
+    fn what_a_key_or_a_dropped_file_cannot_do_leaves_the_film_playing() {
+        let folder = std::env::temp_dir().join(format!("dropped-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("empty")).unwrap();
+        let path = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        std::fs::write(path("outside.SRT"), "1\n00:00:00,000 --> 00:00:01,000\noutside\n").unwrap();
+        std::fs::write(path("no-times.srt"), "text\n").unwrap();
+        // The film's own subtitles are of a kind that no reader knows.
+        let film = std::fs::read(fixture("second-tracks.mkv")).unwrap();
+        let mut unknown = film.clone();
+        let codec = b"S_TEXT/UTF8";
+        for at in 0..unknown.len() - codec.len() {
+            if unknown[at..].starts_with(codec) {
+                unknown[at..][..codec.len()].copy_from_slice(b"S_TEXT/ASS\0");
+            }
+        }
+        std::fs::write(path("unknown.mkv"), unknown).unwrap();
+
+        let mut app = App::new(film_options());
+        app.open_files(vec![path("unknown.mkv")], false).unwrap();
+        let subtitle = |app: &App| selected(&settled(app), TrackKind::Subtitle);
+        let drop = |app: &mut App, names: &[&str], append| {
+            app.host_event(HostEvent::OpenFiles { paths: names.iter().map(|name| path(name)).collect(), append }).unwrap();
+        };
+        let key = |app: &mut App| app.host_event(HostEvent::Key { name: "j".to_owned(), pressed: true }).unwrap();
+        key(&mut app);
+        assert!(app.backend.as_mut().unwrap().has_message());
+        assert_eq!(subtitle(&app), None);
+        for names in [&["empty"][..], &["no-times.srt"]] {
+            for append in [false, true] {
+                drop(&mut app, names, append);
+                assert_eq!((app.playlist.count(), app.backend.is_some(), app.unopened), (1, true, 0), "{names:?}");
+            }
+        }
+        // Subtitles alone go to the film, and `j` passes over those that can't be shown.
+        app.select_sub(None).unwrap();
+        drop(&mut app, &["outside.SRT"], false);
+        assert_eq!((app.playlist.count(), subtitle(&app), app.subs_disabled), (1, Some(3), false));
+        key(&mut app);
+        assert_eq!(subtitle(&app), None);
+        key(&mut app);
+        assert_eq!(subtitle(&app), Some(3));
+        // What can be opened is, beside what can't.
+        drop(&mut app, &["empty", "unknown.mkv"], true);
+        assert_eq!((app.playlist.count(), app.backend.is_some()), (2, true));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
