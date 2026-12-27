@@ -21,6 +21,7 @@ use symphonia_core::meta::{Metadata, MetadataLog};
 use crate::common::{FrameHeader, MpegLayer};
 use crate::header::{self, MAX_MPEG_FRAME_SIZE, MPEG_HEADER_LEN};
 
+use std::collections::VecDeque;
 use std::io::{Seek, SeekFrom};
 
 use log::{debug, info, warn};
@@ -52,6 +53,13 @@ pub struct MpaReader<'s> {
     last_header: FrameHeader,
     /// Where the padding ends. No later packet is trimmed.
     trim_end: Option<Timestamp>,
+    first_header: FrameHeader,
+    /// The bitrate is constant, so each position has a time that can be calculated.
+    is_cbr: bool,
+    /// The number of frames is not stated for the whole file.
+    is_estimate: bool,
+    /// Where some of the frames start that were read, in order.
+    places: Vec<Place>,
 }
 
 impl Scoreable for MpaReader<'_> {
@@ -165,37 +173,14 @@ impl FormatReader for MpaReader<'_> {
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
-        let (header, data) = loop {
-            // Read the next MPEG frame.
-            let (header, data) = match read_mpeg_frame_like(&mut self.reader, &self.last_header) {
-                Ok(frame) => frame,
-                Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    // MPEG streams have no well-defined end, so when no more frames can be read,
-                    // consider the stream ended.
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            };
-
-            self.last_header = header;
-
-            // Check if the packet contains a Xing, Info, or VBRI tag.
-            if is_maybe_info_tag(&data, &header) {
-                if try_read_info_tag(&data, &header).is_some() {
-                    // Discard the packet and tag since it was not at the start of the stream.
-                    warn!("found an unexpected xing tag, discarding");
-                    continue;
-                }
+        let (header, data) = match self.read_frame() {
+            Ok(frame) => frame,
+            Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                // MPEG streams have no well-defined end, so when no more frames can be read,
+                // consider the stream ended.
+                return Ok(None);
             }
-            else if is_maybe_vbri_tag(&data, &header)
-                && try_read_vbri_tag(&data, &header).is_some()
-            {
-                // Discard the packet and tag since it was not at the start of the stream.
-                warn!("found an unexpected vbri tag, discarding");
-                continue;
-            }
-
-            break (header, data);
+            Err(err) => return Err(err),
         };
 
         // The timestamp and duration for this packet.
@@ -208,6 +193,8 @@ impl FormatReader for MpaReader<'_> {
             Some(ts) => ts,
             None => return Ok(None),
         };
+        self.last_header = header;
+        self.remember_place();
 
         // Build the packet.
         let packet = PacketBuilder::new()
@@ -240,9 +227,6 @@ impl FormatReader for MpaReader<'_> {
     }
 
     fn seek(&mut self, mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
-        const MAX_REF_FRAMES: usize = 4;
-        const REF_FRAMES_MASK: usize = MAX_REF_FRAMES - 1;
-
         // Get the timestamp of the desired audio frame.
         let required_ts = match to {
             // Frame timestamp given.
@@ -275,7 +259,7 @@ impl FormatReader for MpaReader<'_> {
         if required_ts < min_ts {
             return seek_error(SeekErrorKind::OutOfRange);
         }
-        else if let Some(max_ts) = max_ts {
+        else if let Some(max_ts) = max_ts.filter(|_| !self.is_estimate || self.is_cbr) {
             if required_ts > max_ts {
                 return seek_error(SeekErrorKind::OutOfRange);
             }
@@ -291,19 +275,19 @@ impl FormatReader for MpaReader<'_> {
 
         debug!("seeking to ts={required_ts}");
 
-        self.ts_remainder = 0;
-
         // Step 1
         //
-        // In coarse seek mode, the underlying media source stream will be roughly seeked based on
-        // the required timestamp and the total duration of the media. Coarse seek mode requires a
-        // seekable stream because the total length in bytes of the stream is required.
+        // In coarse seek mode, a stream with a constant bitrate will be roughly seeked based on the
+        // required timestamp and the total duration of the media. This requires a seekable stream
+        // because the total length in bytes of the stream is required.
         //
-        // In accurate seek mode, the underlying media source stream will not be seeked unless the
-        // required timestamp is in the past, in which case the stream is seeked back to the start.
+        // With any other bitrate the position says nothing exact about the time. Then, and in
+        // accurate seek mode, start from the last known place before the required timestamp.
         match mode {
-            SeekMode::Coarse if is_seekable => self.preseek_coarse(required_ts, min_ts, max_ts)?,
-            SeekMode::Accurate => self.preseek_accurate(required_ts, min_ts)?,
+            SeekMode::Coarse if is_seekable && self.is_cbr => {
+                self.preseek_coarse(required_ts, min_ts, max_ts)?
+            }
+            _ if is_seekable => self.preseek_accurate(required_ts, min_ts)?,
             _ => (),
         };
 
@@ -312,14 +296,14 @@ impl FormatReader for MpaReader<'_> {
         // Following the pre-seek operation above, parse MPEG frames (packets) one-by-one from the
         // current position in the stream until the frame containing the desired timestamp is
         // reached. For coarse seeks, this should only parse a few packets. For accurate seeks, the
-        // entire stream could potentially be parsed.
-        let mut frames: [FramePos; MAX_REF_FRAMES] = Default::default();
-        let mut n_parsed = 0;
+        // entire stream could potentially be parsed, but only once.
+        let mut places: VecDeque<Place> = VecDeque::with_capacity(MAX_REF_FRAMES);
 
         loop {
-            // Sync to the next frame.
-            let sync = match header::sync_frame(&mut self.reader) {
-                Ok(sync) => sync,
+            let (ts_remainder, last_header) = (self.ts_remainder, self.last_header);
+
+            let (header, packet) = match self.read_frame() {
+                Ok(frame) => frame,
                 Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
                     // MPEG streams have no well-defined end, so if no more frames can be read then
                     // assume the seek position is out-of-range. This would normally only happen if
@@ -330,80 +314,50 @@ impl FormatReader for MpaReader<'_> {
                 Err(err) => return Err(err),
             };
 
-            // Parse the synced frame header.
-            let header = header::parse_frame_header(sync)?;
-
             // Position of the frame header.
-            let pos = self.reader.pos() - header::MPEG_HEADER_LEN as u64;
+            let pos = self.reader.pos() - packet.len() as u64;
 
-            // Calculate the duration of the frame.
+            if places.len() == MAX_REF_FRAMES {
+                places.pop_front();
+            }
+            places.push_back(Place { pos, ts: self.next_packet_ts, ts_remainder, last_header });
+
             let frame_dur = self.duration_of(&header);
 
-            // Add the frame to the frame ring.
-            frames[n_parsed & REF_FRAMES_MASK] = FramePos { pos, ts: self.next_packet_ts };
-            n_parsed += 1;
+            if let Some(ts) =
+                self.next_packet_ts.checked_add(frame_dur).filter(|ts| *ts <= required_ts)
+            {
+                self.next_packet_ts = ts;
+                self.last_header = header;
+                self.remember_place();
+                continue;
+            }
 
-            let next_packet_ts = match self.next_packet_ts.checked_add(frame_dur) {
-                Some(ts) if ts <= required_ts => ts,
-                // The timestamp of the next MPEG frame exceeds the desired timestamp, or it
-                // exceeds the representable range. Rewind back to the start of the current frame
-                // and end the search.
-                _ => {
-                    // The main_data_begin offset is a negative offset from the frame's header to
-                    // where its main data begins. Therefore, for a decoder to properly decode this
-                    // frame, the reader must provide previous (reference) frames up-to and
-                    // including the frame that contains the first byte this frame's main_data.
-                    let main_data_begin = read_main_data_begin(&mut self.reader, &header)? as u64;
+            // The timestamp of the next MPEG frame exceeds the desired timestamp, or it exceeds the
+            // representable range. End the search.
+            //
+            // The main_data_begin offset is a negative offset from the frame's header to where its
+            // main data begins. Therefore, for a decoder to properly decode this frame, the reader
+            // must provide previous (reference) frames up-to and including the frame that contains
+            // the first byte this frame's main_data. If there is none, start from the oldest one.
+            let mut side_info = BufReader::new(&packet[MPEG_HEADER_LEN..]);
+            let main_data_begin = u64::from(read_main_data_begin(&mut side_info, &header)?);
 
-                    debug!(
-                        "found frame with ts={} @ pos={} with main_data_begin={}",
-                        self.next_packet_ts, pos, main_data_begin
-                    );
+            let place = places
+                .iter()
+                .rev()
+                .find(|place| pos - place.pos >= main_data_begin)
+                .or(places.front())
+                .copied()
+                .expect("the last frame has a place");
 
-                    // The number of reference frames is 0 if main_data_begin is also 0. Otherwise,
-                    // attempt to find the first (oldest) reference frame, then select 1 frame
-                    // before that one to actually seek to.
-                    let mut n_ref_frames = 0;
-                    let mut ref_frame = &frames[(n_parsed - 1) & REF_FRAMES_MASK];
+            debug!(
+                "found frame with ts={} @ pos={} with main_data_begin={}, will seek to ts={} @ pos={}",
+                self.next_packet_ts, pos, main_data_begin, place.ts, place.pos,
+            );
 
-                    if main_data_begin > 0 {
-                        // The maximum number of reference frames is limited to the number of frames
-                        // read and the number of previous frames recorded.
-                        let max_ref_frames = std::cmp::min(n_parsed, frames.len());
-
-                        while n_ref_frames < max_ref_frames {
-                            ref_frame = &frames[(n_parsed - n_ref_frames - 1) & REF_FRAMES_MASK];
-
-                            if pos - ref_frame.pos >= main_data_begin {
-                                break;
-                            }
-
-                            n_ref_frames += 1;
-                        }
-
-                        debug!(
-                            "will seek -{} frame(s) to ts={} @ pos={} (-{} bytes)",
-                            n_ref_frames,
-                            ref_frame.ts,
-                            ref_frame.pos,
-                            pos - ref_frame.pos
-                        );
-                    }
-
-                    // Do the actual seek to the reference frame.
-                    self.reader.seek_buffered(ref_frame.pos);
-
-                    self.next_packet_ts = ref_frame.ts;
-                    self.last_header = header;
-                    break;
-                }
-            };
-
-            // Otherwise, ignore the frame body.
-            self.reader.ignore_bytes(header.frame_size as u64)?;
-
-            // Increment the timestamp for the next packet.
-            self.next_packet_ts = next_packet_ts;
+            self.go_to(&place)?;
+            break;
         }
 
         debug!(
@@ -445,6 +399,8 @@ impl<'s> MpaReader<'s> {
 
         // The encoder version string from a validated LAME tag, surfaced as metadata below.
         let mut xing_encoder = None;
+        let mut is_cbr = false;
+        let mut is_estimate = false;
 
         // Check if there is a Xing/Info tag contained in the first frame.
         if let Some(info_tag) = try_read_info_tag(&packet, &header) {
@@ -485,8 +441,10 @@ impl<'s> MpaReader<'s> {
                     // The tag is only about the first part of a joined file.
                     let total = u128::from(num_frames) * u128::from(part_len + rest);
                     track.with_num_frames((total / u128::from(part_len.max(1))) as u64);
+                    is_estimate = true;
                 }
                 else {
+                    is_cbr = info_tag.is_cbr;
                     let delay = track.delay.unwrap_or(0);
                     trim_end = Timestamp::from(-i64::from(delay)).checked_add(num_frames.into());
                 }
@@ -505,13 +463,12 @@ impl<'s> MpaReader<'s> {
             // that it may be decoded.
             mss.seek_buffered_rev(MPEG_HEADER_LEN + header.frame_size);
 
-            // Likely not a VBR file, so estimate the duration if seekable.
+            // Without a tag the bitrate is likely constant, but not for sure.
+            is_estimate = true;
             if mss.is_seekable() {
-                info!("estimating duration from bitrate, may be inaccurate for vbr files");
-
-                if let Some(n_mpeg_frames) = estimate_num_mpeg_frames(&mut mss) {
-                    track.with_num_frames(n_mpeg_frames * u64::from(header.num_frames()));
-                }
+                let num_mpeg_frames;
+                (num_mpeg_frames, is_cbr) = estimate_num_mpeg_frames(&mut mss, &header)?;
+                track.with_num_frames(num_mpeg_frames * u64::from(header.num_frames()));
             }
         }
 
@@ -573,6 +530,10 @@ impl<'s> MpaReader<'s> {
             ts_remainder: 0,
             last_header: header,
             trim_end,
+            first_header: header,
+            is_cbr,
+            is_estimate,
+            places: Vec::new(),
         })
     }
 
@@ -653,36 +614,117 @@ impl<'s> MpaReader<'s> {
         self.ts_remainder = 0;
 
         // Compute the timestamp of the next packet. First align the estimated duration from the
-        // start of the audio to a packet boundary. Then add to the lower-bound timestamp. In
+        // start of the audio to the nearest packet boundary. Then add to the lower-bound timestamp. In
         // theory, this should never exceed the upper-bound timestamp.
         //
         self.next_packet_ts = min_ts
             .checked_add(
-                dur_to_pkt.align_down(pkt_dur).expect("packet duration is always non-zero"),
+                dur_to_pkt
+                    .saturating_add(Duration::from(pkt_dur.get() / 2))
+                    .align_down(pkt_dur)
+                    .expect("packet duration is always non-zero"),
             )
             .unwrap_or(max_ts);
 
         Ok(())
     }
 
-    /// Seeks the media source stream back to the start of the first packet if the required
-    /// timestamp is in the past.
+    /// Goes to the last known place that is some frames before the required timestamp, so that the
+    /// frames that its data refers to are read again. Where the stream is now counts too.
     fn preseek_accurate(&mut self, required_ts: Timestamp, min_ts: Timestamp) -> Result<()> {
-        if required_ts < self.next_packet_ts {
-            let seeked_pos = self.reader.seek(SeekFrom::Start(self.first_packet_pos))?;
+        let latest_ts = required_ts.checked_sub(Duration::from(PREROLL)).unwrap_or(min_ts);
 
-            // Since the elementary stream has no timestamp information, the position seeked
-            // to must be exactly as requested.
-            if seeked_pos != self.first_packet_pos {
-                return seek_error(SeekErrorKind::Unseekable);
-            }
+        let num_before = self.places.partition_point(|place| place.ts <= latest_ts);
+        let known = num_before.checked_sub(1).map(|index| self.places[index]);
 
-            // Successfuly seeked to the start of the stream, reset the next packet timestamp.
-            self.next_packet_ts = min_ts;
+        if self.next_packet_ts <= latest_ts
+            && known.is_none_or(|place| place.ts <= self.next_packet_ts)
+        {
+            return Ok(());
         }
 
+        let start = Place {
+            pos: self.first_packet_pos,
+            ts: min_ts,
+            ts_remainder: 0,
+            last_header: self.first_header,
+        };
+        self.go_to(&known.unwrap_or(start))
+    }
+
+    fn go_to(&mut self, place: &Place) -> Result<()> {
+        // Since the elementary stream has no timestamp information, the position seeked to must be
+        // exactly as requested.
+        if self.reader.seek_buffered(place.pos) != place.pos
+            && self.reader.seek(SeekFrom::Start(place.pos))? != place.pos
+        {
+            return seek_error(SeekErrorKind::Unseekable);
+        }
+
+        self.next_packet_ts = place.ts;
+        self.ts_remainder = place.ts_remainder;
+        self.last_header = place.last_header;
         Ok(())
     }
+
+    /// Remembers where the next frame starts, if the last known place is far enough back. With a
+    /// constant bitrate no places are needed.
+    fn remember_place(&mut self) {
+        let last_ts = self.places.last().map_or(Timestamp::ZERO, |place| place.ts);
+
+        if !self.is_cbr
+            && self.next_packet_ts > last_ts.saturating_add(Duration::from(PLACE_DISTANCE))
+        {
+            self.places.push(Place {
+                pos: self.reader.pos(),
+                ts: self.next_packet_ts,
+                ts_remainder: self.ts_remainder,
+                last_header: self.last_header,
+            });
+        }
+    }
+
+    /// Reads the next MPEG frame that isn't a tag.
+    fn read_frame(&mut self) -> Result<(FrameHeader, Vec<u8>)> {
+        loop {
+            let (header, data) = read_mpeg_frame_like(&mut self.reader, &self.last_header)?;
+
+            // Check if the packet contains a Xing, Info, or VBRI tag.
+            if is_maybe_info_tag(&data, &header) && try_read_info_tag(&data, &header).is_some() {
+                // Discard the packet and tag since it was not at the start of the stream.
+                warn!("found an unexpected xing tag, discarding");
+            }
+            else if is_maybe_vbri_tag(&data, &header)
+                && try_read_vbri_tag(&data, &header).is_some()
+            {
+                // Discard the packet and tag since it was not at the start of the stream.
+                warn!("found an unexpected vbri tag, discarding");
+            }
+            else {
+                break Ok((header, data));
+            }
+
+            self.last_header = header;
+        }
+    }
+}
+
+/// How many frames up to the required one a seek can start from.
+const MAX_REF_FRAMES: usize = 4;
+
+/// How long before the required timestamp a seek starts to read frames, if it can.
+const PREROLL: u64 = 10 * 1152;
+
+/// How far the known places are from each other: 13 s at 44.1 kHz.
+const PLACE_DISTANCE: u64 = 512 * 1152;
+
+/// A place that reading can go on from.
+#[derive(Copy, Clone)]
+struct Place {
+    pos: u64,
+    ts: Timestamp,
+    ts_remainder: u64,
+    last_header: FrameHeader,
 }
 
 /// Reads a MPEG frame and returns the header and buffer.
@@ -793,12 +835,6 @@ fn is_similar(header: &FrameHeader, candidate: &FrameHeader) -> bool {
         && header.n_channels() == candidate.n_channels()
 }
 
-#[derive(Default)]
-struct FramePos {
-    ts: Timestamp,
-    pos: u64,
-}
-
 /// Reads the main_data_begin field from the side information of a MPEG audio frame.
 fn read_main_data_begin<B: ReadBytes>(reader: &mut B, header: &FrameHeader) -> Result<u16> {
     // After the head the optional CRC is present.
@@ -818,57 +854,66 @@ fn read_main_data_begin<B: ReadBytes>(reader: &mut B, header: &FrameHeader) -> R
     Ok(main_data_begin)
 }
 
-/// Estimates the total number of MPEG frames in the media source stream.
-fn estimate_num_mpeg_frames(reader: &mut MediaSourceStream<'_>) -> Option<u64> {
-    const MAX_FRAMES: u32 = 16;
-    const MAX_LEN: usize = 16 * 1024;
-
-    // Macro to convert a Result to Option, and break a loop on exit.
-    macro_rules! break_on_err {
-        ($expr:expr) => {
-            match $expr {
-                Ok(a) => a,
-                _ => break None,
-            }
-        };
-    }
+/// Estimates the total number of MPEG frames in the media source stream, from frames at the start and
+/// in some other places. Also returns `true` if they all have the same bitrate. Then those few places
+/// are enough, and the number is exact.
+fn estimate_num_mpeg_frames(
+    reader: &mut MediaSourceStream<'_>,
+    first: &FrameHeader,
+) -> Result<(u64, bool)> {
+    const NUM_PLACES_CBR: u64 = 4;
+    const NUM_PLACES_VBR: u64 = 64;
+    const NUM_FRAMES: usize = 16;
 
     let start_pos = reader.pos();
+    let total_len = reader.byte_len().map_or(0, |len| len.saturating_sub(start_pos));
 
-    let mut total_frame_len = 0;
-    let mut total_frames = 0;
+    // Each place stands for the part of the stream around it.
+    let mut estimate = |num_places: u64| -> Result<(f64, bool)> {
+        let part_len = total_len / num_places;
+        let mut num_mpeg_frames = 0.0;
+        let mut is_cbr = true;
 
-    let total_len = match reader.byte_len() {
-        Some(len) => len - start_pos,
-        _ => return None,
-    };
+        for index in 0..num_places {
+            // The first one is at the very start, because all of a short stream may be there.
+            let middle = if index == 0 { 0 } else { part_len / 2 };
+            reader.seek(SeekFrom::Start(start_pos + index * part_len + middle))?;
 
-    let num_mpeg_frames = loop {
-        // Read the frame header.
-        let header_val = break_on_err!(reader.read_be_u32());
+            let mut len = 0;
+            let mut num_read = 0;
 
-        // Parse the frame header.
-        let header = break_on_err!(header::parse_frame_header(header_val));
+            while num_read < NUM_FRAMES {
+                let frame =
+                    if num_read == 0 { read_mpeg_frame_strict(reader) } else { read_mpeg_frame(reader) };
+                let Ok((header, packet)) = frame else { break };
 
-        // Tabulate the size.
-        total_frame_len += MPEG_HEADER_LEN + header.frame_size;
-        total_frames += 1;
+                len += packet.len();
+                num_read += 1;
+                is_cbr &= header.bitrate == first.bitrate && is_similar(first, &header);
+            }
 
-        // Ignore the frame body.
-        break_on_err!(reader.ignore_bytes(header.frame_size as u64));
-
-        // Read up-to 16 frames, or 16kB, then calculate the average MPEG frame length, and from
-        // that, the total number of MPEG frames.
-        if total_frames > MAX_FRAMES || total_frame_len > MAX_LEN {
-            let avg_mpeg_frame_len = total_frame_len as f64 / total_frames as f64;
-            break Some((total_len as f64 / avg_mpeg_frame_len) as u64);
+            if num_read > 0 {
+                num_mpeg_frames += part_len as f64 * num_read as f64 / len as f64;
+            }
         }
+
+        Ok((num_mpeg_frames, is_cbr))
     };
 
-    // Rewind back to the first frame seen upon entering this function.
-    reader.seek_buffered_rev((reader.pos() - start_pos) as usize);
+    let (mut num_mpeg_frames, is_cbr) = estimate(NUM_PLACES_CBR)?;
 
-    num_mpeg_frames
+    if is_cbr {
+        // Frames differ in length by a byte so that the bitrate is right on average.
+        let secs = total_len as f64 * 8.0 / f64::from(first.bitrate);
+        num_mpeg_frames = secs * f64::from(first.sample_rate) / f64::from(first.num_frames());
+    }
+    else {
+        info!("the bitrate isn't constant, estimating the duration");
+        (num_mpeg_frames, _) = estimate(NUM_PLACES_VBR)?;
+    }
+
+    reader.seek(SeekFrom::Start(start_pos))?;
+    Ok((num_mpeg_frames.round() as u64, is_cbr))
 }
 
 const XING_TAG_ID: [u8; 4] = *b"Xing";

@@ -2592,6 +2592,47 @@ mod tests {
         });
     }
 
+    /// Quiet parts take fewer bytes, so a place in the file says little about its time.
+    #[test]
+    fn an_mp3_with_a_changing_bitrate_seeks_to_the_right_frame() {
+        const FRAME_SECONDS: f64 = 1152.0 / 44_100.0;
+        // 32, 320 and 128 kbit/s, and each frame has its number after the header and side information.
+        let frame = |number: u32| {
+            let (bitrate, size) = match number {
+                0..1000 => (0x10, 104),
+                1000..4000 => (0xe0, 1044),
+                _ => (0x90, 417),
+            };
+            let mut frame = vec![0; size];
+            frame[..4].copy_from_slice(&[0xff, 0xfb, bitrate, 0]);
+            frame[40..44].copy_from_slice(&number.to_be_bytes());
+            frame
+        };
+        let plain = Vec::from_iter((0..5000).flat_map(frame));
+        let mut tag = vec![0; 417];
+        tag[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        tag[36..48].copy_from_slice(b"Xing\0\0\0\x03\0\0\x13\x88");
+        let size = u32::try_from(plain.len() + tag.len()).unwrap();
+        tag[48..52].copy_from_slice(&size.to_be_bytes());
+
+        for (name, bytes) in [("plain", plain.clone()), ("tagged", [tag, plain].concat())] {
+            let path = std::env::temp_dir().join(format!("{name}-bitrates-{}.mp3", std::process::id()));
+            std::fs::write(&path, bytes).expect("writes");
+            let mut session = MediaSession::open(path.to_str().expect("a UTF-8 path")).expect("opens");
+            let length = session.duration_seconds().expect("a length");
+            assert!((length / (5000.0 * FRAME_SECONDS) - 1.0).abs() < 0.05, "{name} says {length}");
+
+            for number in [4990u32, 10, 2500, 999, 4500, 0, 1001] {
+                session.seek_seconds((f64::from(number) + 0.5) * FRAME_SECONDS).expect("seeks");
+                let packet = session.read_packet().expect("a packet");
+                let time = packet.pts_seconds.expect("a time");
+                assert_eq!(packet.data[40..44], number.to_be_bytes(), "{name}: another frame for {number}");
+                assert!((time / FRAME_SECONDS - f64::from(number)).abs() < 0.01, "{name}: {number} is at {time}");
+            }
+            std::fs::remove_file(&path).expect("cleans up");
+        }
+    }
+
     /// Only the sample entry counts the channels of MP3 sound.
     #[test]
     fn mp3_sound_in_an_mp4_has_its_channels() {
