@@ -28,6 +28,8 @@ mod tests {
         keyframe_interval: Option<f64>,
         /// Which seeks fail, over and over. None if it is empty.
         failing_seeks: Vec<bool>,
+        /// If given, the file states this length, and a seek beyond it fails.
+        length: Option<f64>,
         seeks: usize,
         failed_seeks: usize,
     }
@@ -52,6 +54,11 @@ mod tests {
 
         fn with_failing_seeks(mut self, failing: &[bool]) -> Self {
             self.failing_seeks = failing.to_vec();
+            self
+        }
+
+        fn with_length(mut self, length: f64) -> Self {
+            self.length = Some(length);
             self
         }
 
@@ -135,6 +142,7 @@ mod tests {
                 damaged_reads: 0..0,
                 keyframe_interval: None,
                 failing_seeks: Vec::new(),
+                length: None,
                 seeks: 0,
                 failed_seeks: 0,
             }
@@ -174,6 +182,10 @@ mod tests {
                 self.failed_seeks += 1;
                 return Err("no way to seek".to_string());
             }
+            if self.length.is_some_and(|length| seconds > length) {
+                self.failed_seeks += 1;
+                return Err("beyond the end".to_string());
+            }
             let seconds = match self.keyframe_interval {
                 Some(interval) => self.keyframe_at(interval, seconds),
                 None => seconds,
@@ -184,6 +196,10 @@ mod tests {
                 .position(|packet| packet.pts.unwrap_or(f64::NEG_INFINITY) >= seconds)
                 .unwrap_or(self.script.len());
             Ok(())
+        }
+
+        fn duration(&self) -> f64 {
+            self.length.unwrap_or(0.0)
         }
 
         fn select_audio(&mut self, stream: usize) {
@@ -1794,6 +1810,26 @@ mod tests {
         h.sim.send(to(3.0, 1));
         h.step_checked(DT);
         assert!((h.sim.clock_position(h.now) - 3.0).abs() < 1e-6, "{}", h.sim.clock_position(h.now));
+    }
+
+    /// Some readers refuse a time beyond the end. Reading everything up to there would take long in a long file.
+    #[test]
+    fn a_seek_beyond_the_end_of_a_long_file_does_not_read_all_of_it() {
+        for fps in [0.0, 25.0] {
+            for paused in [true, false] {
+                let mut h = Harness::new(FakeDemux::av(2000.0, fps, 0.04).with_keyframes(1.0).with_length(2000.0), true);
+                h.run(1, DT, &[]);
+                h.sim.send(Command::Pause(paused));
+                h.step_checked(DT);
+                let before = h.sim.demux().reads;
+                h.sim.send(Command::Seek(5000.0, SeekPrecision::Exact, 1));
+                h.step_checked(DT);
+                assert_eq!(h.stats().seek_completed_generation, 1);
+                assert!((h.sim.clock_position(h.now) - 2000.0).abs() < 0.05, "{}", h.sim.clock_position(h.now));
+                let reads = h.sim.demux().reads - before;
+                assert!(reads < 200, "{reads} packets read");
+            }
+        }
     }
 
     /// Presses that come while the player is busy with a slow seek are one piece of work, so that it ends soon after the
