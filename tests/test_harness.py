@@ -185,5 +185,15 @@ class ExitCodeTest(unittest.TestCase):
             harness.GATES.update(saved)
 
 
+class FixtureGeneratorTest(unittest.TestCase):
+    def test_a_generator_that_hangs_names_the_command(self):
+        hangs = ("sh", "-c", "echo made one; echo a warning >&2; sleep 57.25; echo late")
+        with self.assertRaises(subprocess.TimeoutExpired) as raised:
+            harness.run_fixture_generator(1, hangs)
+        self.assertIn("made one", raised.exception.output)
+        self.assertIn("a warning", raised.exception.output)
+        self.assertIn("running: sleep 57.25", raised.exception.output)
+
+
 if __name__ == "__main__":
     unittest.main()
