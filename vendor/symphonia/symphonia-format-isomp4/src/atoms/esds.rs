@@ -80,6 +80,10 @@ impl EsdsAtom {
             // Try to read the audio specific configuration and populate the audio sample entry.
             if let Ok(asc) = AudioSpecificConfig::read(&ds_config.extra_data) {
                 entry.profile = get_audio_codec_profile(&asc);
+                // The field of the sample entry has no room for a rate above 65535 Hz.
+                if entry.sample_rate == 0.0 || asc.sample_rate > u32::from(u16::MAX) {
+                    entry.sample_rate = f64::from(asc.sample_rate);
+                }
                 // Implicit HE-AAC signals a mono core configuration while the
                 // container declares the full channel count; the container wins.
                 let asc_count = asc.channels.as_ref().map_or(0, |channels| channels.count());

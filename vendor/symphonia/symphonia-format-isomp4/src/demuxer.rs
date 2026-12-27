@@ -122,6 +122,13 @@ impl TrackState {
                     video.with_rotation(degrees);
                 }
             }
+            // The field of the sample entry has no room for a rate above 65535 Hz. PCM has no other
+            // settings, and its media time is counted in frames.
+            if let CodecParameters::Audio(audio) = &mut codec_params
+                && audio.sample_rate == Some(0)
+            {
+                audio.sample_rate = Some(timespan.timescale.get());
+            }
             track.with_codec_params(codec_params);
         }
 

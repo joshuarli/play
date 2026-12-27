@@ -278,6 +278,38 @@ mod tests {
     }
 
     #[test]
+    fn raw_samples_are_read_as_the_file_says() {
+        // Each has 440 Hz at half of full scale.
+        for (file, rate) in [
+            ("sound-s24be.mov", 8000),
+            ("sound-s24le.mov", 8000),
+            ("sound-s32be.mov", 8000),
+            ("sound-f32be.mov", 8000),
+            ("sound-s8.mov", 8000),
+            ("sound-u8.mkv", 8000),
+            ("sound-4-channels.mov", 8000),
+            ("sound-iso-s16be.mp4", 96000),
+            ("sound-iso-f32le.mp4", 8000),
+            ("sound-96k.mp4", 96000),
+        ] {
+            let path = format!("{}/../player-media/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
+            let session = MediaSession::open(&path).unwrap_or_else(|err| panic!("{file}: {err}"));
+            assert_eq!(session.streams()[0].sample_rate, rate, "{file}");
+            let mut pipeline = open(&path, rate as u32);
+            let channels = pipeline.target_layout().channels();
+            let pcm = pipeline.drain_all().expect("drains");
+            // An AAC file starts with the encoder's delay, and isn't exact.
+            let (skipped, limit) = if file == "sound-96k.mp4" { (1024, 0.06) } else { (0, 0.01) };
+            let sound: Vec<f32> = pcm.iter().step_by(channels).skip(skipped).copied().collect();
+            assert!(sound.len() >= rate as usize / 50, "{file}: {} samples", sound.len());
+            let furthest = (sound.iter().take(rate as usize / 50).enumerate())
+                .map(|(at, sample)| (sample - 0.5 * (std::f32::consts::TAU * 440.0 * at as f32 / rate as f32).sin()).abs())
+                .fold(0.0, f32::max);
+            assert!(furthest < limit || channels == 2 && rms(&sound) > 0.2, "{file}: up to {furthest} off");
+        }
+    }
+
+    #[test]
     fn wrong_lengths_in_a_file_do_not_hide_its_sound() {
         let play = |name: &str, ext: &str, bytes: &[u8]| {
             let path = std::env::temp_dir().join(format!("wrong-length-{}.{ext}", std::process::id()));

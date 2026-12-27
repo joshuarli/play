@@ -6,25 +6,30 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use crate::atoms::stsd::AudioSampleEntry;
-use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, EsdsAtom, ReadAtom, Result};
+use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, EndaAtom, EsdsAtom, ReadAtom, Result};
 
 #[allow(dead_code)]
 #[derive(Debug)]
 pub struct WaveAtom {
     pub esds: Option<EsdsAtom>,
+    /// Whether PCM samples are little-endian.
+    pub is_little_endian: bool,
 }
 
 impl Atom for WaveAtom {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         let mut esds = None;
+        let mut is_little_endian = false;
 
         while let Some(header) = it.next_header()? {
-            if header.atom_type == AtomType::Esds {
-                esds = Some(it.read_atom::<EsdsAtom>()?);
+            match header.atom_type {
+                AtomType::Esds => esds = Some(it.read_atom::<EsdsAtom>()?),
+                AtomType::PcmByteOrder => is_little_endian = it.read_atom::<EndaAtom>()?.is_little,
+                _ => (),
             }
         }
 
-        Ok(WaveAtom { esds })
+        Ok(WaveAtom { esds, is_little_endian })
     }
 }
 
