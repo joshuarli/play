@@ -796,6 +796,9 @@ struct Mpeg4State {
     pts_queue: Vec<i64>,
     /// How many more pictures than packets there were. Each has a stand-in in a later packet.
     ahead: usize,
+    /// The last sizes that the film stated, newest first. The decoder still holds pictures of the old size when it states a
+    /// new one, and its pictures only have the size of all their blocks.
+    sizes: Vec<(usize, usize)>,
 }
 
 /// The longest packet of MPEG-4 that is taken for a stand-in, as in FFmpeg.
@@ -1219,7 +1222,7 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                decoder: Decoder::Mpeg4(Box::new(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone(), pts_queue: Vec::new(), ahead: 0 })),
+                decoder: Decoder::Mpeg4(Box::new(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone(), pts_queue: Vec::new(), ahead: 0, sizes: Vec::new() })),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 hdr: StreamHdr::of(info),
@@ -1568,7 +1571,13 @@ impl VideoSession {
         let Decoder::Mpeg4(state) = &mut self.decoder else {
             return Err("mpeg4 session missing decoder".to_string());
         };
-        let size = state.decoder.vol().map(|vol| (usize::from(vol.width), usize::from(vol.height)));
+        if let Some(vol) = state.decoder.vol() {
+            let size = (usize::from(vol.width), usize::from(vol.height));
+            if state.sizes.first() != Some(&size) {
+                state.sizes.insert(0, size);
+                state.sizes.truncate(4);
+            }
+        }
         for decoded in frames {
             if decoded.bits_per_pixel() != 8 {
                 return Err(format!("unsupported MPEG-4 bit depth {}", decoded.bits_per_pixel()));
@@ -1576,9 +1585,10 @@ impl VideoSession {
             let pts_ticks = (!state.pts_queue.is_empty()).then(|| state.pts_queue.remove(0));
             // Pictures are made of blocks of 16x16. What goes beyond the size isn't part of the film.
             let (full_width, full_height) = (decoded.width(), decoded.height());
-            let (width, height) = size
-                .filter(|(width, height)| (width.next_multiple_of(16), height.next_multiple_of(16)) == (full_width, full_height))
-                .unwrap_or((full_width, full_height));
+            let is_whole = |&&(width, height): &&(usize, usize)| {
+                (width.next_multiple_of(16), height.next_multiple_of(16)) == (full_width, full_height)
+            };
+            let (width, height) = state.sizes.iter().find(is_whole).copied().unwrap_or((full_width, full_height));
             let cut = |samples: &[u8], stride: usize, width: usize, height: usize| {
                 if width == stride {
                     return samples[..stride * height].to_vec();
@@ -1849,7 +1859,9 @@ impl VideoSession {
         }.in_shown_format())
     }
 
-    fn vp9_frame(
+    /// A picture of the H.264 or the VP9 decoder. `params` says what this picture is like, also after a change.
+    fn described_frame(
+        codec: &str,
         frame: oxideav_h264::oxideav_core::VideoFrame,
         params: &Option<oxideav_h264::oxideav_core::CodecParameters>,
         colorspace: c_int,
@@ -1857,7 +1869,7 @@ impl VideoSession {
         geometry: VideoGeometry,
     ) -> Result<VideoFrame, String> {
         use oxideav_h264::oxideav_core::PixelFormat;
-        let params = params.as_ref().ok_or("vp9 frame without output params")?;
+        let params = params.as_ref().ok_or_else(|| format!("{codec} frame without output params"))?;
         let width = i32::try_from(params.width.unwrap_or(0)).unwrap_or(0);
         let height = i32::try_from(params.height.unwrap_or(0)).unwrap_or(0);
         let format = match params.pixel_format {
@@ -1868,75 +1880,24 @@ impl VideoSession {
             Some(PixelFormat::Yuv422P10Le) => AV_PIX_FMT_YUV422P10LE,
             Some(PixelFormat::Yuv444P10Le) => AV_PIX_FMT_YUV444P10LE,
             Some(PixelFormat::Gray8) => AV_PIX_FMT_GRAY8,
-            other => return Err(format!("unsupported VP9 pixel format {other:?}")),
+            Some(other) => return Err(format!("unsupported {codec} pixel format {other:?}")),
+            None => return Err(format!("unsupported {codec} pixel format")),
         };
         let plane_count = frame.image_plane_count();
         let mut packed = [Vec::new(), Vec::new(), Vec::new()];
-        for (index, plane) in frame.planes.into_iter().take(plane_count).enumerate() {
-            let Some(slot) = packed.get_mut(index) else { break };
+        for (index, (slot, plane)) in packed.iter_mut().zip(frame.planes.into_iter().take(plane_count)).enumerate() {
             let (row_bytes, rows) = owned_plane_dims(format, width, height, index)
-                .ok_or("unsupported VP9 plane shape")?;
-            if plane.stride == row_bytes {
-                let mut data = plane.data;
-                data.truncate(row_bytes.saturating_mul(rows).min(data.len()));
-                *slot = data;
-            } else {
-                for row in 0..rows {
-                    let start = row * plane.stride;
-                    slot.extend_from_slice(&plane.data[start..start + row_bytes]);
-                }
+                .ok_or_else(|| format!("unsupported {codec} plane shape"))?;
+            let least = plane.stride.saturating_mul(rows.saturating_sub(1)).saturating_add(row_bytes);
+            if plane.stride < row_bytes || plane.data.len() < least {
+                return Err(format!("{codec} plane of {} bytes is too small for {width}x{height}", plane.data.len()));
             }
-        }
-        Ok(VideoFrame {
-            frame: ptr::null_mut(),
-            rav1d: None,
-            owned_planes: Some(OwnedPlanes {
-                y: std::mem::take(&mut packed[0]),
-                u: std::mem::take(&mut packed[1]),
-                v: std::mem::take(&mut packed[2]),
-            }),
-            vt_buffer: ptr::null_mut(),
-            owned_width: width,
-            owned_height: height,
-            owned_format: format,
-            owned_pts: frame.pts.unwrap_or(AV_NOPTS_VALUE),
-            owned_colorspace: colorspace,
-            owned_color_range: color_range,
-            hdr: HdrColor::default(),
-            geometry,
-        }.in_shown_format())
-    }
-
-    fn h264_frame(decoder: &oxideav_h264::h264_decoder::H264CodecDecoder, frame: oxideav_h264::oxideav_core::VideoFrame, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
-        let sps = decoder.active_sps().ok_or("h264 frame without active SPS")?;
-        let (width, height) = sps.cropped_dimensions();
-        let bit_depth = sps.bit_depth_luma_minus8 + 8;
-        let format = match (sps.chroma_format_idc, bit_depth) {
-            (1, 8) => AV_PIX_FMT_YUV420P,
-            (1, 10) => AV_PIX_FMT_YUV420P10LE,
-            (2, 8) => AV_PIX_FMT_YUV422P,
-            (2, 10) => AV_PIX_FMT_YUV422P10LE,
-            (3, 8) => AV_PIX_FMT_YUV444P,
-            (3, 10) => AV_PIX_FMT_YUV444P10LE,
-            (0, 8) => AV_PIX_FMT_GRAY8,
-            (chroma, bits) => return Err(format!("unsupported H.264 pixel format chroma {chroma} bits {bits}")),
-        };
-        let width = i32::try_from(width).unwrap_or(0);
-        let height = i32::try_from(height).unwrap_or(0);
-        let plane_count = frame.image_plane_count();
-        let mut packed = [Vec::new(), Vec::new(), Vec::new()];
-        for (index, plane) in frame.planes.into_iter().take(plane_count).enumerate() {
-            let Some(slot) = packed.get_mut(index) else { break };
-            let (row_bytes, rows) = owned_plane_dims(format, width, height, index)
-                .ok_or("unsupported H.264 plane shape")?;
             if plane.stride == row_bytes {
-                let mut data = plane.data;
-                data.truncate(row_bytes.saturating_mul(rows).min(data.len()));
-                *slot = data;
+                *slot = plane.data;
+                slot.truncate(row_bytes * rows);
             } else {
-                for row in 0..rows {
-                    let start = row * plane.stride;
-                    slot.extend_from_slice(&plane.data[start..start + row_bytes]);
+                for row in plane.data.chunks(plane.stride).take(rows) {
+                    slot.extend_from_slice(&row[..row_bytes]);
                 }
             }
         }
@@ -2071,9 +2032,10 @@ impl VideoSession {
             use oxideav_h264::oxideav_core::{Decoder as _, Frame};
             loop {
                 return match state.decoder.receive_frame() {
-                    Ok(Frame::Video(frame)) => Ok(Some(Self::h264_frame(
-                        &state.decoder,
+                    Ok(Frame::Video(frame)) => Ok(Some(Self::described_frame(
+                        "H.264",
                         frame,
+                        &state.decoder.output_params(),
                         self.native_colorspace,
                         self.native_color_range,
                         self.geometry,
@@ -2090,7 +2052,8 @@ impl VideoSession {
                 return match state.decoder.receive_frame() {
                     Ok(Frame::Video(frame)) => {
                         let params = state.decoder.output_params();
-                        Ok(Some(Self::vp9_frame(
+                        Ok(Some(Self::described_frame(
+                            "VP9",
                             frame,
                             &params,
                             self.native_colorspace,
@@ -2268,6 +2231,7 @@ impl VideoSession {
                         state.ready.clear();
                         state.pts_queue.clear();
                         state.ahead = 0;
+                        state.sizes.clear();
                     }
                     Ok(())
                 }
@@ -3320,6 +3284,127 @@ mod tests {
         let at = after_seek.iter().map(|(at, _)| *at).collect::<Vec<_>>();
         assert!(at.is_sorted_by(|a, b| a < b) && at.len() >= 10, "{at:?}");
         assert!(after_seek[after_seek.len() - 9..] == plain[16..], "the same pictures after a seek: {at:?}");
+    }
+
+    /// The decoder still holds pictures of the old size when the first one of the new size comes.
+    #[test]
+    fn a_film_can_change_its_size() {
+        for name in ["size-changes-h264.mkv", "size-changes-mpeg4.mkv"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+            let mut session = MediaSession::open(&path).expect("opens");
+            let mut video = VideoSession::open(&path, 0, HwRequest::None).expect("opens");
+            let mut pictures = Vec::new();
+            let mut take = |video: &mut VideoSession| {
+                while let Some(frame) = video.receive().unwrap_or_else(|error| panic!("{name}: {error}")) {
+                    let bytes: usize = trimmed_planes(&frame).iter().map(Vec::len).sum();
+                    pictures.push((frame.pts_ticks(), frame.width(), frame.height(), bytes));
+                }
+            };
+            for at in 0..24 {
+                let packet = session.read_packet().expect("a packet");
+                video.send_ticks(&packet.data, packet.pts_ticks).unwrap_or_else(|error| panic!("{name}, {at}: {error}"));
+                take(&mut video);
+            }
+            video.drain().expect("drains");
+            take(&mut video);
+            let small = |at| (at, 64, 48, 64 * 48 * 3 / 2);
+            let large = |at| (at, 96, 54, 96 * 54 * 3 / 2);
+            let expected: Vec<_> = (0..24).map(|at| if (8..16).contains(&at) { large(at * 100) } else { small(at * 100) }).collect();
+            assert_eq!(pictures, expected, "{name}");
+        }
+    }
+
+    /// Writes one H.264 unit, bit by bit.
+    #[derive(Default)]
+    struct Unit(Vec<bool>);
+
+    impl Unit {
+        fn bits(mut self, count: u32, value: u32) -> Self {
+            self.0.extend((0..count).rev().map(|at| value >> at & 1 == 1));
+            self
+        }
+
+        /// Numbers in Exp-Golomb code.
+        fn codes(self, values: &[u32]) -> Self {
+            values.iter().fold(self, |unit, value| {
+                let length = (value + 1).ilog2();
+                unit.bits(length, 0).bits(length + 1, value + 1)
+            })
+        }
+
+        fn align(mut self) -> Self {
+            self.0.resize(self.0.len().next_multiple_of(8), false);
+            self
+        }
+
+        /// With its length in front, as in an MKV.
+        fn finish(self, kind: u8) -> Vec<u8> {
+            let bits = self.bits(1, 1).align().0;
+            let mut unit = vec![kind];
+            for byte in bits.chunks_exact(8).map(|bits| bits.iter().fold(0, |byte, bit| byte << 1 | u8::from(*bit))) {
+                if byte <= 3 && unit.ends_with(&[0, 0]) {
+                    unit.push(3);
+                }
+                unit.push(byte);
+            }
+            [&u32::try_from(unit.len()).unwrap().to_be_bytes(), unit.as_slice()].concat()
+        }
+    }
+
+    /// The film is 16x32 and coded in fields of 16x16. Its samples are stored as they are.
+    #[test]
+    fn a_field_without_its_partner_is_a_whole_picture() {
+        let settings = Unit::default().bits(24, 0x4d_00_1e).codes(&[0, 0, 0, 4, 2]).bits(1, 0).codes(&[0, 0]).bits(5, 0b00100);
+        let more_settings = Unit::default().codes(&[0, 0]).bits(2, 0).codes(&[0, 0, 0]).bits(3, 0).codes(&[0, 0, 0]).bits(3, 0b100);
+        let start = [settings.finish(0x67), more_settings.finish(0x68)].concat();
+        let field = |frame: u32, bottom: u32, is_first: bool| {
+            let mut unit = Unit::default().codes(&[0, 7, 0]).bits(4, frame).bits(2, 0b10 | bottom);
+            if is_first {
+                unit = unit.codes(&[0]);
+            }
+            unit = unit.bits(8, 2 * frame + bottom).bits(if is_first { 2 } else { 1 }, 0).codes(&[0, 1, 25]).align();
+            let luma = 40 + 10 * frame + 100 * bottom;
+            unit = (0..256).fold(unit, |unit, _| unit.bits(8, luma));
+            unit = (0..128).fold(unit, |unit, _| unit.bits(8, 128));
+            unit.finish(if is_first { 0x65 } else { 0x61 })
+        };
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/size-changes-h264.mkv");
+        let mut video = VideoSession::open(&path, 0, HwRequest::None).expect("opens");
+        for (name, lone) in [("none", 9), ("at the start", 0), ("in the middle", 3), ("at the end", 5)] {
+            for only in [0, 1] {
+                video.reset().expect("resets");
+                let mut pictures = Vec::new();
+                let mut take = |video: &mut VideoSession| {
+                    while let Some(frame) = video.receive().unwrap_or_else(|error| panic!("{name}: {error}")) {
+                        let luma = trimmed_planes(&frame).swap_remove(0);
+                        let rows: Vec<u8> = luma.chunks_exact(16).map(|row| row[0]).collect();
+                        assert!(rows.chunks_exact(2).all(|pair| pair == &rows[..2]), "{name}: {rows:?}");
+                        pictures.push((frame.pts_ticks(), frame.width(), rows.len(), rows[0], rows[1]));
+                    }
+                };
+                let mut data = start.clone();
+                for frame in 0..6 {
+                    let fields = if frame == lone { only..=only } else { 0..=1 };
+                    for (at, bottom) in fields.enumerate() {
+                        data.extend(field(frame, bottom, frame == 0 && at == 0));
+                    }
+                    video.send_ticks(&std::mem::take(&mut data), Some(i64::from(frame))).expect("decodes");
+                    take(&mut video);
+                }
+                video.drain().expect("drains");
+                take(&mut video);
+                let expected: Vec<_> = (0..6u8).map(|frame| {
+                    let (top, bottom) = (40 + 10 * frame, 140 + 10 * frame);
+                    let (even, odd) = match (u32::from(frame) == lone, only) {
+                        (false, _) => (top, bottom),
+                        (true, 0) => (top, top),
+                        (true, _) => (bottom, bottom),
+                    };
+                    (i64::from(frame), 16, 32, even, odd)
+                }).collect();
+                assert_eq!(pictures, expected, "{name}, field {only}");
+            }
+        }
     }
 
     /// The film is 50x38, in blocks that make 64x48. It is dark on the left and bright on the right.
