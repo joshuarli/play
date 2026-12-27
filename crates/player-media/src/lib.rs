@@ -1,6 +1,7 @@
 mod error;
 mod hdr;
 mod keyframe;
+mod mpa;
 mod picture;
 mod session;
 #[allow(dead_code)]

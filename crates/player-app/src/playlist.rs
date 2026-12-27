@@ -124,8 +124,8 @@ pub fn local_entry(path: &Path) -> Result<Entry, String> {
 }
 
 const DIRECTORY_MEDIA_EXTENSIONS: &[&str] = &[
-    "mp4", "m4v", "m4a", "m4b", "m4r", "mov", "qt", "3gp", "3g2", "f4v", "mkv", "mka", "mk3d", "webm", "avi", "mp3",
-    "flac", "wav", "wave", "ogg", "oga", "opus",
+    "mp4", "m4v", "m4a", "m4b", "m4r", "mov", "qt", "3gp", "3g2", "f4v", "mkv", "mka", "mk3d", "webm", "avi", "mp2",
+    "mp3", "flac", "wav", "wave", "ogg", "oga", "opus",
 ];
 
 pub fn entries_for_path(path: impl AsRef<Path>) -> Result<Vec<Entry>, String> {

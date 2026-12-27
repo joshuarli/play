@@ -10,18 +10,12 @@ use symphonia_core::codecs::CodecInfo;
 use symphonia_core::codecs::audio::{
     AudioCodecId, AudioCodecParameters, AudioDecoder, AudioDecoderOptions, FinalizeResult,
 };
+use symphonia_core::codecs::audio::well_known::{CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3};
 use symphonia_core::codecs::registry::{RegisterableAudioDecoder, SupportedAudioCodec};
 use symphonia_core::errors::{Result, decode_error, unsupported_error};
 use symphonia_core::io::FiniteStream;
 use symphonia_core::packet::PacketRef;
 use symphonia_core::support_audio_codec;
-
-#[cfg(feature = "mp1")]
-use symphonia_core::codecs::audio::well_known::CODEC_ID_MP1;
-#[cfg(feature = "mp2")]
-use symphonia_core::codecs::audio::well_known::CODEC_ID_MP2;
-#[cfg(feature = "mp3")]
-use symphonia_core::codecs::audio::well_known::CODEC_ID_MP3;
 
 use super::{common::*, header};
 
@@ -51,6 +45,17 @@ impl State {
             #[cfg(feature = "mp3")]
             CODEC_ID_MP3 => State::Layer3(Box::new(layer3::Layer3::new())),
             _ => unreachable!(),
+        }
+    }
+
+    fn codec(&self) -> AudioCodecId {
+        match self {
+            #[cfg(feature = "mp1")]
+            State::Layer1(_) => CODEC_ID_MP1,
+            #[cfg(feature = "mp2")]
+            State::Layer2(_) => CODEC_ID_MP2,
+            #[cfg(feature = "mp3")]
+            State::Layer3(_) => CODEC_ID_MP3,
         }
     }
 }
@@ -100,6 +105,16 @@ impl MpaDecoder {
             // Another part of a joined file starts here.
             self.buf = AudioBuffer::new(header.spec(), 1152);
             self.state = State::new(self.params.codec);
+        }
+
+        // Some containers have one name for all layers, so the frame decides.
+        let codec = match header.layer {
+            MpegLayer::Layer1 => CODEC_ID_MP1,
+            MpegLayer::Layer2 => CODEC_ID_MP2,
+            MpegLayer::Layer3 => CODEC_ID_MP3,
+        };
+        if codec != self.state.codec() && Self::supported_codecs().iter().any(|it| it.id == codec) {
+            self.state = State::new(codec);
         }
 
         // Clear the audio buffer.

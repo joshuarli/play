@@ -10,6 +10,7 @@ use core::str;
 use log::debug;
 use symphonia_core::audio::{ChannelLabel, Channels, Position};
 use symphonia_core::codecs::audio::well_known::CODEC_ID_MP3;
+use symphonia_core::codecs::audio::well_known::{CODEC_ID_PCM_ALAW, CODEC_ID_PCM_MULAW};
 use symphonia_core::codecs::audio::well_known::{CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE};
 use symphonia_core::codecs::audio::well_known::{CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE};
 use symphonia_core::codecs::audio::well_known::{CODEC_ID_PCM_S8, CODEC_ID_PCM_U8};
@@ -135,6 +136,20 @@ impl StsdAtom {
     /// The type of the sample entry.
     pub fn codec_tag(&self) -> String {
         self.tag.escape_ascii().to_string()
+    }
+
+    /// The length in bytes of a frame of PCM sound.
+    pub fn audio_frame_len(&self) -> Option<u32> {
+        let SampleEntry::Audio(entry) = &self.sample_entry
+        else {
+            return None;
+        };
+        let sample_len = match entry.codec_id {
+            CODEC_ID_PCM_ALAW | CODEC_ID_PCM_MULAW => 1,
+            codec_id => bytes_per_pcm_sample(codec_id).ok()?,
+        };
+
+        sample_len.checked_mul(entry.num_channels)
     }
 
     /// Fill the provided `CodecParameters` using the sample entry.
@@ -371,9 +386,12 @@ impl Atom for AudioSampleEntry {
             entry.channels = Some(channels);
         }
 
-        // A MP3 sample entry has no codec-specific atom.
-        if header.atom_type == AtomType::AudioSampleEntryMp3 {
-            entry.codec_id = CODEC_ID_MP3;
+        // These sample entries have no codec-specific atom.
+        match header.atom_type {
+            AtomType::AudioSampleEntryMp3 => entry.codec_id = CODEC_ID_MP3,
+            AtomType::AudioSampleEntryALaw => entry.codec_id = CODEC_ID_PCM_ALAW,
+            AtomType::AudioSampleEntryMuLaw => entry.codec_id = CODEC_ID_PCM_MULAW,
+            _ => (),
         }
 
         Ok(entry)

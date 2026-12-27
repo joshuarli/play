@@ -21,6 +21,8 @@ const MS_ADAPT_COEFFS1: [i32; 7] = [256, 512, 0, 192, 240, 460, 392];
 const MS_ADAPT_COEFFS2: [i32; 7] = [0, -256, 0, 64, 0, -208, -232];
 
 const DELTA_MIN: i32 = 16;
+// So that no product overflows, however damaged the data is.
+const DELTA_MAX: i32 = i32::MAX / 768;
 
 macro_rules! check_block_predictor {
     ($block_predictor:ident, $max:expr) => {
@@ -94,7 +96,7 @@ impl AdpcmMsBlockStatus {
         self.sample2 = self.sample1;
         self.sample1 = clamp_i16(predictor) as i32;
         self.delta = (MS_ADAPTATION_TABLE[nibble as usize] * self.delta) / 256;
-        self.delta = self.delta.max(DELTA_MIN);
+        self.delta = self.delta.clamp(DELTA_MIN, DELTA_MAX);
         from_i16_shift!(self.sample1)
     }
 }
@@ -133,4 +135,22 @@ pub(crate) fn decode_stereo<B: ReadBytes>(
         buffers[1][frame] = right_status.expand_nibble(nibbles, Nibble::Lower);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use symphonia_core::io::BufReader;
+
+    use super::decode_mono;
+
+    #[test]
+    fn verify_ms_block_with_the_steepest_steps() {
+        // The largest first step, and codes that make the next one three times as large.
+        let mut block = vec![0, 0xff, 0x7f, 0xff, 0x7f, 0xff, 0x7f];
+        block.resize(7 + 100, 0x88);
+        let mut buffer = [0; 202];
+
+        decode_mono(&mut BufReader::new(&block), &mut buffer, 202).unwrap();
+        assert!(buffer[2..].iter().all(|&sample| sample == i32::from(i16::MIN) << 16));
+    }
 }

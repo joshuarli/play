@@ -2586,8 +2586,8 @@ def check_cargo_test(results, name, proc):
 # because it isn't in the workspace and its tests have dependencies of their own. rav1d takes a minute for 7 tests.
 CHANGED_VENDORED_CRATES = (
     "oxideav-avi", "oxideav-h264", "symphonia-bundle-flac", "symphonia-bundle-mp3", "symphonia-codec-aac",
-    "symphonia-codec-vorbis", "symphonia-common", "symphonia-format-isomp4", "symphonia-format-mkv",
-    "symphonia-format-riff",
+    "symphonia-codec-adpcm", "symphonia-codec-vorbis", "symphonia-common", "symphonia-format-isomp4",
+    "symphonia-format-mkv", "symphonia-format-riff",
 )
 
 
