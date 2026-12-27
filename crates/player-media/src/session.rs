@@ -185,6 +185,8 @@ pub struct Packet {
     pub time_base: (i32, i32),
     pub keyframe: bool,
     pub data: Vec<u8>,
+    /// How to decode it, if it is from a later part of a joined file. Each part has its own `Arc`.
+    pub part: Option<std::sync::Arc<StreamInfo>>,
 }
 
 pub struct MediaSession {
@@ -198,6 +200,10 @@ pub struct MediaSession {
     /// Where the media starts, if that is more than a second after 0. Times are given from there.
     start_seconds: f64,
     left_out: Vec<usize>,
+    /// The streams as they were when the file was opened. A joined file changes them.
+    opened: Vec<StreamInfo>,
+    /// The sound of the part that is read now, if it isn't the first one of a joined file.
+    part: Option<std::sync::Arc<StreamInfo>>,
     symphonia: Option<std::cell::RefCell<Box<dyn symphonia::core::formats::FormatReader>>>,
     symphonia_path: Option<std::path::PathBuf>,
     symphonia_eof: bool,
@@ -620,13 +626,13 @@ fn track_length_seconds(track: &symphonia::core::formats::Track, start_seconds: 
 }
 
 /// Whether decoders and time bases set up for one reader suit the other. Tags and lengths may differ.
-fn same_streams(a: &dyn symphonia::core::formats::FormatReader, b: &dyn symphonia::core::formats::FormatReader) -> bool {
-    let (a, b) = (pilot_streams(a, &[]), pilot_streams(b, &[]));
-    a.len() == b.len()
-        && a.iter().zip(&b).all(|(a, b)| {
-            (a.index, a.kind, &a.codec_name, a.time_base, &a.extradata) == (b.index, b.kind, &b.codec_name, b.time_base, &b.extradata)
-                && (a.width, a.height, a.sample_rate, a.channels) == (b.width, b.height, b.sample_rate, b.channels)
-        })
+fn same_streams(a: &[StreamInfo], b: &[StreamInfo]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_stream(a, b))
+}
+
+fn same_stream(a: &StreamInfo, b: &StreamInfo) -> bool {
+    (a.index, a.kind, &a.codec_name, a.time_base, &a.extradata) == (b.index, b.kind, &b.codec_name, b.time_base, &b.extradata)
+        && (a.width, a.height, a.sample_rate, a.channels) == (b.width, b.height, b.sample_rate, b.channels)
 }
 
 fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
@@ -917,6 +923,8 @@ impl MediaSession {
                 time_bases,
                 start_seconds,
                 left_out: Vec::new(),
+                opened: pilot_streams(&*pilot, &[]),
+                part: None,
                 symphonia: Some(std::cell::RefCell::new(pilot)),
                 symphonia_path: Some(local.clone()),
                 symphonia_eof: false,
@@ -936,6 +944,8 @@ impl MediaSession {
                 time_bases,
                 start_seconds: 0.0,
                 left_out: Vec::new(),
+                opened: Vec::new(),
+                part: None,
                 symphonia: None,
                 symphonia_path: None,
                 symphonia_eof: false,
@@ -1061,6 +1071,8 @@ impl MediaSession {
             time_bases,
             start_seconds: 0.0,
             left_out: Vec::new(),
+            opened: Vec::new(),
+            part: None,
             symphonia: None,
             symphonia_path: None,
             symphonia_eof: false,
@@ -1106,7 +1118,14 @@ impl MediaSession {
         if let Some(reader) = &self.symphonia {
             let mut reader = reader.borrow_mut();
             let visuals = pilot_visuals(&mut reader);
-            return pilot_streams(&**reader, &visuals);
+            let mut streams = pilot_streams(&**reader, &visuals);
+            if self.part.is_some() {
+                // A decoder that is opened for the stream starts with the first part.
+                for (stream, opened) in streams.iter_mut().zip(&self.opened) {
+                    *stream = opened.clone();
+                }
+            }
+            return streams;
         }
         #[cfg(feature = "test-oracle")]
         {
@@ -1603,19 +1622,20 @@ impl MediaSession {
     }
 
     fn read_packet_symphonia(&mut self) -> Result<Packet, MediaError> {
-        let Some(reader) = self.symphonia.as_ref() else {
-            unreachable!("read_packet_symphonia requires a symphonia session")
-        };
-        let mut reader = reader.borrow_mut();
-        let packet = match reader.next_packet() {
+        use symphonia::core::errors::Error;
+        let mut next = self.next_symphonia_packet();
+        while matches!(next, Err(Error::ResetRequired)) {
+            // The next part of a joined file starts here.
+            self.find_part(true);
+            next = self.next_symphonia_packet();
+        }
+        let packet = match next {
             Ok(Some(packet)) => packet,
             Ok(None) => {
-                drop(reader);
                 self.symphonia_eof = true;
                 return Err(MediaError::Eof);
             }
             Err(error) => {
-                use symphonia::core::errors::Error;
                 return Err(match &error {
                     Error::DecodeError(_) => MediaError::Damaged(format!("invalid data: {error}")),
                     Error::IoError(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -1625,7 +1645,11 @@ impl MediaSession {
                 });
             }
         };
+        let Some(reader) = &self.symphonia else {
+            unreachable!("a packet was just read from it")
+        };
         let stream_index = reader
+            .borrow()
             .tracks()
             .iter()
             .position(|track| track.id == packet.track_id)
@@ -1656,7 +1680,30 @@ impl MediaSession {
             time_base,
             keyframe: true,
             data: packet.data.to_vec(),
+            part: self.part.clone().filter(|part| part.index == stream_index),
         })
+    }
+
+    fn next_symphonia_packet(&self) -> symphonia::core::errors::Result<Option<symphonia::core::packet::Packet>> {
+        let Some(reader) = &self.symphonia else {
+            unreachable!("read_packet_symphonia requires a symphonia session")
+        };
+        reader.borrow_mut().next_packet()
+    }
+
+    /// Finds out how the sound of the current part is decoded. The decoder starts anew at a new part, also if
+    /// that is like the one before.
+    fn find_part(&mut self, is_new: bool) {
+        let Some(reader) = &self.symphonia else {
+            return;
+        };
+        let streams = pilot_streams(&**reader.borrow(), &[]);
+        let mut changed = streams.into_iter().zip(&self.opened);
+        let changed = changed.find(|(now, opened)| now.kind == StreamKind::Audio && (is_new || !same_stream(now, opened)));
+        self.part = match (changed, self.part.take()) {
+            (Some((now, _)), Some(part)) if !is_new && same_stream(&now, &part) => Some(part),
+            (changed, _) => changed.map(|(now, _)| std::sync::Arc::new(now)),
+        };
     }
 
     fn read_packet_avi(&mut self) -> Result<Packet, MediaError> {
@@ -1697,6 +1744,7 @@ impl MediaSession {
             time_base,
             keyframe: packet.flags.keyframe,
             data: packet.data,
+            part: None,
         })
     }
 
@@ -1774,6 +1822,7 @@ impl MediaSession {
                 time_base,
                 keyframe: flags & 0x0001 != 0,
                 data: Vec::new(),
+                part: None,
             }
         } else {
             // SAFETY: data has size readable bytes until unref below.
@@ -1789,6 +1838,7 @@ impl MediaSession {
                 time_base,
                 keyframe: flags & 0x0001 != 0,
                 data,
+                part: None,
             }
         };
         // SAFETY: packet is live and owned here.
@@ -1837,7 +1887,7 @@ impl MediaSession {
                 };
                 let reader = symphonia_pilot_open(path)
                     .ok_or_else(|| MediaError::Seek("pilot reopen failed".to_string()))?;
-                if !same_streams(&**current, &*reader) {
+                if !same_streams(&self.opened, &pilot_streams(&*reader, &[])) {
                     return Err(MediaError::Seek("the file has changed".to_string()));
                 }
                 reopened = Some(reader);
@@ -1868,6 +1918,8 @@ impl MediaSession {
                 *current = reader;
                 self.symphonia_eof = false;
             }
+            drop(current);
+            self.find_part(false);
             return Ok(());
         }
         #[cfg(feature = "test-oracle")]

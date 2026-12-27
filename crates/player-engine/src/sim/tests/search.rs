@@ -177,6 +177,7 @@ impl Session {
                 pts_ticks: None,
                 duration: Some(end - start),
                 payload: format!("cue {index}").into_bytes(),
+                part: None,
             });
         }
         // Subtitles come before the frames and sound of the same time. The rest keeps its order.

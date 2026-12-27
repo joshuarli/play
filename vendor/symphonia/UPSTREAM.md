@@ -34,5 +34,6 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-format-isomp4`: the pre-skip and gain of Opus are read as big-endian, as the `dOps` atom has them. Before, Opus sound lost its first 0.3 s, and a stated gain was wrong (2026-12-27).
 - `symphonia-format-mkv`: a file whose first packet is more than a second after 0 says so in `Track::start_ts`, and the length of each track is then where its last blocks end, because the stated one can count from 0 or from the start. If the second cluster is more than a second before the first, the first timestamp is damage and not a start (2026-12-27).
 - `symphonia-format-ogg`: a stream without a page that is marked as its last one gets its length from the last page there is (2026-12-27).
+- `symphonia-format-ogg`: a chained file is one long track. The parts are looked for when it is opened, so that the length is that of all of them, times go on over a join, and a seek goes to the part that holds the target. `next_packet` still returns `ResetRequired` at a join, and `tracks` then has the codec parameters of the new part, but the same id, time base and length. The end of a part could be missed if the search for it ended inside of its last page (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

@@ -2,6 +2,8 @@ use crate::clock::{judge_frame, ClockMode, FrameVerdict, MasterClock};
 use crate::state::{Event, Machine, PlayResume, SeekResume, State};
 use crate::sub::EngineSub;
 use player_audio::sink::AUDIO_HIGH_WATER;
+use player_media::StreamInfo;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +21,7 @@ pub struct Packet {
     pub pts_ticks: Option<i64>,
     pub duration: Option<f64>,
     pub payload: Vec<u8>,
+    pub part: Option<Arc<StreamInfo>>,
 }
 
 #[derive(Clone, Debug)]

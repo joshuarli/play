@@ -206,6 +206,7 @@ mod tests {
             pts_ticks: None, dts_ticks: None, duration_ticks: None, time_base: (1, 44_100),
             keyframe: false,
             data: (0..frames).flat_map(|_| value.to_le_bytes()).collect(),
+            part: None,
         }
     }
 

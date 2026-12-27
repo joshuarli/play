@@ -11,3 +11,11 @@ FFmpeg 9.0.2's native AAC decoder generated the little-endian float reference fi
 ```sh
 ffmpeg -fflags +bitexact -f lavfi -i sine=r=48000:d=1 -c:a libopus -b:a 16k -flags:a +bitexact opus.mp4
 ```
+
+`joined.ogg` is three Ogg files with their own codecs, rates, channels and tones, one after the other:
+
+```sh
+tone() { ffmpeg -fflags +bitexact -f lavfi -i "sine=f=$1:r=$2:d=1" -ac "$3" -c:a "$4" -b:a 48k -flags:a +bitexact -serial_offset "$5" "$6"; }
+tone 440 44100 2 libvorbis 1 1.ogg; tone 880 48000 1 libopus 2 2.ogg; tone 1320 22050 1 libvorbis 3 3.ogg
+cat 1.ogg 2.ogg 3.ogg > joined.ogg
+```

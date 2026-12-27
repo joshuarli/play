@@ -151,6 +151,9 @@ pub fn probe_stream_end(
             }
         }
 
+        // The end found above can be inside of the last page.
+        let end = byte_range_end.min(end + OGG_PAGE_MAX_SIZE as u64);
+
         // Scan the last few pages of the physical stream.
         reader.seek(SeekFrom::Start(start))?;
 
@@ -185,9 +188,14 @@ fn scan_stream_end(
     // One inspection state is required per logical stream.
     let mut states: BTreeMap<u32, InspectState> = Default::default();
 
-    // Read pages until the provided end position or a new physical stream starts.
+    // Read pages until the provided end position or a new physical stream starts. The parts of a
+    // chained stream can have the same serial numbers, though they shouldn't.
     loop {
         let page = pages.page();
+
+        if page.header.is_first_page {
+            break;
+        }
 
         // If the page does not belong to the current physical stream, then exit. The extent of the
         // physical stream has been found.
