@@ -182,11 +182,13 @@ fn codec_id_for_name(name: &str) -> Result<c_int, String> {
 pub struct VideoGeometry {
     pub pixel_aspect: f64,
     pub rotation: u16,
+    /// Where the samples of colour lie between those of brightness, in ffmpeg's numbers. 0 is unknown.
+    pub chroma_location: c_int,
 }
 
 impl Default for VideoGeometry {
     fn default() -> Self {
-        Self { pixel_aspect: 1.0, rotation: 0 }
+        Self { pixel_aspect: 1.0, rotation: 0, chroma_location: 0 }
     }
 }
 
@@ -401,6 +403,11 @@ impl VideoFrame {
         }
         // SAFETY: the frame is live.
         unsafe { (*self.frame).color_range }
+    }
+
+    /// The primaries, in the numbers of ITU-T H.273. 2 is unknown.
+    pub fn color_primaries(&self) -> c_int {
+        self.hdr.primaries
     }
 
     /// The colours of a picture with high dynamic range, and `None` for any other.
@@ -2071,7 +2078,11 @@ impl VideoSession {
             return match state.decoder.get_picture() {
                 Ok(picture) => {
                     self.hdr.read_av1(&picture);
-                    Ok(Some(Self::rav1d_frame(picture, self.geometry)?))
+                    let mut geometry = self.geometry;
+                    if let Some(location) = picture.chroma_location() {
+                        geometry.chroma_location = location as c_int;
+                    }
+                    Ok(Some(Self::rav1d_frame(picture, geometry)?))
                 }
                 Err(rav1d::Rav1dError::TryAgain) => Ok(None),
                 Err(error) => Err(format!("rav1d receive failed: {error}")),
@@ -2112,6 +2123,9 @@ impl VideoSession {
         let mut geometry = self.geometry;
         // SAFETY: the decoded frame and its side data remain live until the returned frame is dropped.
         unsafe {
+            if (*frame).chroma_location != 0 {
+                geometry.chroma_location = (*frame).chroma_location;
+            }
             if let Some(value) = aspect((*frame).sample_aspect_ratio) {
                 geometry.pixel_aspect = value;
             }
@@ -2459,6 +2473,9 @@ mod tests {
     use crate::{VideoLight, AVCOL_TRC_SMPTE2084};
     use std::path::PathBuf;
 
+    /// Samples of colour at the left, in ffmpeg's numbers.
+    const LEFT: c_int = 1;
+
     #[test]
     fn stream_and_decoded_frame_preserve_anamorphic_rotation() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2467,7 +2484,7 @@ mod tests {
         let media = MediaSession::open(path).unwrap();
         let stream = media.streams().into_iter().find(|s| s.kind == StreamKind::Video).unwrap();
         assert_eq!((stream.width, stream.height), (64, 32));
-        let expected = VideoGeometry { pixel_aspect: 2.0, rotation: 270 };
+        let expected = VideoGeometry { pixel_aspect: 2.0, rotation: 270, chroma_location: LEFT };
         assert_eq!(media.video_geometry(stream.index), expected);
         let mut decoder = VideoSession::open(path, stream.index, HwRequest::None).unwrap();
         loop {
@@ -2526,7 +2543,8 @@ mod tests {
             let frame = decoder.drain_all().expect("decodes").into_iter().next().expect("a picture");
             assert_eq!([frame.color_range(), frame.color_space()], colors[..2], "case {at}, {name}");
             let pixel_aspect = f64::from(shape.0) / f64::from(shape.1);
-            assert_eq!(frame.geometry(), VideoGeometry { pixel_aspect, rotation }, "case {at}, {name}");
+            let chroma_location = if name.contains("vp9") { 0 } else { LEFT };
+            assert_eq!(frame.geometry(), VideoGeometry { pixel_aspect, rotation, chroma_location }, "case {at}, {name}");
             let _ = std::fs::remove_file(path);
         }
     }
@@ -2593,6 +2611,24 @@ mod tests {
                 assert!(is_near, "case {at}, {name}: {:?}", hdr.light);
             }
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn samples_of_colour_lie_where_the_film_says() {
+        const TOP_LEFT: c_int = 3;
+        for (name, location) in [
+            ("chroma-h264.mp4", TOP_LEFT), ("chroma-hevc.mp4", TOP_LEFT), ("chroma-av1.mp4", TOP_LEFT),
+            // Films that don't say it.
+            ("picture-h264.avi", LEFT), ("picture-hevc.mp4", LEFT), ("picture-mpeg4.mp4", LEFT),
+            ("av1.mp4", 0), ("vp9.mp4", 0),
+        ] {
+            let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            let frames = VideoSession::open(path, 0, HwRequest::None).expect("a decoder").drain_all().expect("decodes");
+            assert!(!frames.is_empty(), "{name}");
+            for frame in frames {
+                assert_eq!(frame.geometry().chroma_location, location, "{name}");
+            }
         }
     }
 

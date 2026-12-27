@@ -951,10 +951,11 @@ impl TryFrom<Rav1dChromaSamplePosition> for pixel::ChromaLocation {
     type Error = Rav1dError;
 
     fn try_from(value: Rav1dChromaSamplePosition) -> Result<pixel::ChromaLocation, Self::Error> {
-        // According to y4m mapping declared in dav1d's output/y4m2.c and applied from FFmpeg's yuv4mpegdec.c
+        // As in FFmpeg's libdav1d.c.
         use Rav1dChromaSamplePosition::*;
         match value {
-            Unknown | Colocated => Ok(Self::Center),
+            Unknown => Ok(Self::Unspecified),
+            Colocated => Ok(Self::TopLeft),
             Vertical => Ok(Self::Left),
             _Reserved => Err(Rav1dError::InvalidArgument),
         }

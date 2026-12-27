@@ -585,6 +585,7 @@ fn pilot_streams(reader: &dyn symphonia::core::formats::FormatReader, visuals: &
                     color_trc: color.transfer.unwrap_or(2),
                     color_space: color.matrix.unwrap_or(2),
                     light: color.light,
+                    chroma_location: color.chroma_location.unwrap_or(0),
                     sample_aspect_ratio: params.sample_aspect_ratio
                         .and_then(|(num, den)| Some((i32::try_from(num).ok()?, i32::try_from(den).ok()?)))
                         .or(own.pixel_aspect)
@@ -948,6 +949,7 @@ fn avi_opened_streams(demuxer: &oxideav_avi::demuxer::AviDemuxer, path: &std::pa
         stream.color_trc = own.transfer.unwrap_or(2);
         stream.color_space = own.matrix.unwrap_or(2);
         stream.light = own.light;
+        stream.chroma_location = own.chroma_location.unwrap_or(0);
         stream.sample_aspect_ratio = avi_pixel_aspect(demuxer, stream).or(own.pixel_aspect).unwrap_or((0, 0));
     }
     streams
@@ -2045,6 +2047,7 @@ impl MediaSession {
                 if (0..360).contains(&info.rotation) {
                     geometry.rotation = info.rotation as u16;
                 }
+                geometry.chroma_location = info.chroma_location;
             }
             return geometry;
         }

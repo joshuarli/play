@@ -18,6 +18,8 @@ pub(crate) struct Stated {
     pub matrix: Option<c_int>,
     pub light: VideoLight,
     pub pixel_aspect: Option<(i32, i32)>,
+    /// Where the samples of colour lie between those of brightness, in ffmpeg's numbers.
+    pub chroma_location: Option<c_int>,
 }
 
 impl Stated {
@@ -30,6 +32,7 @@ impl Stated {
             matrix: self.matrix.or(other.matrix),
             light: hdr::joined(self.light, other.light),
             pixel_aspect: self.pixel_aspect.or(other.pixel_aspect),
+            chroma_location: self.chroma_location.or(other.chroma_location),
         }
     }
 
@@ -59,6 +62,7 @@ impl From<symphonia::core::codecs::video::VideoColor> for Stated {
             matrix: color.matrix.and_then(color_number),
             light: VideoLight::default(),
             pixel_aspect: None,
+            chroma_location: None,
         }
     }
 }
@@ -66,6 +70,12 @@ impl From<symphonia::core::codecs::video::VideoColor> for Stated {
 /// 2 says that the number is unknown.
 fn color_number(number: u8) -> Option<c_int> {
     (number != 2).then(|| c_int::from(number))
+}
+
+/// From the number in the settings of H.264 and HEVC, which is 0 if they don't have it. MPEG-4 is always as 0.
+fn chroma_location(number: Option<u32>) -> Option<c_int> {
+    let number = number.unwrap_or(0);
+    (number < 6).then(|| number as c_int + 1)
 }
 
 pub(crate) fn color_range(is_full: bool) -> c_int {
@@ -97,14 +107,16 @@ fn h264(data: &[u8]) -> Option<Stated> {
     use oxideav_h264::{avcc::AvcDecoderConfigurationRecord, nal::{parse_nal_unit, AnnexBSplitter}, sps::Sps};
     let from_nal = |nal: &[u8]| {
         let nal = parse_nal_unit(nal).ok()?;
-        Sps::parse(&nal.rbsp).ok()?.vui
+        Some(Sps::parse(&nal.rbsp).ok()?.vui)
     };
     let vui = if data.first() == Some(&1) {
         from_nal(AvcDecoderConfigurationRecord::parse(data).ok()?.sps.first()?)?
     } else {
         from_nal(AnnexBSplitter::new(data).find(|nal| nal.first().is_some_and(|header| header & 0x1f == 7))?)?
     };
-    let mut out = Stated::default();
+    let location = vui.as_ref().and_then(|vui| vui.chroma_loc_info.as_ref()).map(|info| info.chroma_sample_loc_type_top_field);
+    let mut out = Stated { chroma_location: chroma_location(location), ..Stated::default() };
+    let Some(vui) = vui else { return Some(out) };
     if let Some(aspect) = &vui.aspect_ratio {
         out = out.with_aspect(aspect.extended_sar.unwrap_or_else(|| listed_aspect(aspect.aspect_ratio_idc)));
     }
@@ -125,10 +137,11 @@ fn hevc(data: &[u8]) -> Option<Stated> {
     } else {
         NalIter::new(data).filter_map(Result::ok).find(|nal| nal.header.nal_unit_type == SPS)?
     };
-    let vui = SeqParameterSet::parse(&nal.rbsp).ok()?.vui_parameters?;
-    let listed = listed_aspect(vui.aspect_ratio_idc);
-    let mut out = Stated::default().with_aspect(vui.sar_width.zip(vui.sar_height).unwrap_or(listed));
-    out.light = hdr::hevc_light(data);
+    let vui = SeqParameterSet::parse(&nal.rbsp).ok()?.vui_parameters;
+    let location = vui.as_ref().and_then(|vui| vui.chroma_loc_info_present_flag.then_some(vui.chroma_sample_loc_type_top_field));
+    let mut out = Stated { chroma_location: chroma_location(location), light: hdr::hevc_light(data), ..Stated::default() };
+    let Some(vui) = vui else { return Some(out) };
+    out = out.with_aspect(vui.sar_width.zip(vui.sar_height).unwrap_or(listed_aspect(vui.aspect_ratio_idc)));
     if let Some(signal) = &vui.video_signal_type {
         out.range = Some(color_range(signal.video_full_range_flag));
         if let Some(color) = &signal.colour_description {
@@ -140,7 +153,7 @@ fn hevc(data: &[u8]) -> Option<Stated> {
 
 fn mpeg4(data: &[u8]) -> Option<Stated> {
     use oxideav_mpeg4video::{parse_video_object_layer, parse_visual_object_header};
-    let mut out = Stated::default();
+    let mut out = Stated { chroma_location: chroma_location(None), ..Stated::default() };
     let starts = data.windows(4).enumerate().filter(|(_, bytes)| bytes.starts_with(&[0, 0, 1]));
     for (at, code) in starts {
         match code[3] {

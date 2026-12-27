@@ -39,7 +39,6 @@ pub struct PresentedFrame {
 impl PresentedFrame {
     pub fn from_frame(frame: VideoFrame, pts: f64, id: u64) -> Result<Self, String> {
         let metadata = frame.geometry();
-        let geometry = player_output::VideoGeometry { pixel_aspect: metadata.pixel_aspect, rotation: metadata.rotation };
         #[cfg(target_os = "macos")]
         let native = frame.iosurface();
         #[cfg(target_os = "macos")]
@@ -59,7 +58,12 @@ impl PresentedFrame {
         let layout = layout_of(format)?;
         let width = frame.width().max(0) as u32;
         let height = frame.height().max(0) as u32;
-        let color = color_of(frame.color_space(), frame.color_range(), (width, height), frame.hdr());
+        let color = color_of(frame.color_space(), frame.color_range(), frame.color_primaries(), (width, height), frame.hdr());
+        let geometry = player_output::VideoGeometry {
+            pixel_aspect: metadata.pixel_aspect,
+            rotation: metadata.rotation,
+            chroma_shift: chroma_shift(metadata.chroma_location, frame.color_range() == AVCOL_RANGE_JPEG),
+        };
         Ok(Self { frame, #[cfg(target_os = "macos")] surface, pts, id, layout, color, width, height, geometry })
     }
 
@@ -439,7 +443,7 @@ fn plane_dimensions(layout: PixelLayout, width: i32, height: i32) -> Vec<(i32, i
 }
 
 /// A picture that doesn't say its colours has those of high definition from 1280 across or 577 down.
-fn color_of(space: i32, range: i32, (width, height): (u32, u32), hdr: Option<HdrColor>) -> ColorSpec {
+fn color_of(space: i32, range: i32, primaries: i32, (width, height): (u32, u32), hdr: Option<HdrColor>) -> ColorSpec {
     let system = if space == AVCOL_SPC_BT709 {
         PL_COLOR_SYSTEM_BT_709
     } else if space == AVCOL_SPC_BT470BG || space == AVCOL_SPC_SMPTE170M {
@@ -456,18 +460,36 @@ fn color_of(space: i32, range: i32, (width, height): (u32, u32), hdr: Option<Hdr
     } else {
         PL_COLOR_LEVELS_LIMITED
     };
-    ColorSpec { system, levels, hdr: hdr.map(hdr_of) }
+    // Only these differ enough from BT.709 to see. Films with high dynamic range have those of BT.2020 if they don't say
+    // others.
+    let primaries = match primaries {
+        9 => PL_COLOR_PRIM_BT_2020,
+        11 => PL_COLOR_PRIM_DCI_P3,
+        12 => PL_COLOR_PRIM_DISPLAY_P3,
+        1 => PL_COLOR_PRIM_BT_709,
+        _ if hdr.is_some() => PL_COLOR_PRIM_BT_2020,
+        _ => PL_COLOR_PRIM_BT_709,
+    };
+    ColorSpec { system, levels, primaries, hdr: hdr.map(hdr_of) }
 }
 
-/// Films with high dynamic range have the primaries of BT.2020 if they don't say others.
-fn hdr_of(HdrColor { primaries, transfer, light }: HdrColor) -> HdrSpec {
+/// Where the samples of colour lie, as `player_output::VideoGeometry` has it. If the film doesn't say it, they are at the
+/// left, as in MPEG-2, or in the middle for full range, as in JPEG.
+fn chroma_shift(location: i32, is_full_range: bool) -> [f32; 2] {
+    match location {
+        1 => [-0.5, 0.0],
+        2 => [0.0, 0.0],
+        3 => [-0.5, -0.5],
+        4 => [0.0, -0.5],
+        5 => [-0.5, 0.5],
+        6 => [0.0, 0.5],
+        _ if is_full_range => [0.0, 0.0],
+        _ => [-0.5, 0.0],
+    }
+}
+
+fn hdr_of(HdrColor { transfer, light, .. }: HdrColor) -> HdrSpec {
     HdrSpec {
-        primaries: match primaries {
-            1 => PL_COLOR_PRIM_BT_709,
-            11 => PL_COLOR_PRIM_DCI_P3,
-            12 => PL_COLOR_PRIM_DISPLAY_P3,
-            _ => PL_COLOR_PRIM_BT_2020,
-        },
         transfer: if transfer == AVCOL_TRC_ARIB_STD_B67 { PL_COLOR_TRC_HLG } else { PL_COLOR_TRC_PQ },
         display_primaries: light.primaries,
         min_luminance: light.min_luminance,
@@ -525,7 +547,7 @@ mod tests {
                     return PresentedFrame {
                         geometry: player_output::VideoGeometry::default(),
                         layout: layout_of(frame.format()).expect("layout"),
-                        color: color_of(frame.color_space(), frame.color_range(), (frame.width().max(0) as u32, frame.height().max(0) as u32), frame.hdr()),
+                        color: color_of(frame.color_space(), frame.color_range(), frame.color_primaries(), (frame.width().max(0) as u32, frame.height().max(0) as u32), frame.hdr()),
                         width: frame.width() as u32,
                         height: frame.height() as u32,
                         frame,
@@ -660,11 +682,10 @@ mod tests {
     #[test]
     fn the_light_of_an_hdr_film_reaches_the_renderer() {
         let light = VideoLight { min_luminance: 0.005, max_luminance: 1000.0, max_content: 900.0, max_average: 400.0, primaries: [[0.3; 2]; 4] };
-        let spec = |primaries, transfer| color_of(AVCOL_SPC_UNSPECIFIED, 0, (640, 360), Some(HdrColor { primaries, transfer, light }));
+        let spec = |primaries, transfer| color_of(AVCOL_SPC_UNSPECIFIED, 0, primaries, (640, 360), Some(HdrColor { primaries, transfer, light }));
         let pq = spec(9, AVCOL_TRC_SMPTE2084);
-        assert_eq!(pq.system, PL_COLOR_SYSTEM_BT_2020_NC);
+        assert_eq!((pq.system, pq.primaries), (PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_PRIM_BT_2020));
         assert_eq!(pq.hdr, Some(HdrSpec {
-            primaries: PL_COLOR_PRIM_BT_2020,
             transfer: PL_COLOR_TRC_PQ,
             display_primaries: [[0.3; 2]; 4],
             min_luminance: 0.005,
@@ -673,15 +694,42 @@ mod tests {
             max_average: 400.0,
         }));
         for (stated, wanted) in [(1, PL_COLOR_PRIM_BT_709), (2, PL_COLOR_PRIM_BT_2020), (11, PL_COLOR_PRIM_DCI_P3), (12, PL_COLOR_PRIM_DISPLAY_P3)] {
-            let hdr = spec(stated, AVCOL_TRC_ARIB_STD_B67).hdr.unwrap();
-            assert_eq!((hdr.primaries, hdr.transfer), (wanted, PL_COLOR_TRC_HLG), "{stated}");
+            let color = spec(stated, AVCOL_TRC_ARIB_STD_B67);
+            assert_eq!((color.primaries, color.hdr.unwrap().transfer), (wanted, PL_COLOR_TRC_HLG), "{stated}");
         }
-        assert_eq!(color_of(AVCOL_SPC_BT2020_NCL, 0, (3840, 2160), None).hdr, None);
+    }
+
+    #[test]
+    fn films_without_hdr_keep_the_wide_colours_that_they_state() {
+        for (stated, wanted) in [
+            (1, PL_COLOR_PRIM_BT_709), (2, PL_COLOR_PRIM_BT_709), (5, PL_COLOR_PRIM_BT_709), (6, PL_COLOR_PRIM_BT_709),
+            (9, PL_COLOR_PRIM_BT_2020), (11, PL_COLOR_PRIM_DCI_P3), (12, PL_COLOR_PRIM_DISPLAY_P3),
+        ] {
+            let color = color_of(AVCOL_SPC_BT709, 0, stated, (1920, 1080), None);
+            assert_eq!((color.primaries, color.hdr), (wanted, None), "{stated}");
+        }
+    }
+
+    #[test]
+    fn the_place_of_the_colour_reaches_the_renderer() {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../player-media/tests/fixtures");
+        for (name, shift) in [
+            ("chroma-h264.mp4", [-0.5, -0.5]),
+            // Neither of these says it, and the second one has full range.
+            ("av1.mp4", [-0.5, 0.0]),
+            ("jpeg.mov", [0.0, 0.0]),
+        ] {
+            let mut decoder = VideoSession::open(format!("{fixtures}/{name}"), 0, HwRequest::None).unwrap();
+            let frame = decoder.drain_all().unwrap().into_iter().next().unwrap();
+            assert_eq!(PresentedFrame::from_frame(frame, 0.0, 0).unwrap().geometry.chroma_shift, shift, "{name}");
+        }
+        assert_eq!((1..=6).map(|location| chroma_shift(location, true)).collect::<Vec<_>>(),
+            [[-0.5, 0.0], [0.0, 0.0], [-0.5, -0.5], [0.0, -0.5], [-0.5, 0.5], [0.0, 0.5]]);
     }
 
     #[test]
     fn unstated_colors_go_by_the_size_of_the_picture() {
-        let system = |size| color_of(AVCOL_SPC_UNSPECIFIED, 0, size, None).system;
+        let system = |size| color_of(AVCOL_SPC_UNSPECIFIED, 0, 2, size, None).system;
         // A wide film can have fewer lines than television had.
         for size in [(1280, 720), (1280, 534), (1920, 1080), (720, 577)] {
             assert_eq!(system(size), PL_COLOR_SYSTEM_BT_709, "{size:?}");
@@ -689,7 +737,7 @@ mod tests {
         for size in [(720, 576), (720, 480), (1024, 576)] {
             assert_eq!(system(size), PL_COLOR_SYSTEM_BT_601, "{size:?}");
         }
-        assert_eq!(color_of(AVCOL_SPC_SMPTE170M, 0, (1920, 1080), None).system, PL_COLOR_SYSTEM_BT_601);
+        assert_eq!(color_of(AVCOL_SPC_SMPTE170M, 0, 2, (1920, 1080), None).system, PL_COLOR_SYSTEM_BT_601);
     }
 
     #[cfg(target_os = "macos")]
