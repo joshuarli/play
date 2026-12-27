@@ -662,7 +662,7 @@ enum WorkerCommand {
     SetPaused(bool),
     Seek(f64, SeekPrecision, u64),
     SeekBy(f64, SeekPrecision, u64),
-    Step { is_forward: bool, generation: u64 },
+    Step(i64, u64),
     SetSpeed(f64),
     SetVolume(f32),
     SetMuted(bool),
@@ -797,7 +797,7 @@ impl SchedulerEngine {
 
     /// To the next picture, or to the one before.
     pub fn step(&self, is_forward: bool) {
-        self.send(WorkerCommand::Step { is_forward, generation: self.next_seek() });
+        self.send(WorkerCommand::Step(if is_forward { 1 } else { -1 }, self.next_seek()));
     }
 
     fn next_seek(&self) -> u64 {
@@ -1201,7 +1201,7 @@ impl Worker {
             WorkerCommand::SeekBy(offset, precision, generation) => {
                 self.scheduler.send(Command::SeekBy(offset, precision, generation))
             }
-            WorkerCommand::Step { is_forward, generation } => self.scheduler.send(Command::Step { is_forward, generation }),
+            WorkerCommand::Step(count, generation) => self.scheduler.send(Command::Step(count, generation)),
             WorkerCommand::SetSpeed(speed) => self.scheduler.send(Command::SetSpeed(speed)),
             WorkerCommand::SetVolume(volume) => {
                 self.volume = volume;

@@ -1743,7 +1743,7 @@ mod tests {
             let picture = |h: &Harness| h.sim.video_output().delivered.last().unwrap().0;
             let mut shown = picture(&h);
             for (at, is_forward) in [[true; 9], [false; 9]].concat().into_iter().enumerate() {
-                h.sim.send(Command::Step { is_forward, generation: at as u64 + 2 });
+                h.sim.send(Command::Step(if is_forward { 1 } else { -1 }, at as u64 + 2));
                 h.step_checked(DT);
                 let wanted = shown + if is_forward { 1.0 / fps } else { -1.0 / fps };
                 shown = picture(&h);
@@ -1751,6 +1751,47 @@ mod tests {
                 assert!((h.sim.clock_position(h.now) - shown).abs() < 1.0 / fps, "{fps}, step {at}");
                 assert_eq!(h.stats().seek_completed_generation, at as u64 + 2);
             }
+        }
+    }
+
+    /// Presses that come while the player is busy with a slow seek are one piece of work, so that it ends soon after the
+    /// key is let go. Each still counts.
+    #[test]
+    fn steps_that_wait_become_one_seek() {
+        for fps in [24000.0 / 1001.0, 60.0] {
+            let mut h = Harness::new(FakeDemux::av(20.0, fps, 0.04).with_keyframes(5.0), true);
+            h.run(1, DT, &[]);
+            h.sim.send(Command::Pause(true));
+            h.sim.send(Command::Seek(9.0, SeekPrecision::Exact, 1));
+            h.step_checked(DT);
+            let picture = |h: &Harness| (h.sim.video_output().delivered.last().unwrap().0 * fps).round() as i64;
+            let mut generation = 1;
+            for (steps, wanted) in [(vec![1; 90], 90), (vec![-1; 90], -90), (vec![1, 1, 1, -1], 2), (vec![1, -1], 0), (vec![-1, -1], -2)] {
+                let (shown, seeks, reads) = (picture(&h), h.sim.demux().seeks, h.sim.demux().reads);
+                for step in &steps {
+                    generation += 1;
+                    h.sim.send(Command::Pause(true));
+                    h.sim.send(Command::Step(*step, generation));
+                }
+                h.step_checked(DT);
+                assert_eq!(picture(&h) - shown, wanted, "{fps} pictures a second");
+                assert_eq!(h.sim.demux().seeks - seeks, 1, "{fps}, {wanted} steps");
+                // Up to the picture, and then again from the keyframe before it, with the sound between.
+                let limit = (90.0 + 5.0 * fps) as usize * 3;
+                assert!(h.sim.demux().reads - reads < limit, "{fps}, {wanted} steps: {} reads", h.sim.demux().reads - reads);
+                assert_eq!(h.stats().seek_completed_generation, generation);
+            }
+            // Steps past the end stay at the last picture, and an absolute seek takes the place of steps that wait.
+            for _ in 0..2000 {
+                h.sim.send(Command::Step(1, generation));
+            }
+            h.step_checked(DT);
+            assert_eq!(picture(&h), (20.0 * fps).ceil() as i64 - 1);
+            let seeks = h.sim.demux().seeks;
+            h.sim.send(Command::Step(-1, generation));
+            h.sim.send(Command::Seek(3.0, SeekPrecision::Exact, generation));
+            h.step_checked(DT);
+            assert_eq!((picture(&h), h.sim.demux().seeks - seeks), ((3.0 * fps + 0.03).floor() as i64, 1));
         }
     }
 
