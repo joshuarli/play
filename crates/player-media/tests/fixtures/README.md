@@ -199,6 +199,14 @@ for side in left right mid; do
 done
 ```
 
+`mp3-in-even-chunks.avi` has 440 Hz in MP3, in chunks of 500 bytes. The frames of the sound have 72, so most chunks start and end inside of one:
+
+```sh
+ffmpeg -fflags +bitexact -f lavfi -i testsrc2=s=48x48:r=20:d=2 -c:v mpeg4 -q:v 31 -g 40 -flags +bitexact film.avi
+ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):s=16000:d=2.1" -c:a libmp3lame -b:a 16k -flags +bitexact -write_xing 0 -id3v2_version 0 sound.mp3
+python3 crates/player-media/tests/fixtures/even-chunks.py film.avi sound.mp3 mp3-in-even-chunks.avi
+```
+
 The `picture-*` files have pixels of 4:3, and most state colours. `picture-mpeg4.mkv` is turned by 90 degrees too. The encoder of `picture-mpeg4.*` leaves the colours to the container:
 
 ```sh

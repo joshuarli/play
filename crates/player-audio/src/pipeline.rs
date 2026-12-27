@@ -250,6 +250,19 @@ mod tests {
     }
 
     #[test]
+    fn mp3_in_even_chunks_of_an_avi_is_heard() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../player-media/tests/fixtures/mp3-in-even-chunks.avi");
+        let pcm = open(path, 16000).drain_all().expect("drains");
+        let sound: Vec<f32> = pcm.iter().step_by(open(path, 16000).target_layout().channels()).copied().collect();
+        // 55 frames with 576 samples.
+        assert_eq!(sound.len(), 31680);
+        for (at, part) in sound[2400..].chunks_exact(1600).enumerate() {
+            let rises = part.windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count();
+            assert!((43..=45).contains(&rises) && (rms(part) - 0.354).abs() < 0.03, "part {at}: {rises} waves, {}", rms(part));
+        }
+    }
+
+    #[test]
     fn channels_without_a_speaker_list_go_to_their_usual_side() {
         // Which side each channel is on: left, right, both or neither.
         for sides in ["LRLR", "LRBLR", "LRB-LR", "LRB-BLR", "LRB-LRLR"] {

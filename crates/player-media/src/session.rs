@@ -13,6 +13,7 @@ use player_core::local_file::{LocalFile, LocalFileError, SeekWhence};
 use symphonia::core::codecs::video::VideoLight;
 
 use crate::error::MediaError;
+use crate::mpa::Frames;
 use crate::picture;
 use crate::sys::*;
 
@@ -217,6 +218,10 @@ pub struct MediaSession {
     /// The stream and time of the packet that was read last.
     last_time: Option<(usize, i64)>,
     avi: Option<std::cell::RefCell<oxideav_avi::demuxer::AviDemuxer>>,
+    /// The tracks of an AVI whose chunks may not be frames.
+    avi_frames: Vec<(usize, Frames)>,
+    /// The frames that the last chunk ended and that aren't read yet.
+    avi_waiting: std::collections::VecDeque<Packet>,
     _no_send: PhantomData<*mut ()>,
 }
 
@@ -1013,6 +1018,8 @@ impl MediaSession {
                 symphonia_eof: false,
                 last_time: None,
                 avi: None,
+                avi_frames: Vec::new(),
+                avi_waiting: Default::default(),
                 _no_send: PhantomData,
             };
             return if is_known { Ok(session) } else { Err(session.none_readable()) };
@@ -1022,6 +1029,10 @@ impl MediaSession {
             let time_bases = avi.streams().iter().map(avi_time_base).collect();
             let opened = avi_opened_streams(&avi, &local);
             let is_known = !opened.is_empty();
+            let avi_frames = opened.iter()
+                .filter(|stream| matches!(stream.codec_name.as_str(), "mp1" | "mp2" | "mp3"))
+                .map(|stream| (stream.index, Frames::default()))
+                .collect();
             let session = Self {
                 context: ptr::null_mut(),
                 io_context: ptr::null_mut(),
@@ -1036,6 +1047,8 @@ impl MediaSession {
                 symphonia_eof: false,
                 last_time: None,
                 avi: Some(std::cell::RefCell::new(avi)),
+                avi_frames,
+                avi_waiting: Default::default(),
                 _no_send: PhantomData,
             };
             return if is_known { Ok(session) } else { Err(session.none_readable()) };
@@ -1164,6 +1177,8 @@ impl MediaSession {
             symphonia_eof: false,
             last_time: None,
             avi: None,
+            avi_frames: Vec::new(),
+            avi_waiting: Default::default(),
             _no_send: PhantomData,
         })
         }
@@ -1807,9 +1822,34 @@ impl MediaSession {
     }
 
     fn read_packet_avi(&mut self) -> Result<Packet, MediaError> {
+        loop {
+            if let Some(packet) = self.avi_waiting.pop_front() {
+                return Ok(packet);
+            }
+            let chunk = self.read_chunk_avi()?;
+            let Some((_, frames)) = self.avi_frames.iter_mut().find(|(index, _)| *index == chunk.stream_index) else {
+                return Ok(chunk);
+            };
+            let (num, den) = chunk.time_base;
+            let ticks = |seconds: f64| (num > 0).then(|| (seconds * f64::from(den) / f64::from(num)).round() as i64);
+            self.avi_waiting.extend(frames.push(&chunk.data, chunk.pts_seconds).into_iter().map(|frame| Packet {
+                pts_seconds: frame.pts_seconds,
+                dts_seconds: frame.pts_seconds,
+                duration_seconds: Some(frame.duration_seconds),
+                pts_ticks: frame.pts_seconds.and_then(ticks),
+                dts_ticks: frame.pts_seconds.and_then(ticks),
+                duration_ticks: ticks(frame.duration_seconds),
+                data: frame.data,
+                part: None,
+                ..chunk
+            }));
+        }
+    }
+
+    fn read_chunk_avi(&mut self) -> Result<Packet, MediaError> {
         use oxideav_core::Demuxer as _;
         let Some(demuxer) = self.avi.as_ref() else {
-            unreachable!("read_packet_avi requires an avi session")
+            unreachable!("read_chunk_avi requires an avi session")
         };
         let mut demuxer = demuxer.borrow_mut();
         let packet = match demuxer.next_packet() {
@@ -1971,6 +2011,10 @@ impl MediaSession {
             demuxer
                 .seek_to(stream_index, ts)
                 .map_err(|error| MediaError::Seek(error.to_string()))?;
+            self.avi_waiting.clear();
+            for (_, frames) in &mut self.avi_frames {
+                frames.reset();
+            }
             return Ok(());
         }
         if let Some(symphonia) = &self.symphonia {
@@ -2498,6 +2542,27 @@ mod tests {
     fn read_all(session: &mut MediaSession) -> Vec<(usize, Option<i64>, Vec<u8>)> {
         let packets = std::iter::from_fn(|| session.read_packet().ok());
         packets.map(|packet| (packet.stream_index, packet.pts_ticks, packet.data)).collect()
+    }
+
+    #[test]
+    fn mp3_in_even_chunks_of_an_avi_is_read_in_frames() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mp3-in-even-chunks.avi");
+        let mut session = MediaSession::open(path).expect("opens");
+        let sound = |packets: Vec<(usize, Option<i64>, Vec<u8>)>| packets.into_iter().filter(|packet| packet.0 == 1).collect::<Vec<_>>();
+        let all = sound(read_all(&mut session));
+        // The film has 4000 bytes of sound, and a frame has 72.
+        assert_eq!(all.len(), 55);
+        for (at, (_, time, data)) in all.iter().enumerate() {
+            assert!(data.len() == 72 && data.starts_with(&[0xff, 0xf3]), "frame {at}: {data:x?}");
+            // Times are counted in bytes.
+            assert!(time.is_some_and(|time| (time - 72 * at as i64).abs() <= 1), "frame {at} starts at {time:?}");
+        }
+        session.seek_seconds(0.0).expect("seeks");
+        assert!(sound(read_all(&mut session)) == all);
+        session.seek_seconds(1.5).expect("seeks");
+        session.read_packet().expect("a packet");
+        session.seek_seconds(0.0).expect("seeks");
+        assert!(sound(read_all(&mut session)) == all);
     }
 
     /// The second file is the first one cut off before its index, as an interrupted recording is.
