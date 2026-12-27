@@ -59,6 +59,9 @@ pub struct StsdAtom {
     settings: Vec<Settings>,
 }
 
+/// The most sample entries that a track is read with. A film that is joined from clips has one for each.
+const MAX_SAMPLE_ENTRIES: usize = 1024;
+
 /// What the samples of one of several sample entries need, given the decoder of another one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settings {
@@ -83,6 +86,11 @@ impl Atom for StsdAtom {
         let mut entries = vec![read_sample_entry(it)?];
 
         for _ in 1..num_entries {
+            // An entry can take 8 bytes in a file, and many times that here.
+            if entries.len() == MAX_SAMPLE_ENTRIES {
+                entries = vec![(SampleEntry::Other, entries[0].1)];
+                break;
+            }
             let Ok(entry) = read_sample_entry(it)
             else {
                 break;

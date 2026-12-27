@@ -3644,7 +3644,7 @@ mod tests {
         session.read_packet().expect("a packet follows");
 
         // One entry more is stated than there is.
-        let opened = |name: &str, change: &dyn Fn(&mut [u8])| {
+        let opened = |name: &str, change: &dyn Fn(&mut Vec<u8>)| {
             let mut bytes = std::fs::read(small(name)).expect("fixture reads");
             change(&mut bytes);
             let path = std::env::temp_dir().join(format!("play-entries-{}-{name}", std::process::id()));
@@ -3662,7 +3662,7 @@ mod tests {
         assert_eq!(kinds(&session.expect("opens")), [StreamKind::Video, StreamKind::Audio]);
 
         // The second clip can't be read without its settings, but that is no matter if no sample belongs to it.
-        let other = |bytes: &mut [u8]| {
+        let other = |bytes: &mut Vec<u8>| {
             let settings = last(bytes, b"avcC");
             bytes[settings..settings + 4].copy_from_slice(b"free");
         };
@@ -3675,6 +3675,61 @@ mod tests {
             bytes[table + 35] = 1;
         });
         assert_eq!(kinds(&session.expect("opens")), [StreamKind::Video]);
+
+        // Each clip can have an entry of its own, but a file of a few megabytes can't have a million.
+        for (count, is_readable) in [(1024usize, true), (1025, false)] {
+            let session = opened("two-settings-h264.mp4", &|bytes| {
+                let table = last(bytes, b"stsd");
+                let len = u32::from_be_bytes(bytes[table - 4..table].try_into().unwrap()) as usize;
+                let more = [0, 0, 0, 8, b'f', b'r', b'e', b'e'].repeat(count - 2);
+                for name in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+                    let size = last(bytes, name) - 4;
+                    let len = u32::from_be_bytes(bytes[size..size + 4].try_into().unwrap()) + more.len() as u32;
+                    bytes[size..size + 4].copy_from_slice(&len.to_be_bytes());
+                }
+                bytes[table + 8..table + 12].copy_from_slice(&(count as u32).to_be_bytes());
+                bytes.splice(table - 4 + len..table - 4 + len, more);
+            });
+            assert_eq!(session.is_ok(), is_readable, "{count} entries");
+        }
+    }
+
+    /// The fragments leave out how long a sample is. The defaults of the tracks are in another order than the tracks.
+    #[test]
+    fn the_defaults_of_a_fragmented_mp4_are_those_of_the_same_track() {
+        let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let places = |bytes: &[u8], name: &[u8]| -> Vec<usize> {
+            bytes.windows(4).enumerate().filter(|(_, word)| *word == name).map(|(at, _)| at).collect()
+        };
+        let path = std::env::temp_dir().join(format!("play-defaults-{}.mp4", std::process::id()));
+        let mut read = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).expect("writes");
+            let session = MediaSession::open(&path);
+            std::fs::remove_file(&path).expect("cleans up");
+            read_all(&mut session.expect("opens"))
+        };
+        let mut bytes = std::fs::read(small("late-sound-parts.mp4")).expect("fixture reads");
+        let right = read(&bytes);
+        assert!([0, 1].iter().all(|track| right.iter().any(|(index, _, _)| index == track)));
+
+        let defaults = places(&bytes, b"trex");
+        assert_eq!(defaults.iter().map(|at| word(&bytes, at + 8)).collect::<Vec<_>>(), [1, 2]);
+        for fragment in places(&bytes, b"tfhd") {
+            let (flags, track) = (word(&bytes, fragment + 4), word(&bytes, fragment + 8));
+            assert_eq!(flags & 0xb, 8, "of the first fields, only the length is there");
+            let end = fragment - 4 + word(&bytes, fragment - 4) as usize;
+            let len = bytes[fragment + 12..fragment + 16].to_vec();
+            bytes.copy_within(fragment + 16..end, fragment + 12);
+            bytes[fragment + 4..fragment + 8].copy_from_slice(&(flags & !8).to_be_bytes());
+            let default = defaults[track as usize - 1] + 16;
+            bytes[default..default + 4].copy_from_slice(&len);
+        }
+        assert!(read(&bytes) == right);
+
+        let second = bytes[defaults[1]..defaults[1] + 28].to_vec();
+        bytes.copy_within(defaults[0]..defaults[0] + 28, defaults[1]);
+        bytes[defaults[0]..defaults[0] + 28].copy_from_slice(&second);
+        assert!(read(&bytes) == right);
     }
 
     /// The tags of a file with these bytes, the number of its chapters, and its sound.

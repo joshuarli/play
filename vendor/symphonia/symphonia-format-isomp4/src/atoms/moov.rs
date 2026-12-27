@@ -51,7 +51,7 @@ impl Atom for MoovAtom {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         let mut mvhd = None;
         let mut traks = Vec::new();
-        let mut mvex = None;
+        let mut mvex: Option<MvexAtom> = None;
         let mut udta = None;
         let mut meta = None;
 
@@ -83,20 +83,22 @@ impl Atom for MoovAtom {
         };
 
         // If fragmented, the mvex atom should contain a trex atom for each trak atom in moov.
-        if let Some(mvex) = mvex.as_ref() {
-            // For each trak, find a matching trex atom using the track id.
-            for trak in traks.iter_mut() {
-                let trex = mvex.trexs.iter().find(|trex| trex.track_id == trak.tkhd.id);
+        if let Some(mvex) = mvex.as_mut() {
+            for (track_num, trak) in traks.iter_mut().enumerate() {
+                // Find a matching trex atom using the track id. They can be in another order than the
+                // tracks, but the segments find them by the number of the track.
+                let found = mvex.trexs.iter().position(|trex| trex.track_id == trak.tkhd.id);
 
-                let Some(trex) = trex
+                let Some(found) = found.filter(|_| track_num < mvex.trexs.len())
                 else {
                     warn!("missing trex atom for trak with id={}", trak.tkhd.id);
                     continue;
                 };
+                mvex.trexs.swap(track_num, found);
 
                 let stbl = &mut trak.mdia.minf.stbl;
                 if stbl.stsc.entries.is_empty() {
-                    stbl.stsd.select(&[trex.default_sample_desc_idx]);
+                    stbl.stsd.select(&[mvex.trexs[track_num].default_sample_desc_idx]);
                 }
             }
         }
