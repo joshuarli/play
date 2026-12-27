@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use art::Rgb;
-use canvas::{Canvas, Rect, truncate};
+use canvas::{Canvas, Rect, char_width, text_width, truncate};
 use term::{ArtMode, Key, ShutdownFlag, Terminal, detect_art_mode, read_key};
 
 const BG: Rgb = (10, 10, 14);
@@ -465,7 +465,7 @@ fn center_segments(canvas: &mut Canvas, y: usize, segments: &[(&str, Rgb)], bg: 
     }
     let total: usize = cleaned
         .iter()
-        .map(|(text, _)| text.chars().map(char_width).sum::<usize>())
+        .map(|(text, _)| text_width(text))
         .sum();
     if total > canvas.cols {
         let joined = cleaned
@@ -509,12 +509,10 @@ fn clock(seconds: f64) -> String {
         return "--:--".to_owned();
     }
     let seconds = seconds.round() as u64;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
-fn char_width(ch: char) -> usize {
-    use unicode_width::UnicodeWidthChar;
-    ch.width().unwrap_or(1).max(1)
+    match seconds / 3600 {
+        0 => format!("{}:{:02}", seconds / 60, seconds % 60),
+        hours => format!("{hours}:{:02}:{:02}", seconds / 60 % 60, seconds % 60),
+    }
 }
 
 #[cfg(test)]
@@ -616,6 +614,9 @@ mod tests {
     fn clock_formats_and_rejects_unknown_durations() {
         assert_eq!(clock(102.0), "1:42");
         assert_eq!(clock(0.0), "0:00");
+        assert_eq!(clock(3599.4), "59:59");
+        assert_eq!(clock(3599.6), "1:00:00");
+        assert_eq!(clock(20.0 * 3600.0 + 65.0), "20:01:05");
         assert_eq!(clock(f64::NAN), "--:--");
         assert_eq!(clock(-1.0), "--:--");
     }
@@ -625,6 +626,18 @@ mod tests {
         let mut model = model(&"X".repeat(200));
         let (canvas, _) = model.frame(80, 24, ArtMode::Blocks);
         assert!(canvas.render(None).contains('…'));
+    }
+
+    /// Hindi, and names that a Mac wrote, have marks of their own over the letters.
+    #[test]
+    fn marks_over_letters_take_no_room() {
+        let title = "कु ".repeat(24) + "Cafe\u{301}";
+        let mut model = model(&title);
+        let (canvas, _) = model.frame(60, 24, ArtMode::Blocks);
+        let row = (0..24).find(|row| line(&canvas, *row).contains("Caf")).expect("the whole title");
+        let cells = &canvas.cells[row * 60..][..60];
+        assert_eq!(cells.iter().position(|cell| cell.ch != ' '), Some((60 - 52) / 2), "it is in the middle");
+        assert!(canvas.render(None).contains("e\u{301}\u{1b}["));
     }
 
     #[test]
