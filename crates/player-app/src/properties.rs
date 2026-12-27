@@ -722,7 +722,7 @@ fn video_params(probe: &Option<Probe>, presented: Option<(u32, u32, player_outpu
     } else {
         let metadata = probe.video_geometry;
         (stream.width.max(0) as i64, stream.height.max(0) as i64,
-            player_output::VideoGeometry { pixel_aspect: metadata.pixel_aspect, rotation: metadata.rotation })
+            player_output::VideoGeometry { pixel_aspect: metadata.pixel_aspect, rotation: metadata.rotation, ..Default::default() })
     };
     let display_width = (width as f64 * geometry.pixel_aspect).round() as i64;
     let (dw, dh) = if geometry.rotation == 90 || geometry.rotation == 270 {

@@ -25,6 +25,15 @@ impl PixelLayout {
         }
     }
 
+    /// Whether there are fewer samples of colour across and down than of brightness.
+    fn has_less_color(self) -> [bool; 2] {
+        match self {
+            Self::Yuv420 | Self::Yuv420p10 | Self::P010 | Self::Nv12 | Self::Nv21 => [true, true],
+            Self::Yuv422 | Self::Yuv422p10 => [true, false],
+            Self::Yuv444 | Self::Yuv444p10 | Self::Rgb24 | Self::Rgba8 => [false, false],
+        }
+    }
+
     fn color_depth(self) -> c_int {
         if self.storage_depth() == 16 { 10 } else { 8 }
     }
@@ -34,14 +43,14 @@ impl PixelLayout {
 pub struct ColorSpec {
     pub system: c_int,
     pub levels: c_int,
-    /// `None` is a picture without high dynamic range, in the colours of BT.709.
+    pub primaries: c_int,
+    /// `None` is a picture without high dynamic range.
     pub hdr: Option<HdrSpec>,
 }
 
 /// How bright and how colourful a picture with high dynamic range is. 0 is unknown.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HdrSpec {
-    pub primaries: c_int,
     pub transfer: c_int,
     /// Where the red, green, blue and white of the display that it was made on lie.
     pub display_primaries: [[f32; 2]; 4],
@@ -54,9 +63,9 @@ pub struct HdrSpec {
 }
 
 impl HdrSpec {
-    fn color_space(self) -> sys::PlColorSpace {
+    fn color_space(self, primaries: c_int) -> sys::PlColorSpace {
         sys::PlColorSpace {
-            primaries: self.primaries,
+            primaries,
             transfer: self.transfer,
             hdr: sys::PlHdrMetadata {
                 prim: self.display_primaries,
@@ -75,6 +84,7 @@ impl ColorSpec {
         ColorSpec {
             system: sys::PL_COLOR_SYSTEM_BT_709,
             levels: sys::PL_COLOR_LEVELS_FULL,
+            primaries: sys::PL_COLOR_PRIM_BT_709,
             hdr: None,
         }
     }
@@ -106,10 +116,13 @@ pub struct Overlay<'a> {
 pub struct VideoGeometry {
     pub pixel_aspect: f64,
     pub rotation: u16,
+    /// How far right of and below the middle of a block of pixels its sample of colour lies, in pixels, for layouts
+    /// with fewer samples of colour.
+    pub chroma_shift: [f32; 2],
 }
 
 impl Default for VideoGeometry {
-    fn default() -> Self { Self { pixel_aspect: 1.0, rotation: 0 } }
+    fn default() -> Self { Self { pixel_aspect: 1.0, rotation: 0, chroma_shift: [0.0; 2] } }
 }
 
 impl VideoGeometry {
@@ -385,10 +398,10 @@ fn render_planes(
             dovi: core::ptr::null(),
         },
         color: color.hdr.map_or(sys::PlColorSpace {
-            primaries: sys::PL_COLOR_PRIM_BT_709,
+            primaries: color.primaries,
             transfer: sys::PL_COLOR_TRC_SRGB,
             hdr: sys::PlHdrMetadata::NONE,
-        }, HdrSpec::color_space),
+        }, |hdr| hdr.color_space(color.primaries)),
         icc: core::ptr::null_mut(),
         profile: sys::PlIccProfile {
             data: core::ptr::null(),
@@ -462,15 +475,21 @@ fn render_planes(
         frame.overlays = &overlay_image;
         frame.num_overlays = 1;
     }
-    for (slot, (tex, spec)) in frame.planes.iter_mut().zip(texs.iter().zip(specs.iter())).take(4) {
+    let [is_less_across, is_less_down] = layout.has_less_color();
+    let color_shift = [
+        if is_less_across { geometry.chroma_shift[0] } else { 0.0 },
+        if is_less_down { geometry.chroma_shift[1] } else { 0.0 },
+    ];
+    for (index, (slot, (tex, spec))) in frame.planes.iter_mut().zip(texs.iter().zip(specs.iter())).take(4).enumerate() {
+        let [shift_x, shift_y] = if index == 0 { [0.0; 2] } else { color_shift };
         *slot = sys::PlPlane {
             texture: *tex,
             address_mode: sys::PL_TEX_ADDRESS_CLAMP,
             flipped: false,
             components: spec.components,
             component_mapping: spec.mapping,
-            shift_x: 0.0,
-            shift_y: 0.0,
+            shift_x,
+            shift_y,
         };
     }
     let mut target_frame = crate::render::target_frame(target, target_width, target_height, flipped);
@@ -557,18 +576,18 @@ mod tests {
 
     #[test]
     fn anamorphic_rotation_fits_in_display_coordinates() {
-        let geometry = VideoGeometry { pixel_aspect: 2.0, rotation: 90 };
+        let geometry = VideoGeometry { pixel_aspect: 2.0, rotation: 90, ..VideoGeometry::default() };
         assert_eq!(geometry.display_size(64, 32), (32, 128));
         let crop = fit_crop((64, 32), (200, 200), false, geometry);
         assert_eq!((crop.x0, crop.y0, crop.x1, crop.y1), (75.0, 0.0, 125.0, 200.0));
-        let plain = VideoGeometry { pixel_aspect: 2.0, rotation: 0 };
+        let plain = VideoGeometry { pixel_aspect: 2.0, ..VideoGeometry::default() };
         let crop = fit_crop((64, 32), (200, 200), false, plain);
         assert_eq!((crop.x0, crop.y0, crop.x1, crop.y1), (0.0, 75.0, 200.0, 125.0));
     }
 
     #[test]
     fn display_size_applies_aspect_with_rounding_and_swaps_for_quarter_turns() {
-        let size = |pixel_aspect, rotation| VideoGeometry { pixel_aspect, rotation }.display_size(5, 3);
+        let size = |pixel_aspect, rotation| VideoGeometry { pixel_aspect, rotation, ..VideoGeometry::default() }.display_size(5, 3);
         assert_eq!(size(1.0, 0), (5, 3));
         assert_eq!(size(1.0, 180), (5, 3));
         assert_eq!(size(1.0, 90), (3, 5));
@@ -583,7 +602,7 @@ mod tests {
         let (gpu, renderer) = setup(open);
         let pixels: Vec<u8> = (0..16).flat_map(|index| [64 + index as u8 * 8, 128, 192 - index as u8 * 8, 255]).collect();
         let planes = [Plane { data: &pixels, stride: 16, width: 4, height: 4 }];
-        let limited = ColorSpec { system: sys::PL_COLOR_SYSTEM_BT_601, levels: sys::PL_COLOR_LEVELS_LIMITED, hdr: None };
+        let limited = ColorSpec { system: sys::PL_COLOR_SYSTEM_BT_601, levels: sys::PL_COLOR_LEVELS_LIMITED, ..ColorSpec::bt709_full() };
         let render = |color| {
             render_frame(&gpu, &renderer, FrameSpec::new(PixelLayout::Rgba8, color), &planes, (4, 4), None).unwrap()
         };
@@ -607,7 +626,7 @@ mod tests {
         let planes = [Plane { data: &pixels, stride: 256, width: 64, height: 32 }];
         let image = render_frame(&gpu, &renderer,
             FrameSpec::new(PixelLayout::Rgba8, ColorSpec::bt709_full())
-                .with_geometry(VideoGeometry { pixel_aspect: 2.0, rotation: 270 }),
+                .with_geometry(VideoGeometry { pixel_aspect: 2.0, rotation: 270, ..VideoGeometry::default() }),
             &planes, (32, 128), None).unwrap();
         let at = |x: usize, y: usize| &image[(y * 32 + x) * 4..][..3];
         assert!(at(8, 16)[1] > 200 && at(8, 16)[0] < 30, "top left: {:?}", at(8, 16));
@@ -882,6 +901,41 @@ mod tests {
         assert!(worst <= 4, "rgba deviates: {worst}");
     }
 
+    fn colours_lie_where_the_film_says(open: OpenGpu) {
+        let (gpu, renderer) = setup(open);
+        let luma = vec![128u8; 64 * 64];
+        let grey = vec![128u8; 64 * 64];
+        // Red begins in the middle, across or down.
+        let red = |width: usize, height: usize, is_down: bool| -> Vec<u8> {
+            let is_red = |at: usize| if is_down { at / width >= height / 2 } else { at % width >= width / 2 };
+            (0..width * height).map(|at| if is_red(at) { 208 } else { 128 }).collect()
+        };
+        for (layout, width, height, across, down) in [
+            (PixelLayout::Yuv420, 32, 32, 0.5, 0.5),
+            (PixelLayout::Yuv422, 32, 64, 0.5, 0.0),
+            (PixelLayout::Yuv444, 64, 64, 0.0, 0.0),
+        ] {
+            for (is_down, expected) in [(false, across), (true, down)] {
+                let red = red(width, height, is_down);
+                let planes = [
+                    Plane { data: &luma, stride: 64, width: 64, height: 64 },
+                    Plane { data: &grey, stride: width, width: width as c_int, height: height as c_int },
+                    Plane { data: &red, stride: width, width: width as c_int, height: height as c_int },
+                ];
+                // How many pixels of a row or a column through the middle are red, in parts.
+                let reds = |chroma_shift| {
+                    let spec = FrameSpec::new(layout, ColorSpec::bt709_full())
+                        .with_geometry(VideoGeometry { chroma_shift, ..VideoGeometry::default() });
+                    let image = render_frame(&gpu, &renderer, spec, &planes, (64, 64), None).unwrap();
+                    let at = |index: usize| f64::from(image[if is_down { index * 64 + 32 } else { 32 * 64 + index } * 4]);
+                    (8..56).map(|index| (at(index) - at(8)) / (at(55) - at(8))).sum::<f64>()
+                };
+                let moved = reds([-0.5, -0.5]) - reds([0.0, 0.0]);
+                assert!((moved - expected).abs() < 0.1, "{layout:?} moved by {moved}, down: {is_down}");
+            }
+        }
+    }
+
     /// Columns of grey with these candela per square metre, coded as PQ, and one with text over its middle.
     fn hdr_columns(open: OpenGpu, hdr: Option<HdrSpec>, lights: &[f64], text: Option<&Overlay>) -> Vec<u8> {
         let (gpu, renderer) = setup(open);
@@ -899,13 +953,12 @@ mod tests {
             Plane { data: &chroma, stride: 64, width: 32, height: 32 },
             Plane { data: &chroma, stride: 64, width: 32, height: 32 },
         ];
-        let color = ColorSpec { system: sys::PL_COLOR_SYSTEM_BT_2020_NC, levels: sys::PL_COLOR_LEVELS_LIMITED, hdr };
+        let color = ColorSpec { system: sys::PL_COLOR_SYSTEM_BT_2020_NC, levels: sys::PL_COLOR_LEVELS_LIMITED, primaries: sys::PL_COLOR_PRIM_BT_2020, hdr };
         let image = render_frame(&gpu, &renderer, FrameSpec::new(PixelLayout::Yuv420p10, color), &planes, (64, 64), text).unwrap();
         (0..lights.len()).map(|column| image[(32 * 64 + (2 * column + 1) * 32 / lights.len()) * 4]).collect()
     }
 
     const PQ: HdrSpec = HdrSpec {
-        primaries: sys::PL_COLOR_PRIM_BT_2020,
         transfer: sys::PL_COLOR_TRC_PQ,
         display_primaries: [[0.0; 2]; 4],
         min_luminance: 0.0,
@@ -981,6 +1034,7 @@ mod tests {
     }
 
     gpu_tests!(
+        colours_lie_where_the_film_says,
         hdr_pictures_fit_an_ordinary_screen,
         text_over_an_hdr_picture_stays_white,
         rgb_layouts_ignore_the_source_range_and_matrix,

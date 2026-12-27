@@ -241,3 +241,12 @@ add("hdr-vp9.mp4", b"vp09", b"SmDm" + pack(">I8H2I", 0, *parts, 1000 << 8, 82), 
 '
 ffmpeg -fflags +bitexact -i hdr-hevc.mp4 -c copy hdr-hevc.mkv
 ```
+
+The `chroma-*` files say that the samples of colour lie at the top left, as in most films with high dynamic range:
+
+```sh
+small=(-f lavfi -i "color=0x808080:s=64x64:r=10:d=0.2" -flags:v +bitexact -pix_fmt yuv420p)
+ffmpeg -fflags +bitexact "${small[@]}" -c:v libx264 -x264-params info=0:chromaloc=2 chroma-h264.mp4
+ffmpeg -fflags +bitexact "${small[@]}" -c:v libx265 -tag:v hvc1 -x265-params info=0:chromaloc=2 chroma-hevc.mp4
+ffmpeg -fflags +bitexact "${small[@]}" -c:v libsvtav1 -svtav1-params chroma-sample-position=topleft chroma-av1.mp4
+```
