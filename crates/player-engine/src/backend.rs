@@ -53,7 +53,9 @@ impl EngineDemux {
         let mut audio = Vec::new();
         let mut selected_video = None;
         let mut subs = Vec::new();
-        for stream in crate::tracks::readable(&mut session)?.streams {
+        let streams = crate::tracks::readable(&mut session)?.streams;
+        let selected = crate::tracks::starting(streams.iter().filter(|stream| stream.kind == MediaKind::Audio));
+        for stream in streams {
             match stream.kind {
                 MediaKind::Video
                     if include_video && !stream.attached && selected_video.is_none() =>
@@ -65,7 +67,7 @@ impl EngineDemux {
                 _ => {}
             }
         }
-        let selected = audio.first().copied();
+        let selected = selected.and_then(|position| audio.get(position)).copied();
         if selected.is_none() && !include_video {
             return Err(format!("{} has no audio stream", path.display()));
         }
@@ -664,10 +666,6 @@ impl SchedulerEngine {
         self.send(WorkerCommand::SelectSub(selected));
     }
 
-    pub fn select_sub_position(&self, position: usize) {
-        self.select_sub(Some(position));
-    }
-
     pub fn add_sub(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(WorkerCommand::AddSub(path.as_ref().to_owned(), reply_tx));
@@ -909,6 +907,7 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
         status.video_height = video_height;
         status.audio_output = audio_output;
         status.video_output = video_output;
+        status.tracks = track_list(&worker.scheduler);
     });
     if ready.send(Ok(())).is_err() {
         guard.clean = true;
@@ -1138,6 +1137,7 @@ fn track_list(scheduler: &EngineScheduler) -> Vec<TrackInfo> {
             language: info.as_ref().and_then(|info| info.language.clone()),
             title: info.as_ref().and_then(|info| info.title.clone()),
             selected: *stream == demux.selected_audio(),
+            default: info.is_some_and(|info| info.default),
             external: false,
             sub_index: None,
         });
@@ -1158,6 +1158,7 @@ fn track_list(scheduler: &EngineScheduler) -> Vec<TrackInfo> {
             language: None,
             title: None,
             selected: true,
+            default: true,
             external: false,
             sub_index: None,
         });
@@ -1184,6 +1185,7 @@ fn track_list(scheduler: &EngineScheduler) -> Vec<TrackInfo> {
             language: info.as_ref().and_then(|info| info.language.clone()),
             title: info.as_ref().and_then(|info| info.title.clone()),
             selected: position.is_some_and(|index| scheduler.selected_sub() == Some(index)),
+            default: info.is_some_and(|info| info.default),
             external: false,
             sub_index: position,
         });
@@ -1202,6 +1204,7 @@ fn track_list(scheduler: &EngineScheduler) -> Vec<TrackInfo> {
             language: sub.source().language.clone(),
             title: sub.source().title.clone(),
             selected: scheduler.selected_sub() == Some(offset),
+            default: false,
             external: true,
             sub_index: Some(offset),
         });

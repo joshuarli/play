@@ -65,23 +65,16 @@ impl EngineBackend {
         self.engine.add_sub(path)
     }
 
-    pub fn select_sub_position(&self, position: usize) {
-        self.engine.select_sub_position(position);
-    }
-
     pub fn deselect_sub(&self) {
         self.engine.select_sub(None);
     }
 
-    pub fn select_first_sub(&self) {
-        let first = self
-            .engine
-            .snapshot()
-            .tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Subtitle)
-            .find_map(|track| track.sub_index);
-        self.engine.select_sub(first);
+    /// Selects the first subtitles that the file marks as the ones to start with, or else the first.
+    pub fn select_starting_sub(&self) {
+        let tracks = self.engine.snapshot().tracks;
+        let subs = || tracks.iter().filter(|track| track.kind == TrackKind::Subtitle && track.sub_index.is_some());
+        let track = subs().find(|track| track.default).or_else(|| subs().next());
+        self.engine.select_sub(track.and_then(|track| track.sub_index));
     }
 
     pub fn select_sub_id(&self, id: i64) -> Result<(), String> {
@@ -276,7 +269,7 @@ mod tests {
                 .iter()
                 .all(|track| track.kind != TrackKind::Subtitle || !track.selected)
         });
-        backend.select_first_sub();
+        backend.select_starting_sub();
         poll_while(&mut backend, |status| {
             status
                 .tracks

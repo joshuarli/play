@@ -39,6 +39,8 @@ pub struct TrackInfo {
     pub language: Option<String>,
     pub title: Option<String>,
     pub selected: bool,
+    /// Whether the file marks it as one to start with.
+    pub default: bool,
     pub external: bool,
     /// Position in the scheduler's subtitle list; `None` for subtitle
     /// streams in a format the player does not read.

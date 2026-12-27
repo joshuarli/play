@@ -60,6 +60,16 @@ ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${common[@]}" -c:a aac -
 ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${sound[@]}" -map 0 -map 1 -map 2 "${common[@]}" -c:a:0 ac3 -b:a:0 32k -c:a:1 aac -b:a:1 16k two-sounds.mkv
 ```
 
+`second-tracks.*` mark their second sound as the one to start with, and the MKV its second subtitles too:
+
+```sh
+line() { printf '1\n00:00:00,000 --> 00:00:00,400\n%s\n' "$1" > "$1.srt"; }
+line first; line second
+marks=(-map 0 -map 1 -map 2 "${common[@]}" -disposition:a:0 0 -disposition:a:1 default)
+ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${sound[@]}" -i first.srt -i second.srt "${marks[@]}" -map 3 -map 4 -c:a:0 libopus -b:a:0 6k -c:a:1 aac -b:a:1 16k -c:s srt -disposition:s:0 0 -disposition:s:1 default second-tracks.mkv
+ffmpeg -fflags +bitexact "${picture[@]}" "${sound[@]}" "${sound[@]}" "${marks[@]}" -c:a:0 alac -c:a:1 aac -b:a:1 16k second-tracks.mp4
+```
+
 Two have an AC-3 track that is three times as long as the rest, which Play leaves out:
 
 ```sh

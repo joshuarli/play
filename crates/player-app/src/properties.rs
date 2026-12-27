@@ -138,7 +138,7 @@ pub fn get(app: &App, name: &str) -> Result<NativeValue, String> {
         "video-format" => Ok(NativeValue::String("yuv420p".to_owned())),
         "audio-format" => Ok(NativeValue::String("floatp".to_owned())),
         "video-out-params" => Ok(video_params(&app.probe, app.presented_video_geometry())),
-        "audio-out-params" => Ok(audio_params(&app.probe)),
+        "audio-out-params" => Ok(audio_params(app)),
         "idle-active" => Ok(NativeValue::Bool(app.backend.is_none())),
         "core-idle" => Ok(NativeValue::Bool(app.backend.is_none())),
         "keep-open" => Ok(NativeValue::Bool(app.options.keep_open)),
@@ -183,14 +183,14 @@ pub fn get(app: &App, name: &str) -> Result<NativeValue, String> {
                 .unwrap_or_else(|| aid(&status))
         }),
         "sub-visibility" => Ok(NativeValue::Bool(
-            app.backend.as_ref().is_none_or(|backend| backend.sub_visible()),
+            app.subs_visible,
         )),
         "video-codec" => Ok(NativeValue::String(codec(&app.probe, StreamKind::Video))),
-        "audio-codec" => Ok(NativeValue::String(codec(&app.probe, StreamKind::Audio))),
+        "audio-codec" => Ok(NativeValue::String(app.audio_stream().map(|stream| stream.codec_name.clone()).unwrap_or_default())),
         "width" => Ok(NativeValue::Int(video_dimension(&app.probe, 0))),
         "height" => Ok(NativeValue::Int(video_dimension(&app.probe, 1))),
         "video-params" => Ok(video_params(&app.probe, app.presented_video_geometry())),
-        "audio-params" => Ok(audio_params(&app.probe)),
+        "audio-params" => Ok(audio_params(app)),
         "file-format" => Ok(NativeValue::String(
             app.probe.as_ref().map(|probe| probe.format.clone()).unwrap_or_default(),
         )),
@@ -349,7 +349,7 @@ pub fn set(app: &mut App, name: &str, value: &NativeValue) -> Result<(), String>
         ("sid", NativeValue::Bool(false)) => app.select_sub(None),
         ("sid", NativeValue::String(name)) => match name.as_str() {
             "auto" => {
-                app.select_first_sub();
+                app.select_starting_sub();
                 Ok(())
             }
             "no" | "off" | "none" => app.select_sub(None),
@@ -791,15 +791,12 @@ fn video_params(probe: &Option<Probe>, presented: Option<(u32, u32, player_outpu
     ])
 }
 
-fn audio_params(probe: &Option<Probe>) -> NativeValue {
-    let Some(stream) = probe
-        .as_ref()
-        .and_then(|probe| probe.streams.iter().find(|stream| stream.kind == StreamKind::Audio))
-    else {
+fn audio_params(app: &App) -> NativeValue {
+    let Some(stream) = app.audio_stream() else {
         return NativeValue::Map(Vec::new());
     };
     let (channels, hr_channels) =
-        channel_names(&probe_format(probe), stream.channels, stream.channel_mask);
+        channel_names(&probe_format(&app.probe), stream.channels, stream.channel_mask);
     NativeValue::Map(vec![
         ("channel-count".to_owned(), NativeValue::Int(stream.channels as i64)),
         ("channels".to_owned(), NativeValue::String(channels)),
