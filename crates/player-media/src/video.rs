@@ -794,6 +794,30 @@ struct Mpeg4State {
     ready: std::collections::VecDeque<VideoFrame>,
     extradata: Vec<u8>,
     pts_queue: Vec<i64>,
+    /// How many more pictures than packets there were. Each has a stand-in in a later packet.
+    ahead: usize,
+}
+
+/// The longest packet of MPEG-4 that is taken for a stand-in, as in FFmpeg.
+const MAX_STAND_IN_BYTES: usize = 19;
+
+impl Mpeg4State {
+    /// Whether this packet only stands in for a picture that came in an earlier one.
+    ///
+    /// AVI was made for one picture per packet, in the order in which they are shown. So DivX 5 and Xvid put a B-frame
+    /// into the packet of the later picture that it needs, and an empty picture into the packet that is then left over.
+    fn is_stand_in(&mut self, data: &[u8]) -> bool {
+        let mut pictures = data.windows(4).enumerate().filter(|(_, word)| *word == [0, 0, 1, 0xb6]).map(|(at, _)| at);
+        let Some(first) = pictures.next() else { return false };
+        let more = pictures.count();
+        let is_b_frame = data.get(first + 4).is_some_and(|byte| byte >> 6 == 0b10);
+        if more == 0 && self.ahead > 0 && !is_b_frame && data.len() - first <= MAX_STAND_IN_BYTES {
+            self.ahead -= 1;
+            return true;
+        }
+        self.ahead += more;
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1195,7 +1219,7 @@ impl VideoSession {
             return Ok(VideoSession {
                 session,
                 stream_index,
-                decoder: Decoder::Mpeg4(Box::new(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone(), pts_queue: Vec::new() })),
+                decoder: Decoder::Mpeg4(Box::new(Mpeg4State { decoder, ready: std::collections::VecDeque::new(), extradata: info.extradata.clone(), pts_queue: Vec::new(), ahead: 0 })),
                 native_colorspace: info.color_space,
                 native_color_range: info.color_range,
                 hdr: StreamHdr::of(info),
@@ -1594,6 +1618,9 @@ impl VideoSession {
                 if let Some(pts) = pts_ticks {
                     let at = state.pts_queue.partition_point(|&value| value < pts);
                     state.pts_queue.insert(at, pts);
+                }
+                if state.is_stand_in(data) {
+                    return Ok(true);
                 }
                 state.decoder.decode_with_pts(data, pts_ticks).map_err(|error| {
                     // No picture comes for this time, and a later one must not take it.
@@ -2240,6 +2267,7 @@ impl VideoSession {
                         state.decoder = fresh;
                         state.ready.clear();
                         state.pts_queue.clear();
+                        state.ahead = 0;
                     }
                     Ok(())
                 }
@@ -3234,6 +3262,64 @@ mod tests {
         garbage.extend(std::iter::repeat_n(0xFFu8, 64));
         assert!(mpeg4_decoder(&garbage).is_err(), "invalid VOL header must fail priming");
         assert!(mpeg4_decoder(&[]).is_ok(), "empty extradata needs no priming");
+    }
+
+    /// Puts B-frames into the packet of the picture before them. An empty picture takes the packet that is left over.
+    #[test]
+    fn mpeg4_with_packed_b_frames_gives_each_picture_once() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/b-frames.avi");
+        let packets: Vec<Vec<u8>> = {
+            let mut session = MediaSession::open(path).expect("opens");
+            std::iter::from_fn(|| session.read_packet().ok()).map(|packet| packet.data.to_vec()).collect()
+        };
+        assert_eq!(packets.len(), 25);
+        let is_b = |data: &[u8]| {
+            let at = data.windows(4).position(|word| word == [0, 0, 1, 0xb6]).expect("a picture");
+            data[at + 4] >> 6 == 0b10
+        };
+        let empty = [0, 0, 1, 0xb6, 0b0101_0000, 0b1000_1111];
+        let mut packed: Vec<Vec<u8>> = Vec::new();
+        let mut follows = packets.iter().peekable();
+        while let Some(packet) = follows.next() {
+            let Some(first) = follows.next_if(|next| is_b(next)) else {
+                packed.push(packet.clone());
+                continue;
+            };
+            packed.push([packet.as_slice(), first].concat());
+            while let Some(next) = follows.next_if(|next| is_b(next)) {
+                packed.push(next.clone());
+            }
+            packed.push(empty.to_vec());
+        }
+        assert_eq!(packed.len(), 25);
+        assert_eq!(packed.iter().filter(|packet| **packet == empty).count(), 8);
+
+        let mut session = VideoSession::open(path, 0, HwRequest::None).expect("opens");
+        let mut decode = |packets: &[Vec<u8>], first: i64| {
+            session.reset().expect("resets");
+            let mut pictures = Vec::new();
+            let mut take = |session: &mut VideoSession| {
+                while let Some(frame) = session.receive().expect("a picture") {
+                    pictures.push((frame.pts_ticks(), trimmed_planes(&frame)));
+                }
+            };
+            for (at, data) in (first..).zip(packets) {
+                // A B-frame can lack the picture before it after a seek.
+                let _ = session.send_ticks(data, Some(at));
+                take(&mut session);
+            }
+            session.drain().expect("drains");
+            take(&mut session);
+            pictures
+        };
+        let plain = decode(&packets, 0);
+        assert_eq!(plain.iter().map(|(at, _)| *at).collect::<Vec<_>>(), (0..25).collect::<Vec<_>>());
+        assert!(decode(&packed, 0) == plain, "the same pictures at the same times");
+        // The second I-frame is in the 14th packet.
+        let after_seek = decode(&packed[13..], 13);
+        let at = after_seek.iter().map(|(at, _)| *at).collect::<Vec<_>>();
+        assert!(at.is_sorted_by(|a, b| a < b) && at.len() >= 10, "{at:?}");
+        assert!(after_seek[after_seek.len() - 9..] == plain[16..], "the same pictures after a seek: {at:?}");
     }
 
     /// The film is 50x38, in blocks that make 64x48. It is dark on the left and bright on the right.
