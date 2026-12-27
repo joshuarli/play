@@ -1754,6 +1754,48 @@ mod tests {
         }
     }
 
+    /// Beyond the end the time stays at the end, so that one press back gets back into the file.
+    #[test]
+    fn a_seek_beyond_the_end_lands_on_it() {
+        let to = |target, generation| Command::Seek(target, SeekPrecision::Exact, generation);
+        // The pictures here don't state how long they last.
+        for (demux, end) in [
+            (FakeDemux::av(4.0, 25.0, 0.04), 4.0),
+            (FakeDemux::av(4.0, 25.0, 0.0), 3.96),
+            (FakeDemux::av(4.0, 0.0, 0.04), 4.0),
+            (FakeDemux::av(4.0, 25.0, 0.04).with_failing_seeks(&[true]), 4.0),
+        ] {
+            let mut h = Harness::new(demux.with_keyframes(1.0), true);
+            h.run(1, DT, &[]);
+            h.sim.send(Command::Pause(true));
+            h.step_checked(DT);
+            for (generation, target) in [(1, 60.0), (2, 4.5)] {
+                h.sim.send(to(target, generation));
+                h.step_checked(DT);
+                assert!((h.sim.clock_position(h.now) - end).abs() < 1e-6, "{target}: {}", h.sim.clock_position(h.now));
+                assert_eq!(h.stats().seek_completed_generation, generation);
+                assert!(h.stats().last_presented_pts_ns.is_none_or(|shown| (shown as f64 / 1e9 - 3.96).abs() < 1e-6));
+            }
+            h.sim.send(Command::Step(1, 3));
+            h.step_checked(DT);
+            assert!((h.sim.clock_position(h.now) - end).abs() < 1e-6, "a step on: {}", h.sim.clock_position(h.now));
+            h.sim.send(Command::Pause(false));
+            for _ in 0..50 {
+                h.step_checked(DT);
+            }
+            assert_eq!(h.sim.state(), State::Ended);
+        }
+        // Within the last picture, such as a slide, the time is the one that was asked for.
+        let mut slides = FakeDemux::av(4.0, 0.5, 0.0);
+        slides.script.iter_mut().for_each(|packet| packet.duration = Some(2.0));
+        let mut h = Harness::new(slides, true);
+        h.run(1, DT, &[]);
+        h.sim.send(Command::Pause(true));
+        h.sim.send(to(3.0, 1));
+        h.step_checked(DT);
+        assert!((h.sim.clock_position(h.now) - 3.0).abs() < 1e-6, "{}", h.sim.clock_position(h.now));
+    }
+
     /// Presses that come while the player is busy with a slow seek are one piece of work, so that it ends soon after the
     /// key is let go. Each still counts.
     #[test]
