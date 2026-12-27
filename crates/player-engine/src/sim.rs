@@ -1679,6 +1679,28 @@ mod tests {
     }
 
     #[test]
+    fn the_sound_can_be_changed_after_the_file_is_read_to_its_end() {
+        for (command, is_off) in [(Command::SwitchAudio(1), false), (Command::DisableAudio, true)] {
+            let mut h = Harness::new(FakeDemux::build(3.0, 25.0, 0.04, 2, false, false), false);
+            h.run(1, DT, &[]);
+            while h.sim.state() == State::Playing {
+                h.step_checked(DT);
+            }
+            assert_eq!(h.sim.state(), State::Draining);
+            let position = h.sim.clock_position(h.now);
+            assert!(position < 2.95, "{position}");
+            h.sim.send(command.clone());
+            let (frames, sound) = played(&mut h, 1.0);
+            assert_eq!(h.stats().commands_ignored, 0, "{command:?}");
+            assert_eq!(h.sim.state(), State::Ended, "{command:?}");
+            assert_steady(&frames, 0.04);
+            assert!(*frames.last().unwrap() > 2.95, "{command:?}: {frames:?}");
+            assert_eq!(sound.is_empty(), is_off, "{command:?}: {sound:?}");
+            assert_eq!(h.sim.demux().selected_audio() == 1, !is_off);
+        }
+    }
+
+    #[test]
     fn timestamp_gaps_and_overlaps_reach_the_sample_timeline() {
         let mut demux = FakeDemux::build(0.3, 0.0, 0.04, 1, false, false);
         demux.script.truncate(3);

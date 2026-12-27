@@ -44,6 +44,8 @@ pub struct App {
     pub options: Options,
     pub playlist: Playlist,
     pub probe: Option<Probe>,
+    /// The sound tracks of each `--audio-file`.
+    sound_files: Vec<Vec<player_media::StreamInfo>>,
     pub backend: Option<EngineBackend>,
     pub(crate) osc: Option<Osc>,
     pub ipc: Option<IpcServer>,
@@ -119,6 +121,7 @@ impl App {
             options,
             playlist: Playlist::new(),
             probe: None,
+            sound_files: Vec::new(),
             backend: None,
             osc,
             ipc: None,
@@ -202,24 +205,18 @@ impl App {
     }
 
     pub fn select_audio(&mut self, id: i64) -> Result<(), String> {
-        let Some(probe) = &self.probe else {
+        if self.probe.is_none() {
             return Ok(());
-        };
-        let audios: Vec<_> = probe
-            .streams
-            .iter()
-            .filter(|stream| stream.kind == player_media::StreamKind::Audio)
-            .collect();
-        let Some(stream) = audios.get((id - 1).max(0) as usize) else {
-            return Err(format!("no audio track {id}"));
-        };
+        }
+        let position = usize::try_from(id - 1).unwrap_or(0);
+        let codec = self.audio_streams().nth(position).ok_or_else(|| format!("no audio track {id}"))?.codec_name.clone();
         if let Some(backend) = &self.backend {
             backend.select_audio_id(id)?;
         }
         self.aid = Some(id);
         self.aid_disabled = false;
         if !self.options.quiet {
-            println!("Using Symphonia for {}", printable(&stream.codec_name));
+            println!("Using Symphonia for {}", printable(&codec));
         }
         Ok(())
     }
@@ -245,18 +242,27 @@ impl App {
         }
     }
 
+    /// The sound tracks of the file, and then those of `--audio-file`.
+    fn audio_streams(&self) -> impl Iterator<Item = &player_media::StreamInfo> + Clone {
+        let film = self.probe.iter().flat_map(|probe| &probe.streams);
+        film.filter(|stream| stream.kind == player_media::StreamKind::Audio).chain(self.sound_files.iter().flatten())
+    }
+
     /// The number of the sound track that a file starts with.
     fn starting_audio(&self) -> Option<i64> {
-        let streams = self.probe.iter().flat_map(|probe| &probe.streams);
-        let position = player_engine::tracks::starting(streams.filter(|stream| stream.kind == player_media::StreamKind::Audio))?;
+        let more = self.sound_files.iter().flatten().count();
+        let film = self.audio_streams().count() - more;
+        let position = match self.sound_files.first() {
+            Some(first) => film + player_engine::tracks::starting(first.iter())?,
+            None => player_engine::tracks::starting(self.audio_streams())?,
+        };
         Some(position as i64 + 1)
     }
 
     /// The sound track that plays, or the one that would if the sound were on.
     pub fn audio_stream(&self) -> Option<&player_media::StreamInfo> {
         let position = self.aid.or_else(|| self.starting_audio())?.checked_sub(1)?;
-        let streams = &self.probe.as_ref()?.streams;
-        streams.iter().filter(|stream| stream.kind == player_media::StreamKind::Audio).nth(position as usize)
+        self.audio_streams().nth(position as usize)
     }
 
     pub fn select_sub(&mut self, id: Option<i64>) -> Result<(), String> {
@@ -345,6 +351,7 @@ impl App {
         self.backend = None;
         self.last_frame = None;
         self.probe = None;
+        self.sound_files.clear();
         self.damage_reported = false;
         self.end_sent = false;
         self.leaving_end = false;
@@ -388,10 +395,9 @@ impl App {
         };
         let probe = properties::probe(&entry.path)
             .map_err(|error| LoadError::Entry(format!("failed to open {}: {error}", entry.path.display())))?;
-        let has_audio = probe
-            .streams
-            .iter()
-            .any(|stream| stream.kind == player_media::StreamKind::Audio);
+        let (audio_files, sound_files) = open_sound_files(&self.options.audio_files);
+        let has_audio = !sound_files.is_empty()
+            || probe.streams.iter().any(|stream| stream.kind == player_media::StreamKind::Audio);
         let has_video = probe
             .streams
             .iter()
@@ -421,6 +427,7 @@ impl App {
             paused: self.paused,
             gpu_api: self.options.gpu_api,
             hwdec: options::hardware_request(&self.options.hwdec).map_err(LoadError::Player)?,
+            audio_files,
         };
         let engine = if self.options.tui
             || self.options.no_video
@@ -460,6 +467,7 @@ impl App {
             }
         }
         self.probe = Some(probe);
+        self.sound_files = sound_files;
         self.eof_reached = false;
         self.end_sent = false;
         self.leaving_end = false;
@@ -1989,6 +1997,19 @@ fn expand_message(app: &App, template: &str) -> String {
     out
 }
 
+/// The files that can be played, and the sound tracks of each. The others are told of.
+fn open_sound_files(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<Vec<player_media::StreamInfo>>) {
+    let open = |path: &PathBuf| {
+        let mut streams = properties::probe(path)?.streams;
+        streams.retain(|stream| stream.kind == player_media::StreamKind::Audio);
+        if streams.is_empty() { Err("it has no sound".to_owned()) } else { Ok((path.clone(), streams)) }
+    };
+    let tell = |path: &PathBuf, error: String| {
+        eprintln!("player: cannot load audio {}: {}", printable(&path.to_string_lossy()), printable(&error));
+    };
+    paths.iter().filter_map(|path| open(path).map_err(|error| tell(path, error)).ok()).unzip()
+}
+
 fn local_inputs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut kept = Vec::new();
     for path in paths {
@@ -2241,6 +2262,35 @@ mod tests {
             assert_eq!(selected(&status, TrackKind::Subtitle), subs, "{name}");
             assert_eq!(app.audio_stream().unwrap().codec_name, codec, "{name}");
         }
+    }
+
+    #[test]
+    fn a_film_starts_with_the_sound_of_the_first_audio_file() {
+        // The first two are left out: there is no such file, and no sound.
+        let audio_files = ["none.mp3", "geometry-rotated.mp4", "mp3.mp4", "sound-96k.mp4"].map(|name| PathBuf::from(fixture(name)));
+        let mut app = App::new(Options { audio_files: audio_files.to_vec(), ..film_options() });
+        for (name, own) in [("second-tracks.mkv", 2), ("geometry-rotated.mp4", 0)] {
+            app.open_files(vec![fixture(name)], false).unwrap();
+            let check = |app: &App, id: i64, codec: &str| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while selected(&app.status(), TrackKind::Audio) != Some(id as usize) {
+                    assert!(Instant::now() < deadline, "{name}: track {id} never played");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let status = app.status();
+                assert_eq!(app.aid, Some(id), "{name}");
+                assert_eq!(app.audio_stream().unwrap().codec_name, codec, "{name}");
+                let external: Vec<bool> = status.tracks.iter().filter(|track| track.kind == TrackKind::Audio).map(|track| track.external).collect();
+                assert_eq!(external, [vec![false; own as usize], vec![true; 2]].concat(), "{name}");
+            };
+            check(&app, own + 1, "mp3");
+            app.select_audio(own + 2).unwrap();
+            check(&app, own + 2, "aac");
+            assert!(app.select_audio(own + 3).is_err());
+        }
+        app.select_audio(1).unwrap();
+        app.open_files(vec![fixture("second-tracks.mkv")], false).unwrap();
+        assert_eq!(app.aid, Some(3));
     }
 
     #[test]

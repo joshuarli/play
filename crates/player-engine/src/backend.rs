@@ -26,12 +26,9 @@ const READ_FAILURES: usize = 10_000;
 /// No gap is longer after the stated end of a file, in seconds.
 const TIME_GAP_LIMIT: f64 = 10.0;
 
-pub struct EngineDemux {
+/// Reads a file. The film's, or one of `--audio-file`.
+struct Reader {
     session: MediaSession,
-    audio_streams: Vec<usize>,
-    selected: Option<usize>,
-    selected_video: Option<usize>,
-    sub_streams: Vec<usize>,
     duration: f64,
     /// What comes after the damage that was just told of.
     after_damage: Option<DemuxEvent>,
@@ -39,52 +36,10 @@ pub struct EngineDemux {
     latest: f64,
 }
 
-impl EngineDemux {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
-        Self::open_with_video(path.as_ref(), true)
-    }
-
-    pub fn open_audio_only(path: impl AsRef<Path>) -> Result<Self, String> {
-        Self::open_with_video(path.as_ref(), false)
-    }
-
-    fn open_with_video(path: &Path, include_video: bool) -> Result<Self, String> {
-        let mut session = MediaSession::open(path).map_err(|err| err.to_string())?;
-        let mut audio = Vec::new();
-        let mut selected_video = None;
-        let mut subs = Vec::new();
-        let streams = crate::tracks::readable(&mut session)?.streams;
-        let selected = crate::tracks::starting(streams.iter().filter(|stream| stream.kind == MediaKind::Audio));
-        for stream in streams {
-            match stream.kind {
-                MediaKind::Video
-                    if include_video && !stream.attached && selected_video.is_none() =>
-                {
-                    selected_video = Some(stream.index)
-                }
-                MediaKind::Audio => audio.push(stream.index),
-                MediaKind::Subtitle => subs.push(stream.index),
-                _ => {}
-            }
-        }
-        let selected = selected.and_then(|position| audio.get(position)).copied();
-        if selected.is_none() && !include_video {
-            return Err(format!("{} has no audio stream", path.display()));
-        }
-        if selected.is_none() && selected_video.is_none() {
-            return Err(format!("{} has no playable streams", path.display()));
-        }
+impl Reader {
+    fn new(session: MediaSession) -> Self {
         let duration = session.duration_seconds().unwrap_or(0.0).max(0.0);
-        Ok(EngineDemux {
-            session,
-            audio_streams: audio,
-            selected,
-            selected_video,
-            sub_streams: subs,
-            duration,
-            after_damage: None,
-            latest: 0.0,
-        })
+        Self { session, duration, after_damage: None, latest: 0.0 }
     }
 
     /// Whether waiting for this time would hold up the end, because it's damaged. A file can be longer than it says, so
@@ -93,59 +48,8 @@ impl EngineDemux {
         self.duration > 0.0 && seconds > self.duration.max(self.latest) + TIME_GAP_LIMIT
     }
 
-    pub fn audio_streams(&self) -> &[usize] {
-        &self.audio_streams
-    }
-
-    pub fn selected_audio_stream(&self) -> Option<usize> {
-        self.selected
-    }
-
-    pub fn sub_streams(&self) -> &[usize] {
-        &self.sub_streams
-    }
-
-    pub fn sub_info(&self, index: usize) -> Option<StreamInfo> {
-        self.session
-            .streams()
-            .into_iter()
-            .find(|stream| stream.index == index && stream.kind == MediaKind::Subtitle)
-    }
-
-    pub fn stream_info(&self, index: usize) -> Option<StreamInfo> {
-        stream_info(&self.session, index)
-    }
-
-    pub fn session(&self) -> &MediaSession {
-        &self.session
-    }
-
-    pub fn selected_video(&self) -> Option<usize> {
-        self.selected_video
-    }
-
-    pub fn duration(&self) -> f64 {
-        self.duration
-    }
-}
-
-fn stream_info(session: &MediaSession, index: usize) -> Option<StreamInfo> {
-    session
-        .streams()
-        .into_iter()
-        .find(|stream| stream.index == index && stream.kind == MediaKind::Audio)
-}
-
-impl Demuxer for EngineDemux {
-    fn has_audio(&self) -> bool {
-        self.selected.is_some()
-    }
-
-    fn has_video(&self) -> bool {
-        self.selected_video.is_some()
-    }
-
-    fn read(&mut self) -> DemuxEvent {
+    /// The next packet of the streams that have a kind.
+    fn read(&mut self, kind_of: impl Fn(usize) -> Option<StreamKind>) -> DemuxEvent {
         if let Some(event) = self.after_damage.take() {
             return event;
         }
@@ -163,15 +67,7 @@ impl Demuxer for EngineDemux {
                 Err(MediaError::Eof) => break DemuxEvent::Eof,
                 Err(other) => break DemuxEvent::Error(other.to_string()),
                 Ok(packet) => {
-                    let kind = if Some(packet.stream_index) == self.selected {
-                        StreamKind::Audio
-                    } else if Some(packet.stream_index) == self.selected_video {
-                        StreamKind::Video
-                    } else if self.sub_streams.contains(&packet.stream_index) {
-                        StreamKind::Subtitle
-                    } else {
-                        continue;
-                    };
+                    let Some(kind) = kind_of(packet.stream_index) else { continue };
                     let has_damaged_time = packet.pts_seconds.is_some_and(|pts| self.is_out_of_reach(pts));
                     if has_damaged_time {
                         damage.get_or_insert_with(|| "invalid data: a time long after the end".to_owned());
@@ -205,6 +101,229 @@ impl Demuxer for EngineDemux {
         self.latest = seconds;
         Ok(())
     }
+}
+
+/// A file with more sound for the film.
+struct SoundFile {
+    reader: Reader,
+    name: String,
+    /// Its streams are numbered from here, after those of the files before.
+    first: usize,
+    /// Read ahead, to find out whether the film's next packet comes before it.
+    next: Option<DemuxEvent>,
+}
+
+pub struct EngineDemux {
+    film: Reader,
+    /// Read ahead, as for the sound file.
+    next: Option<DemuxEvent>,
+    sounds: Vec<SoundFile>,
+    /// Those of the film, and then those of the sound files.
+    audio_streams: Vec<usize>,
+    selected: Option<usize>,
+    selected_video: Option<usize>,
+    sub_streams: Vec<usize>,
+}
+
+impl EngineDemux {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_with(path.as_ref(), true, &[])
+    }
+
+    /// Starts with the first sound file, if there is one.
+    fn open_with(path: &Path, include_video: bool, sound_files: &[PathBuf]) -> Result<Self, String> {
+        let mut session = MediaSession::open(path).map_err(|err| err.to_string())?;
+        let mut audio = Vec::new();
+        let mut selected_video = None;
+        let mut subs = Vec::new();
+        let streams = crate::tracks::readable(&mut session)?.streams;
+        let starting = crate::tracks::starting(streams.iter().filter(|stream| stream.kind == MediaKind::Audio));
+        for stream in streams {
+            match stream.kind {
+                MediaKind::Video
+                    if include_video && !stream.attached && selected_video.is_none() =>
+                {
+                    selected_video = Some(stream.index)
+                }
+                MediaKind::Audio => audio.push(stream.index),
+                MediaKind::Subtitle => subs.push(stream.index),
+                _ => {}
+            }
+        }
+        let mut selected = starting.and_then(|position| audio.get(position)).copied();
+        let mut sounds = Vec::new();
+        let mut first = stream_count(&session);
+        for path in sound_files {
+            let mut session = MediaSession::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            let mut streams = crate::tracks::readable(&mut session)?.streams;
+            streams.retain(|stream| stream.kind == MediaKind::Audio);
+            if let Some(position) = crate::tracks::starting(streams.iter()) && sounds.is_empty() {
+                selected = Some(first + streams[position].index);
+            }
+            audio.extend(streams.iter().map(|stream| first + stream.index));
+            let count = stream_count(&session);
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            sounds.push(SoundFile { reader: Reader::new(session), name, first, next: None });
+            first += count;
+        }
+        if selected.is_none() && !include_video {
+            return Err(format!("{} has no audio stream", path.display()));
+        }
+        if selected.is_none() && selected_video.is_none() {
+            return Err(format!("{} has no playable streams", path.display()));
+        }
+        Ok(EngineDemux {
+            film: Reader::new(session),
+            next: None,
+            sounds,
+            audio_streams: audio,
+            selected,
+            selected_video,
+            sub_streams: subs,
+        })
+    }
+
+    pub fn audio_streams(&self) -> &[usize] {
+        &self.audio_streams
+    }
+
+    pub fn selected_audio_stream(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn sub_streams(&self) -> &[usize] {
+        &self.sub_streams
+    }
+
+    pub fn sub_info(&self, index: usize) -> Option<StreamInfo> {
+        self.film.session
+            .streams()
+            .into_iter()
+            .find(|stream| stream.index == index && stream.kind == MediaKind::Subtitle)
+    }
+
+    pub fn stream_info(&self, index: usize) -> Option<StreamInfo> {
+        let Some(at) = self.sound_file(index) else { return stream_info(&self.film.session, index) };
+        let file = &self.sounds[at];
+        stream_info(&file.reader.session, index - file.first).map(|info| StreamInfo {
+            index,
+            title: info.title.or_else(|| Some(file.name.clone())),
+            ..info
+        })
+    }
+
+    /// Which of the sound files has this stream.
+    fn sound_file(&self, stream: usize) -> Option<usize> {
+        self.sounds.iter().rposition(|file| file.first <= stream)
+    }
+
+    /// How many numbers the streams of all files take.
+    fn stream_numbers(&self) -> usize {
+        self.sounds.last().map_or(0, |file| file.first) + stream_count(self.sounds.last().map_or(self.session(), |file| &file.reader.session))
+    }
+
+    pub fn session(&self) -> &MediaSession {
+        &self.film.session
+    }
+
+    pub fn selected_video(&self) -> Option<usize> {
+        self.selected_video
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.film.duration
+    }
+
+    fn read_film(&mut self) -> DemuxEvent {
+        if let Some(event) = self.next.take() {
+            return event;
+        }
+        // It can be a sound file too, of which nothing plays now.
+        let is_silent = self.selected.is_some_and(|stream| self.sound_file(stream).is_some());
+        if is_silent && self.selected_video.is_none() && self.sub_streams.is_empty() {
+            return DemuxEvent::Eof;
+        }
+        let Self { selected, selected_video, sub_streams, .. } = self;
+        self.film.read(|stream| {
+            if Some(stream) == *selected {
+                Some(StreamKind::Audio)
+            } else if Some(stream) == *selected_video {
+                Some(StreamKind::Video)
+            } else {
+                sub_streams.contains(&stream).then_some(StreamKind::Subtitle)
+            }
+        })
+    }
+}
+
+/// With the pictures that a session doesn't count as tracks.
+fn stream_count(session: &MediaSession) -> usize {
+    session.track_count() + session.streams().iter().filter(|stream| stream.attached).count()
+}
+
+fn stream_info(session: &MediaSession, index: usize) -> Option<StreamInfo> {
+    session
+        .streams()
+        .into_iter()
+        .find(|stream| stream.index == index && stream.kind == MediaKind::Audio)
+}
+
+impl Demuxer for EngineDemux {
+    fn has_audio(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    fn has_video(&self) -> bool {
+        self.selected_video.is_some()
+    }
+
+    fn read(&mut self) -> DemuxEvent {
+        let Some((at, selected)) = self.selected.and_then(|stream| Some((self.sound_file(stream)?, stream))) else {
+            return self.read_film();
+        };
+        let film = self.read_film();
+        let file = &mut self.sounds[at];
+        let sound = file.next.take().unwrap_or_else(|| {
+            let event = file.reader.read(|stream| (file.first + stream == selected).then_some(StreamKind::Audio));
+            match event {
+                DemuxEvent::Packet(packet) => DemuxEvent::Packet(Packet { stream: selected, ..packet }),
+                other => other,
+            }
+        });
+        let is_sound_first = match (&film, &sound) {
+            (_, DemuxEvent::Damaged(_) | DemuxEvent::Error(_)) => true,
+            (DemuxEvent::Damaged(_) | DemuxEvent::Error(_), _) | (_, DemuxEvent::Eof) => false,
+            (DemuxEvent::Eof, _) => true,
+            (DemuxEvent::Packet(picture), DemuxEvent::Packet(sound)) => {
+                sound.pts.unwrap_or(file.reader.latest) < picture.pts.unwrap_or(self.film.latest)
+            }
+        };
+        if is_sound_first {
+            self.next = Some(film);
+            sound
+        } else {
+            file.next = Some(sound);
+            film
+        }
+    }
+
+    fn seek(&mut self, seconds: f64) -> Result<(), String> {
+        self.film.seek(seconds)?;
+        self.next = None;
+        if let Some(at) = self.selected.and_then(|stream| self.sound_file(stream)) {
+            // The film may go on from an earlier picture, and then the sound does too.
+            let film = self.read_film();
+            let start = match &film {
+                DemuxEvent::Packet(packet) => packet.pts.map_or(seconds, |pts| pts.min(seconds)),
+                _ => seconds,
+            };
+            self.next = Some(film);
+            let file = &mut self.sounds[at];
+            // If this fails, the film goes on without it.
+            file.next = file.reader.seek(start).err().map(|_| DemuxEvent::Eof);
+        }
+        Ok(())
+    }
 
     fn select_audio(&mut self, stream: usize) {
         if self.audio_streams.contains(&stream) {
@@ -222,7 +341,7 @@ impl Demuxer for EngineDemux {
 
     fn audio_info(&self, stream: usize) -> Option<StreamInfo> {
         if self.audio_streams.contains(&stream) {
-            stream_info(&self.session, stream)
+            self.stream_info(stream)
         } else {
             None
         }
@@ -545,13 +664,15 @@ pub struct SchedulerEngine {
     worker: Option<thread::JoinHandle<()>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StartState {
     pub volume: f32,
     pub muted: bool,
     pub paused: bool,
     pub gpu_api: GpuApi,
     pub hwdec: player_media::HwRequest,
+    /// Files with more sound for the film, which starts with the first of them.
+    pub audio_files: Vec<PathBuf>,
 }
 
 impl Default for StartState {
@@ -562,6 +683,7 @@ impl Default for StartState {
             paused: false,
             gpu_api: GpuApi::default(),
             hwdec: player_media::HwRequest::None,
+            audio_files: Vec::new(),
         }
     }
 }
@@ -756,11 +878,7 @@ fn run_worker(setup: WorkerSetup, links: WorkerLinks) {
         clean: false,
     };
     let build = || -> Result<BuiltWorker, String> {
-        let demux = if include_video {
-            EngineDemux::open(&path)?
-        } else {
-            EngineDemux::open_audio_only(&path)?
-        };
+        let demux = EngineDemux::open_with(&path, include_video, &start.audio_files)?;
         let duration = demux.duration();
         let (sink, audio, audio_output): (Box<dyn AudioSink>, EngineAudio, Option<&'static str>) =
             if let Some(selected) = demux.selected_audio_stream() {
@@ -1126,6 +1244,7 @@ fn track_list(scheduler: &EngineScheduler) -> Vec<TrackInfo> {
     let mut tracks = Vec::new();
     for (position, stream) in demux.audio_streams().iter().enumerate() {
         let info = demux.stream_info(*stream);
+        let file = demux.sound_file(*stream);
         tracks.push(TrackInfo {
             id: position + 1,
             kind: TrackKind::Audio,
@@ -1138,7 +1257,7 @@ fn track_list(scheduler: &EngineScheduler) -> Vec<TrackInfo> {
             title: info.as_ref().and_then(|info| info.title.clone()),
             selected: *stream == demux.selected_audio(),
             default: info.is_some_and(|info| info.default),
-            external: false,
+            external: file.is_some(),
             sub_index: None,
         });
     }
@@ -1164,8 +1283,7 @@ fn track_list(scheduler: &EngineScheduler) -> Vec<TrackInfo> {
         });
     }
     let mut sub_id = 0;
-    let session = demux.session();
-    let external_base = session.track_count() + session.streams().iter().filter(|stream| stream.attached).count() + 1;
+    let external_base = demux.stream_numbers() + 1;
     let mut external_order = 0;
     for stream in demux.sub_streams() {
         sub_id += 1;
@@ -1446,6 +1564,81 @@ mod tests {
         }
     }
 
+    fn media_fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../player-media/tests/fixtures").join(name)
+    }
+
+    #[test]
+    fn the_sound_of_another_file_is_read_beside_the_film() {
+        // Pictures and sound for four seconds, another film as long, and sound for two seconds.
+        let sounds = ["chirp.mkv", "packed-sound.mkv"].map(media_fixture);
+        let mut demux = EngineDemux::open_with(&media_fixture("chirp.mp4"), true, &sounds).unwrap();
+        let [own, long, short] = demux.audio_streams().try_into().unwrap();
+        assert_eq!(demux.selected_audio(), long);
+        assert_eq!([own, long, short].map(|stream| demux.stream_info(stream).unwrap().index), [own, long, short]);
+        let codec = |stream| demux.stream_info(stream).unwrap().codec_name;
+        assert_eq!([own, long, short].map(codec), ["aac", "mp3", "vorbis"]);
+        assert_eq!(demux.stream_info(long).unwrap().title.as_deref(), Some("chirp.mkv"));
+        assert_eq!(demux.duration(), 4.0);
+
+        // From the start, and then after a seek with each choice of the sound.
+        for (choice, start, sound_end) in [
+            (None, 0.0, 3.9), (Some(long), 2.0, 3.9), (Some(short), 1.0, 1.9), (Some(own), 1.0, 3.9), (Some(long), 0.0, 3.9),
+            // The sound ends before this.
+            (Some(short), 3.0, f64::NEG_INFINITY),
+        ] {
+            if let Some(stream) = choice {
+                demux.select_audio(stream);
+                demux.seek(start).unwrap();
+            }
+            let selected = demux.selected_audio();
+            let mut firsts = [None; 2];
+            let mut pictures = 0;
+            let (mut picture, mut sound) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            loop {
+                let event = demux.read();
+                if let DemuxEvent::Packet(packet) = &event {
+                    let first = &mut firsts[usize::from(packet.kind == StreamKind::Audio)];
+                    *first = first.or(packet.pts);
+                }
+                match event {
+                    DemuxEvent::Packet(packet) if packet.kind == StreamKind::Video => {
+                        pictures += 1;
+                        picture = packet.pts.unwrap().max(picture);
+                        // The sound for this time has been read, unless it ended.
+                        assert!(pictures == 1 || sound > picture.min(sound_end) - 0.2, "{choice:?}: sound at {sound}, picture at {picture}");
+                    }
+                    DemuxEvent::Packet(packet) => {
+                        assert_eq!(packet.stream, selected);
+                        // The later sounds of a packed block have no time of their own.
+                        sound = packet.pts.unwrap_or(sound);
+                        assert!(pictures == 0 || picture > sound.min(3.9) - 0.4, "{choice:?}: sound at {sound}, picture at {picture}");
+                    }
+                    DemuxEvent::Eof => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+            if let [Some(picture), Some(sound)] = firsts && sound_end > picture {
+                assert!(sound <= picture + 0.05, "{choice:?}: the first picture at {picture}, and the first sound at {sound}");
+            }
+            assert!(pictures > 0 && picture > 3.8, "{choice:?}: {pictures} pictures up to {picture}");
+            assert!(sound >= sound_end, "{choice:?}: sound up to {sound}");
+        }
+    }
+
+    #[test]
+    fn a_silent_film_plays_with_the_sound_of_another_file() {
+        let film = media_fixture("geometry-rotated.mp4");
+        let start = StartState { audio_files: vec![media_fixture("mp3.mp4")], ..StartState::default() };
+        for load in [SchedulerEngine::load_null_video, SchedulerEngine::load_audio_only] {
+            let engine = load(&film, SinkKind::Null, start.clone()).unwrap();
+            let status = poll_until(&engine, StdDuration::from_secs(10), |status| status.ended);
+            assert!(status.error.is_none(), "{status:?}");
+            let sound = status.tracks.iter().find(|track| track.kind == TrackKind::Audio).unwrap();
+            assert!(sound.external && sound.selected && sound.codec == "mp3", "{sound:?}");
+        }
+    }
+
     #[test]
     fn plays_to_end_with_null_sink() {
         let engine = SchedulerEngine::load(&fixture("audio-wav.wav"), SinkKind::Null, StartState::default()).expect("engine loads");
@@ -1463,7 +1656,7 @@ mod tests {
             paused: true,
             ..StartState::default()
         };
-        let engine = SchedulerEngine::load(&fixture("audio-wav.wav"), SinkKind::Null, start)
+        let engine = SchedulerEngine::load(&fixture("audio-wav.wav"), SinkKind::Null, start.clone())
             .expect("engine loads");
         let first = engine.snapshot();
         assert!(first.paused && first.muted, "start state is visible at once: {first:?}");
