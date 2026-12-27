@@ -849,6 +849,8 @@ impl<'s> IsoMp4Reader<'s> {
             self.iter.update_len();
         }
 
+        let num_segs = self.segs.len();
+
         // Continue iterating over atoms until a segment (a moof + mdat atom pair) is found. All
         // other atoms will be ignored.
         loop {
@@ -908,9 +910,10 @@ impl<'s> IsoMp4Reader<'s> {
         }
 
         // If no atoms were returned above, then the end-of-stream has been reached. The track may
-        // still be seeked back, and its samples read again.
+        // still be seeked back, and its samples read again. The last fragment can come without the start of its media
+        // data, if that is damaged.
         self.iter.finish();
-        Ok(false)
+        Ok(self.segs.len() > num_segs)
     }
 
     fn seek_tracks(&mut self, to: SeekTo) -> Result<SeekedTo> {

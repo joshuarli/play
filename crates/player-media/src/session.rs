@@ -2454,6 +2454,22 @@ mod tests {
         }
     }
 
+    /// The fragment was known then, but passed over. If the number of its samples was damaged too, a seek counted
+    /// through all of them, which took seconds.
+    #[test]
+    fn the_last_fragment_is_read_without_the_header_of_its_data() {
+        let path = format!("{}/tests/fixtures/many-fragments.mp4", env!("CARGO_MANIFEST_DIR"));
+        let mut bytes = std::fs::read(path).expect("reads");
+        let packets = |bytes: &[u8]| {
+            let (mut reader, _) = open_spread(bytes, &[], FREE_1MB);
+            std::iter::from_fn(|| reader.next_packet().expect("no error")).map(|packet| (packet.pts, packet.data)).collect::<Vec<_>>()
+        };
+        let expected = packets(&bytes);
+        let last = piece_starts(&bytes, b"mdat", 0).pop().expect("a last one");
+        bytes[last..last + 4].copy_from_slice(b"free");
+        assert!(packets(&bytes) == expected);
+    }
+
     /// Three recordings that were joined, so that the time starts at 0 again twice. The second one has a pause of 5
     /// seconds. A seek beyond that reads the start of the third one, and then fails at a damaged fragment.
     #[test]
