@@ -2582,6 +2582,15 @@ def check_cargo_test(results, name, proc):
     results.check(name, proc.returncode == 0, tail(proc.stderr.splitlines(), 20))
 
 
+# The vendored crates that Play has changed and that have tests, but for two. Cargo can't test symphonia-core from here,
+# because it isn't in the workspace and its tests have dependencies of their own. rav1d takes a minute for 7 tests.
+CHANGED_VENDORED_CRATES = (
+    "oxideav-avi", "oxideav-h264", "symphonia-bundle-flac", "symphonia-bundle-mp3", "symphonia-codec-aac",
+    "symphonia-codec-vorbis", "symphonia-common", "symphonia-format-isomp4", "symphonia-format-mkv",
+    "symphonia-format-riff",
+)
+
+
 def gate_linux_rust_link(results, args):
     nm = subprocess.run(["nm", str(MPV)], capture_output=True, text=True,
                         timeout=30).stdout
@@ -2592,19 +2601,21 @@ def gate_linux_rust_link(results, args):
                   not re.search(r"_(mpv_create|mpv_playloop|mp_dispatch_create)$",
                                 nm, re.MULTILINE),
                   "C playloop symbol present")
-    proc = subprocess.run(
-        ["cargo", "test", "--manifest-path", str(ROOT / "Cargo.toml"),
-         "--target", "x86_64-unknown-linux-musl"],
-        cwd=str(ROOT), capture_output=True, text=True, timeout=600,
-        env={
-            **os.environ,
-            "CARGO_TARGET_DIR": str(ROOT / ".work/deps/player-linux/target"),
-            # A static-pie test binary with Wayland in NEEDED dies in the
-            # loader before any test runs; the release binary is unaffected.
-            "RUSTFLAGS": "-C target-feature=-crt-static",
-        },
-    )
-    check_cargo_test(results, "linux-rust-link: cargo test", proc)
+    vendored = ["--lib", *(word for crate in CHANGED_VENDORED_CRATES for word in ("-p", crate))]
+    for name, choice in [("cargo test", []), ("cargo test of vendored crates", vendored)]:
+        proc = subprocess.run(
+            ["cargo", "test", "--manifest-path", str(ROOT / "Cargo.toml"),
+             "--target", "x86_64-unknown-linux-musl", *choice],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=600,
+            env={
+                **os.environ,
+                "CARGO_TARGET_DIR": str(ROOT / ".work/deps/player-linux/target"),
+                # A static-pie test binary with Wayland in NEEDED dies in the
+                # loader before any test runs; the release binary is unaffected.
+                "RUSTFLAGS": "-C target-feature=-crt-static",
+            },
+        )
+        check_cargo_test(results, f"linux-rust-link: {name}", proc)
     with Mpv(["--vo=null", "--ao=null", "--hwdec=no"]) as mpv:
         mpv.load(fixture_path(fixture_entry("h264")))
         mpv.wait_event("file-loaded", timeout=10)
