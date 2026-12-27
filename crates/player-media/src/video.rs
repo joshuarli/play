@@ -6,6 +6,8 @@ use std::ffi::CString;
 use std::path::Path;
 use std::ptr;
 
+/// The planes are green, blue and red.
+pub(crate) const AVCOL_SPC_RGB: c_int = 0;
 pub const AVCOL_SPC_UNSPECIFIED: c_int = 2;
 pub const AVCOL_SPC_BT709: c_int = 1;
 pub const AVCOL_SPC_BT470BG: c_int = 5;
@@ -271,6 +273,39 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
+    /// No renderer here has a layout for a picture without colour, or for one whose planes are green, blue
+    /// and red.
+    fn in_shown_format(mut self) -> Self {
+        let is_rgb = self.owned_colorspace == AVCOL_SPC_RGB && self.owned_format == AV_PIX_FMT_YUV444P;
+        if let Some(picture) = &self.rav1d
+            && (is_rgb || self.owned_format == AV_PIX_FMT_GRAY8)
+        {
+            use rav1d::rust_api::PlanarImageComponent::{U, V, Y};
+            let (width, height) = (self.owned_width.max(0) as usize, self.owned_height.max(0) as usize);
+            let packed = |component| {
+                let (data, stride) = (picture.plane(component), picture.stride(component) as usize);
+                (0..height).flat_map(|row| data[row * stride..][..width].iter().copied()).collect()
+            };
+            let color = |component| if is_rgb { packed(component) } else { Vec::new() };
+            self.owned_planes = Some(OwnedPlanes { y: packed(Y), u: color(U), v: color(V) });
+            self.rav1d = None;
+        }
+        let Some(planes) = &mut self.owned_planes else { return self };
+        if self.owned_format == AV_PIX_FMT_GRAY8 {
+            let (width, height) = (self.owned_width.max(0) as usize, self.owned_height.max(0) as usize);
+            planes.u = vec![128; width.div_ceil(2) * height.div_ceil(2)];
+            planes.v = planes.u.clone();
+            self.owned_format = AV_PIX_FMT_YUV420P;
+        } else if is_rgb {
+            let greens_blues_reds = planes.y.iter().zip(&planes.u).zip(&planes.v);
+            planes.y = greens_blues_reds.flat_map(|((green, blue), red)| [*red, *green, *blue]).collect();
+            planes.u = Vec::new();
+            planes.v = Vec::new();
+            self.owned_format = AV_PIX_FMT_RGB24;
+        }
+        self
+    }
+
 #[cfg(any(feature = "test-oracle", target_os = "linux"))]
     fn from_av(frame: *mut AvFrame, geometry: VideoGeometry) -> Self {
         Self {
@@ -531,8 +566,8 @@ impl VideoFrame {
         }
         let (cw, ch, bytes, kind) = match format {
             AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (sw.div_ceil(2), sh.div_ceil(2), 1, 0),
-            AV_PIX_FMT_YUV422P => (sw.div_ceil(2), sh, 1, 0),
-            AV_PIX_FMT_YUV444P => (sw, sh, 1, 0),
+            AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUVJ422P => (sw.div_ceil(2), sh, 1, 0),
+            AV_PIX_FMT_YUV444P | AV_PIX_FMT_YUVJ444P => (sw, sh, 1, 0),
             AV_PIX_FMT_NV12 => (sw.div_ceil(2), sh.div_ceil(2), 1, 1),
             AV_PIX_FMT_NV21 => (sw.div_ceil(2), sh.div_ceil(2), 1, 2),
             AV_PIX_FMT_YUV420P10LE => (sw.div_ceil(2), sh.div_ceil(2), 2, 0),
@@ -1354,7 +1389,7 @@ impl VideoSession {
             owned_colorspace: colorspace,
             owned_color_range: color_range,
             geometry,
-        })
+        }.in_shown_format())
     }
 
     fn hevc_emit_ready(&mut self) -> Result<(), String> {
@@ -1380,14 +1415,19 @@ impl VideoSession {
     }
 
     fn mjpeg_frame(image: oxideav_mjpeg::JpegImage, pts_ticks: Option<i64>, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
-        use oxideav_mjpeg::MjpegPixelFormat;
+        use oxideav_mjpeg::{MjpegPixelFormat, MjpegPlane};
+        let mut image = image;
+        // The rest are layouts that no renderer has, like CMYK.
+        if !matches!(image.format, MjpegPixelFormat::YuvJ420P | MjpegPixelFormat::YuvJ422P | MjpegPixelFormat::YuvJ444P
+            | MjpegPixelFormat::Gray8 | MjpegPixelFormat::Rgb24)
+        {
+            image.planes = vec![MjpegPlane::new(image.width as usize * 3, image.to_rgb8())];
+            image.format = MjpegPixelFormat::Rgb24;
+        }
         let format = match image.format {
             MjpegPixelFormat::YuvJ420P => AV_PIX_FMT_YUVJ420P,
-            MjpegPixelFormat::Yuv422P => AV_PIX_FMT_YUV422P,
             MjpegPixelFormat::YuvJ422P => AV_PIX_FMT_YUVJ422P,
-            MjpegPixelFormat::Yuv444P => AV_PIX_FMT_YUV444P,
             MjpegPixelFormat::YuvJ444P => AV_PIX_FMT_YUVJ444P,
-            MjpegPixelFormat::Yuv420P => AV_PIX_FMT_YUV420P,
             MjpegPixelFormat::Gray8 => AV_PIX_FMT_GRAY8,
             MjpegPixelFormat::Rgb24 => AV_PIX_FMT_RGB24,
             other => return Err(format!("unsupported JPEG pixel format {other:?}")),
@@ -1417,6 +1457,7 @@ impl VideoSession {
             MjpegPixelFormat::YuvJ420P | MjpegPixelFormat::YuvJ422P | MjpegPixelFormat::YuvJ444P => {
                 (i32::from(image.color.matrix), AVCOL_RANGE_JPEG)
             }
+            MjpegPixelFormat::Gray8 => (colorspace, AVCOL_RANGE_JPEG),
             _ => (colorspace, color_range),
         };
         Ok(VideoFrame {
@@ -1435,7 +1476,7 @@ impl VideoSession {
             owned_colorspace: colorspace,
             owned_color_range: color_range,
             geometry,
-        })
+        }.in_shown_format())
     }
 
     fn png_frame(image: oxideav_png::RgbaImage, pts_ticks: Option<i64>, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
@@ -1737,7 +1778,7 @@ impl VideoSession {
             owned_color_range: color_range,
             rav1d: Some(picture),
             geometry,
-        })
+        }.in_shown_format())
     }
 
     fn vp9_frame(
@@ -1794,7 +1835,7 @@ impl VideoSession {
             owned_colorspace: colorspace,
             owned_color_range: color_range,
             geometry,
-        })
+        }.in_shown_format())
     }
 
     fn h264_frame(decoder: &oxideav_h264::h264_decoder::H264CodecDecoder, frame: oxideav_h264::oxideav_core::VideoFrame, colorspace: c_int, color_range: c_int, geometry: VideoGeometry) -> Result<VideoFrame, String> {
@@ -1846,7 +1887,7 @@ impl VideoSession {
             owned_colorspace: colorspace,
             owned_color_range: color_range,
             geometry,
-        })
+        }.in_shown_format())
     }
 
     #[cfg(target_os = "macos")]
@@ -2441,6 +2482,25 @@ mod tests {
             let pixel_aspect = f64::from(shape.0) / f64::from(shape.1);
             assert_eq!(frame.geometry(), VideoGeometry { pixel_aspect, rotation }, "case {at}, {name}");
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Both are red on the left and blue on the right. One is stored without colour, and one as green, blue and red.
+    #[test]
+    fn films_without_colour_and_in_rgb_look_right() {
+        for (name, left, right) in [
+            ("picture-gray.mp4", [96; 3], [66; 3]),
+            ("picture-rgb.mp4", [230, 40, 30], [20, 60, 220]),
+        ] {
+            let mut decoder = VideoSession::open(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR")), 0, HwRequest::None).expect("a decoder");
+            let frame = decoder.drain_all().expect("decodes").into_iter().next().expect("a picture");
+            assert!([AV_PIX_FMT_YUV420P, AV_PIX_FMT_RGB24].contains(&frame.format()), "{name}");
+            let pixels = frame.to_rgb24(32, 32).expect("a layout that can be shown");
+            for (x, wanted) in [(8, left), (24, right)] {
+                let seen = &pixels[(16 * 32 + x) * 3..][..3];
+                let is_near = seen.iter().zip(wanted).all(|(seen, wanted): (&u8, u8)| seen.abs_diff(wanted) <= 4);
+                assert!(is_near, "{name}: {seen:?} is not {wanted:?}");
+            }
         }
     }
 

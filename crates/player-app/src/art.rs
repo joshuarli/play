@@ -39,4 +39,37 @@ mod tests {
         }
         assert!(gui_cover(root.join("audio-flac.flac").to_str().unwrap()).unwrap().is_none());
     }
+    /// A cover that is red on the left and blue on the right, in each way that a JPEG can store its colours.
+    #[test]
+    fn covers_show_whatever_the_kind_of_jpeg() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../player-media/tests/fixtures");
+        let sound = std::fs::read(fixtures.join("joined.mp3")).unwrap();
+        for kind in ["444", "440", "422", "411", "cmyk", "gray"] {
+            let image = std::fs::read(fixtures.join(format!("cover-{kind}.jpg"))).unwrap();
+            // An ID3 tag with the front cover alone.
+            let frame = [&b"\0image/jpeg\0\x03\0"[..], &image].concat();
+            let mut tag = [&b"APIC"[..], &(frame.len() as u32).to_be_bytes(), &[0, 0], &frame].concat();
+            let len = tag.len() as u32;
+            let head = [&b"ID3\x03\0\0"[..], &[0, 0, (len >> 7) as u8, (len & 0x7f) as u8]].concat();
+            tag.splice(..0, head);
+            let path = std::env::temp_dir().join(format!("cover-{}-{kind}.mp3", std::process::id()));
+            std::fs::write(&path, [&tag[..], &sound].concat()).unwrap();
+
+            let cover = cover_art(&path).unwrap_or_else(|| panic!("{kind} has no cover"));
+            let at = |x: usize| {
+                let index = (COVER_SIZE / 2 * COVER_SIZE + x) * 3;
+                [cover.pixels[index], cover.pixels[index + 1], cover.pixels[index + 2]]
+            };
+            let (left, right) = if kind == "gray" { ([96; 3], [66; 3]) } else { ([230, 40, 30], [20, 60, 220]) };
+            for (seen, wanted) in [(at(COVER_SIZE / 8), left), (at(COVER_SIZE * 7 / 8), right)] {
+                let is_near = seen.iter().zip(wanted).all(|(seen, wanted)| seen.abs_diff(wanted) <= 8);
+                assert!(is_near, "{kind}: {seen:?} is not {wanted:?}");
+            }
+
+            let frame = gui_cover(&path).unwrap().unwrap();
+            assert_eq!((frame.width, frame.height), (32, 32), "{kind}");
+            assert!(frame.planes().unwrap().iter().all(|plane| !plane.data.is_empty()), "{kind}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }

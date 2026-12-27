@@ -1,6 +1,6 @@
 //! What a video stream itself says about its colours and the shape of its pixels.
 
-use crate::video::{AVCOL_RANGE_JPEG, AVCOL_RANGE_MPEG, AVCOL_SPC_BT2020_NCL, AVCOL_SPC_BT470BG, AVCOL_SPC_BT709, AVCOL_SPC_SMPTE170M};
+use crate::video::{AVCOL_RANGE_JPEG, AVCOL_RANGE_MPEG, AVCOL_SPC_BT2020_NCL, AVCOL_SPC_BT470BG, AVCOL_SPC_BT709, AVCOL_SPC_RGB, AVCOL_SPC_SMPTE170M};
 use oxideav_mpeg4video::AspectRatio;
 use std::ffi::c_int;
 
@@ -179,7 +179,8 @@ fn vp9(data: &[u8]) -> Option<Stated> {
             ColorSpace::Smpte170 => Some(AVCOL_SPC_SMPTE170M),
             ColorSpace::Smpte240 => Some(AVCOL_SPC_SMPTE240M),
             ColorSpace::Bt2020 => Some(AVCOL_SPC_BT2020_NCL),
-            ColorSpace::Unknown | ColorSpace::Reserved | ColorSpace::Rgb => None,
+            ColorSpace::Rgb => Some(AVCOL_SPC_RGB),
+            ColorSpace::Unknown | ColorSpace::Reserved => None,
         },
         ..Default::default()
     })

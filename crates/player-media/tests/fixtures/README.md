@@ -183,3 +183,22 @@ ffmpeg -fflags +bitexact -display_rotation 90 -i picture-mpeg4.mp4 -c copy -flag
 picture 48x48 -c:v mpeg4 -q:v 31 picture-mpeg4.avi
 picture 48x48 -c:v libvpx-vp9 -crf 60 -b:v 0 -colorspace bt2020nc -color_range pc picture-vp9.webm
 ```
+
+Two films and six album covers are red on the left and blue on the right. Each one stores its colours in another way. The covers need Pillow and ImageMagick:
+
+```sh
+halves="color=0xE6281E:s=16x32:r=5:d=0.4[a];color=0x143CDC:s=16x32:r=5:d=0.4[b];[a][b]hstack"
+ffmpeg -fflags +bitexact -f lavfi -i "$halves" -flags:v +bitexact -c:v libx264 -crf 20 -pix_fmt gray picture-gray.mp4
+ffmpeg -fflags +bitexact -f lavfi -i "$halves" -flags:v +bitexact -c:v libx264rgb -crf 20 -pix_fmt rgb24 picture-rgb.mp4
+python3 -c '
+from PIL import Image
+im = Image.new("RGB", (32, 32), (230, 40, 30))
+im.paste((20, 60, 220), (16, 0, 32, 32))
+how = dict(quality=80, optimize=True)
+im.save("cover-444.jpg", subsampling=0, **how)
+im.save("cover-422.jpg", subsampling=1, **how)
+im.convert("L").save("cover-gray.jpg", **how)
+im.convert("CMYK").save("cover-cmyk.jpg", **how)'
+convert cover-444.jpg -sampling-factor 4x1 -quality 80 cover-411.jpg
+convert cover-444.jpg -sampling-factor 1x2 -quality 80 cover-440.jpg
+```
