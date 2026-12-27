@@ -54,6 +54,9 @@ pub struct App {
     pub fullscreen: bool,
     pub aid: Option<i64>,
     pub aid_disabled: bool,
+    /// Whether the subtitles were turned off, which holds for the next files too.
+    pub subs_disabled: bool,
+    pub subs_visible: bool,
     pub eof_reached: bool,
     pub display: Option<(u32, u32)>,
     pub window_scale: f64,
@@ -111,6 +114,8 @@ impl App {
             fullscreen,
             aid: None,
             aid_disabled: false,
+            subs_disabled: options.sid.as_deref() == Some("no"),
+            subs_visible: true,
             options,
             playlist: Playlist::new(),
             probe: None,
@@ -230,7 +235,7 @@ impl App {
     pub fn auto_audio(&mut self) {
         self.aid_disabled = false;
         if self.aid.is_none() {
-            self.aid = Some(1);
+            self.aid = self.starting_audio();
         }
         if let Some(backend) = &self.backend
             && let Some(id) = self.aid
@@ -240,7 +245,22 @@ impl App {
         }
     }
 
+    /// The number of the sound track that a file starts with.
+    fn starting_audio(&self) -> Option<i64> {
+        let streams = self.probe.iter().flat_map(|probe| &probe.streams);
+        let position = player_engine::tracks::starting(streams.filter(|stream| stream.kind == player_media::StreamKind::Audio))?;
+        Some(position as i64 + 1)
+    }
+
+    /// The sound track that plays, or the one that would if the sound were on.
+    pub fn audio_stream(&self) -> Option<&player_media::StreamInfo> {
+        let position = self.aid.or_else(|| self.starting_audio())?.checked_sub(1)?;
+        let streams = &self.probe.as_ref()?.streams;
+        streams.iter().filter(|stream| stream.kind == player_media::StreamKind::Audio).nth(position as usize)
+    }
+
     pub fn select_sub(&mut self, id: Option<i64>) -> Result<(), String> {
+        self.subs_disabled = id.is_none();
         let Some(backend) = &self.backend else {
             return Ok(());
         };
@@ -253,13 +273,15 @@ impl App {
         }
     }
 
-    pub fn select_first_sub(&mut self) {
+    pub fn select_starting_sub(&mut self) {
+        self.subs_disabled = false;
         if let Some(backend) = &self.backend {
-            backend.select_first_sub();
+            backend.select_starting_sub();
         }
     }
 
     pub fn set_sub_visible(&mut self, visible: bool) {
+        self.subs_visible = visible;
         if let Some(backend) = &mut self.backend {
             backend.set_sub_visible(visible);
         }
@@ -444,35 +466,9 @@ impl App {
         self.idle_sent = false;
         self.pending_failure = None;
         self.seek_restarted = 0;
-        self.aid = if self.aid_disabled {
-            None
-        } else {
-            self.probe
-                .as_ref()
-                .and_then(|probe| {
-                    probe
-                        .streams
-                        .iter()
-                        .filter(|stream| stream.kind == player_media::StreamKind::Audio)
-                        .position(|_| true)
-                })
-                .map(|_| 1)
-        };
-        if let Some(backend) = &self.backend {
-            if self.aid_disabled {
-                backend.disable_audio();
-            }
-            match self.options.sid.as_deref() {
-                Some("no") => {}
-                Some(value) if value != "auto" => {
-                    if let Ok(id) = value.parse::<i64>()
-                        && id > 0
-                    {
-                        backend.select_sub_position(id as usize - 1);
-                    }
-                }
-                _ => backend.select_sub_position(0),
-            }
+        self.aid = if self.aid_disabled { None } else { self.starting_audio() };
+        if self.aid_disabled && let Some(backend) = &self.backend {
+            backend.disable_audio();
         }
         if let Some(osc) = &mut self.osc {
             osc.start_file(Instant::now());
@@ -487,11 +483,22 @@ impl App {
         self.set_volume(self.volume as f32);
         self.set_muted(self.muted);
         self.set_speed(self.speed);
-        if let Some(backend) = &self.backend {
+        if let Some(backend) = &mut self.backend {
+            backend.set_sub_visible(self.subs_visible);
+            backend.select_starting_sub();
+            // The last one that is added is selected.
             for file in &self.options.sub_files {
                 if let Err(message) = backend.add_sub(file) {
                     eprintln!("player: cannot load subtitle {}: {}", printable(&file.to_string_lossy()), printable(&message));
                 }
+            }
+            if self.subs_disabled {
+                backend.deselect_sub();
+            } else if let Some(Ok(id)) = self.options.sid.as_deref().map(str::parse::<i64>)
+                && let Err(message) = backend.select_sub_id(id)
+            {
+                eprintln!("player: {}", printable(&message));
+                backend.deselect_sub();
             }
         }
         match self.options.start {
@@ -550,11 +557,7 @@ impl App {
         if self.options.no_audio {
             return;
         }
-        if let Some(audio) = probe
-            .streams
-            .iter()
-            .find(|stream| stream.kind == player_media::StreamKind::Audio)
-        {
+        if let Some(audio) = self.audio_stream() {
             let output = if self.options.null_audio {
                 "null"
             } else if cfg!(target_os = "macos") {
@@ -2201,6 +2204,82 @@ mod tests {
         assert_eq!((app.volume, app.muted, app.paused), (30.0, true, true));
         let status = app.status();
         assert!((status.volume - 0.3).abs() < 1e-6 && status.muted, "{status:?}");
+    }
+
+    fn fixture(name: &str) -> String {
+        format!("{}/../player-media/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn film_options() -> Options {
+        let hwdec = "no".to_owned();
+        Options { null_audio: true, null_video: true, quiet: true, pause: true, hwdec, ..Options::default() }
+    }
+
+    /// The state after all commands so far: only adding subtitles waits for the engine.
+    fn settled(app: &App) -> EngineStatus {
+        assert!(app.backend.as_ref().unwrap().add_sub("no-such-file.srt").is_err());
+        app.status()
+    }
+
+    fn selected(status: &EngineStatus, kind: TrackKind) -> Option<usize> {
+        status.tracks.iter().find(|track| track.kind == kind && track.selected).map(|track| track.id)
+    }
+
+    #[test]
+    fn a_film_starts_with_the_tracks_that_it_marks() {
+        let mut app = App::new(film_options());
+        for (name, codec, subs) in [
+            ("second-tracks.mkv", "aac", Some(2)),
+            ("second-tracks.mp4", "aac", None),
+            // Neither of these marks one alone.
+            ("two-sounds.mkv", "aac", None),
+        ] {
+            app.open_files(vec![fixture(name)], false).unwrap();
+            let id = if name == "two-sounds.mkv" { 1 } else { 2 };
+            let status = settled(&app);
+            assert_eq!((app.aid, selected(&status, TrackKind::Audio)), (Some(id), Some(id as usize)), "{name}");
+            assert_eq!(selected(&status, TrackKind::Subtitle), subs, "{name}");
+            assert_eq!(app.audio_stream().unwrap().codec_name, codec, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_choice_of_subtitles_goes_before_what_the_film_marks() {
+        let outside = std::env::temp_dir().join(format!("outside-{}.srt", std::process::id()));
+        std::fs::write(&outside, "1\n00:00:00,000 --> 00:00:01,000\noutside\n").unwrap();
+        for (sid, sub_files, wanted) in [
+            (None, vec![], Some(2)),
+            (Some("1"), vec![], Some(1)),
+            (Some("no"), vec![], None),
+            (Some("7"), vec![], None),
+            (None, vec![outside.clone()], Some(3)),
+            (Some("1"), vec![outside.clone()], Some(1)),
+            (Some("no"), vec![outside.clone()], None),
+        ] {
+            let count = 2 + sub_files.len();
+            let options = Options { sid: sid.map(str::to_owned), sub_files, ..film_options() };
+            let mut app = App::new(options);
+            app.open_files(vec![fixture("second-tracks.mkv")], false).unwrap();
+            let status = settled(&app);
+            assert_eq!(status.tracks.iter().filter(|track| track.kind == TrackKind::Subtitle).count(), count);
+            assert_eq!(selected(&status, TrackKind::Subtitle), wanted, "{sid:?}, {count} subtitles");
+        }
+        std::fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn subtitles_that_are_turned_off_stay_off_for_the_next_file() {
+        let mut app = App::new(film_options());
+        app.open_files(vec![fixture("second-tracks.mkv"); 3], false).unwrap();
+        assert_eq!(selected(&settled(&app), TrackKind::Subtitle), Some(2));
+        app.select_sub(None).unwrap();
+        app.set_sub_visible(false);
+        app.playlist_next().unwrap();
+        assert_eq!(selected(&settled(&app), TrackKind::Subtitle), None);
+        assert!(!app.subs_visible && !app.backend.as_ref().unwrap().sub_visible());
+        app.select_starting_sub();
+        app.playlist_next().unwrap();
+        assert_eq!(selected(&settled(&app), TrackKind::Subtitle), Some(2));
     }
 
     #[test]

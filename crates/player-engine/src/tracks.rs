@@ -12,6 +12,11 @@ pub struct Tracks {
     pub left_out: Vec<String>,
 }
 
+/// The position of the track to start with: the first one that the file marks as such, or else the first.
+pub fn starting<'a>(streams: impl Iterator<Item = &'a StreamInfo> + Clone) -> Option<usize> {
+    streams.clone().position(|stream| stream.default).or_else(|| streams.clone().next().map(|_| 0))
+}
+
 /// Also has the session ignore the tracks that are left out. Fails if there are any and no sound or picture is left to
 /// play.
 pub fn readable(session: &mut MediaSession) -> Result<Tracks, String> {
