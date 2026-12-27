@@ -2577,6 +2577,23 @@ mod tests {
         }
     }
 
+    /// The size table of this file is damaged: it states one size for all samples, more than the file has, and no count.
+    #[test]
+    fn mp4_with_times_for_samples_that_it_does_not_have_ends() {
+        let mut bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/song.m4a")).expect("fixture reads");
+        let table = bytes.windows(4).position(|name| name == b"stsz").expect("a size table") + 8;
+        bytes[table..table + 8].copy_from_slice(&[0, 0x10, 0, 0, 0, 0, 0, 0]);
+        let path = std::env::temp_dir().join(format!("{}-no-sizes.m4a", std::process::id()));
+        std::fs::write(&path, bytes).expect("writes");
+        let mut session = MediaSession::open(&path).expect("opens");
+        for _ in 0..2 {
+            // The first read can report the damage.
+            while !matches!(session.read_packet(), Err(MediaError::Eof)) {}
+            let _ = session.seek_seconds(0.1);
+        }
+        std::fs::remove_file(&path).expect("cleans up");
+    }
+
     /// The index of this file also has the start of each subtitle, at 0.2 and 1.6 s.
     #[test]
     fn mkv_seeks_start_at_a_keyframe_with_subtitles_in_the_index() {

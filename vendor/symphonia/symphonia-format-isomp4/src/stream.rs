@@ -573,6 +573,11 @@ impl StreamSegment for MoovSegment {
 
         let trak = &self.moov.traks[track_num];
 
+        // A damaged file can have times for more samples than there are.
+        if sample_num >= trak.mdia.minf.stbl.stsz.sample_count {
+            return Ok(None);
+        }
+
         // Find the sample timing. Note, complexity of O(N).
         let timing = trak.mdia.minf.stbl.stts.find_timing_for_sample(sample_num);
 
