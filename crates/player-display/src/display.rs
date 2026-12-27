@@ -44,7 +44,7 @@ struct App {
     pointer: Option<wl_pointer::WlPointer>,
     /// The event with which the pointer came into the window, by which its picture is set.
     entered: Option<u32>,
-    arrow: Option<wl_surface::WlSurface>,
+    arrow: Option<Arrow>,
     shows_pointer: bool,
     pending: VecDeque<InputEvent>,
     configured: bool,
@@ -272,11 +272,25 @@ fn shared_file(bytes: &[u8]) -> std::io::Result<std::fs::File> {
 }
 
 /// The compositor shows no arrow of its own over a window, so there is one here. Without it the pointer is never hidden.
+struct Arrow {
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+}
+
+impl Arrow {
+    /// A compositor may drop the picture of a pointer that is hidden, so it is given again each time.
+    fn draw(&self) {
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.damage(0, 0, ARROW_WIDTH as i32, ARROW.len() as i32);
+        self.surface.commit();
+    }
+}
+
 fn make_arrow(
     globals: &wayland_client::globals::GlobalList,
     compositor: &wl_compositor::WlCompositor,
     qh: &QueueHandle<App>,
-) -> Option<wl_surface::WlSurface> {
+) -> Option<Arrow> {
     let shm: wl_shm::WlShm = globals.bind(qh, 1..=1, ()).ok()?;
     let pixels = arrow_pixels();
     let file = shared_file(&pixels).ok()?;
@@ -284,17 +298,16 @@ fn make_arrow(
     let pool = shm.create_pool(file.as_fd(), pixels.len() as i32, qh, ());
     let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, qh, ());
     pool.destroy();
-    let surface = compositor.create_surface(qh, ());
-    surface.attach(Some(&buffer), 0, 0);
-    surface.damage(0, 0, width, height);
-    surface.commit();
-    Some(surface)
+    Some(Arrow { surface: compositor.create_surface(qh, ()), buffer })
 }
 
 impl App {
     fn set_pointer(&self) {
         if let (Some(pointer), Some(serial), Some(arrow)) = (&self.pointer, self.entered, &self.arrow) {
-            pointer.set_cursor(serial, self.shows_pointer.then_some(arrow), 0, 0);
+            pointer.set_cursor(serial, self.shows_pointer.then_some(&arrow.surface), 0, 0);
+            if self.shows_pointer {
+                arrow.draw();
+            }
         }
     }
 
@@ -580,6 +593,10 @@ impl Window {
 
     pub fn fullscreen(&self) -> bool {
         self.app.fullscreen
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        self._shell.toplevel.set_title(title.to_owned());
     }
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
@@ -869,7 +886,7 @@ mod seat_tests {
         let mut app = App::new(1, 1);
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ()).unwrap();
         app.arrow = make_arrow(&globals, &compositor, &qh);
-        let arrow = app.arrow.clone().expect("an arrow");
+        let arrow = app.arrow.as_ref().expect("an arrow").surface.clone();
         bind_seat(&globals, &qh, &mut app).unwrap();
         for _ in 0..3 {
             queue.roundtrip(&mut app).unwrap();
@@ -892,6 +909,8 @@ mod seat_tests {
         let shown: Vec<&[u32]> =
             requests.iter().filter(|request| request.object == pointer && request.opcode == 0).map(|request| &request.args[..]).collect();
         assert_eq!(shown, [[ENTERED, arrow, 0, 0], [ENTERED, 0, 0, 0], [ENTERED, arrow, 0, 0]]);
+        let commits = requests.iter().filter(|request| request.object == arrow && request.opcode == 6).count();
+        assert_eq!(commits, 2, "the arrow is drawn each time it is shown");
         let inhibitors: Vec<u32> =
             requests.iter().filter(|request| request.object == manager && request.opcode == 1).map(|request| request.args[0]).collect();
         assert_eq!(inhibitors.len(), 2, "{requests:?}");

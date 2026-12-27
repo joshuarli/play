@@ -4,7 +4,7 @@ use crate::held::KeyRepeat;
 #[cfg(target_os = "macos")]
 use crate::held::repeats;
 use player_engine::video::PresentedFrame;
-use player_output::{GpuApi, Overlay};
+use player_output::{ColorSpec, GpuApi, Overlay, PixelLayout, Plane, VideoGeometry};
 
 #[cfg(target_os = "linux")]
 use player_display::{InputEvent, Window};
@@ -76,6 +76,14 @@ impl HostWindow {
 
     pub fn presented(&self) -> u64 {
         self.presented
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        self.window.set_title(title);
+    }
+
+    pub fn fullscreen(&self) -> bool {
+        self.window.fullscreen()
     }
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
@@ -189,6 +197,13 @@ impl HostWindow {
             }
             Ok(events)
         }
+    }
+
+    /// Shows black, where there is no picture.
+    pub fn present_black(&mut self, overlay: Option<&Overlay<'_>>) -> Result<(), String> {
+        const SIZE: usize = 16;
+        let plane = Plane { data: &[0; SIZE * SIZE * 4], stride: SIZE * 4, width: SIZE as i32, height: SIZE as i32 };
+        self.window.present_planes(PixelLayout::Rgba8, ColorSpec::bt709_full(), &[plane], VideoGeometry::default(), overlay)
     }
 
     pub fn present(
