@@ -94,6 +94,11 @@ impl SteadySink {
             }
             None => frames,
         };
+        self.write_as_is(frames)
+    }
+
+    /// Writes frames that have the rate of the device.
+    fn write_as_is(&mut self, frames: &[f32]) -> Result<(), String> {
         match (self.channels, self.sink.channels()) {
             (from, to) if from == to => self.sink.write(frames),
             (1, to) => self.sink.write(&frames.iter().flat_map(|sample| std::iter::repeat_n(*sample, to)).collect::<Vec<_>>()),
@@ -168,7 +173,16 @@ impl AudioSink for SteadySink {
     }
 
     fn finish(&mut self) -> Result<(), String> {
-        self.steadily(|sink| sink.sink.finish())
+        self.steadily(|sink| {
+            let mut tail = Vec::new();
+            if let Some(resampler) = &mut sink.resampler {
+                resampler.finish(&mut tail)?;
+            }
+            if !tail.is_empty() {
+                sink.write_as_is(&tail)?;
+            }
+            sink.sink.finish()
+        })
     }
 
     fn underruns(&self) -> u64 {
@@ -293,6 +307,7 @@ mod tests {
         sink.look_again(Duration::ZERO).expect("finds it");
         sink.write(&[0.1; 200]).expect("plays");
         assert_eq!((sink.silent_because(), sink.backend_name()), (None, "usb"));
+        sink.finish().expect("plays the end");
         assert!((370..=384).contains(&heard.borrow().len()), "{}", heard.borrow().len());
     }
 
@@ -303,6 +318,7 @@ mod tests {
         let mut sink = SteadySink::open(opener(&devices, &heard), 1, 48_000, false).expect("opens");
         sink.write(&[0.5; 100]).expect("goes on");
         assert_eq!((sink.channels(), sink.rate(), sink.queued_frames()), (1, 48_000, 20));
+        sink.finish().expect("plays the end");
         let heard = heard.borrow();
         assert!((96..=100).contains(&heard.len()), "{}", heard.len());
         assert!(heard.iter().all(|(_, sample)| (sample - 0.5).abs() < 1e-6));
