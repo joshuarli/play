@@ -82,7 +82,9 @@ mod info {
 
         // Safety: Key is always ASCII.
         let key = str::from_utf8(&chunk_id).expect("chunk_id contains only ASCII bytes");
-        let value = String::from_utf8_lossy(buf);
+        // The text ends with a null character, and can have others after it as padding.
+        let len = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
+        let value = crate::utils::windows_1252::decode_utf8_or_windows_1252(&buf[..len]);
 
         builder.add_mapped_tags(RawTag::new(key, value), &RIFF_INFO_MAP);
 

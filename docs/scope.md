@@ -5,7 +5,7 @@ Player opens local filesystem paths and local playlist files. It does not implem
 ## Input
 
 - Ordinary paths, including relative and absolute paths, spaces, `:`, Unicode, symlinks, and mounted volumes.
-- Local playlists in M3U, M3U8, and PLS form. A network URL in a playlist is rejected while the local entries continue.
+- Local playlists in M3U, M3U8, and PLS form. The text is UTF-8, UTF-16 with a byte order mark, or Windows-1252, a line can end as on a classic Mac, and a backslash separates folders if that names a file. A network URL in a playlist is rejected while the local entries continue.
 - External audio files and SubRip (`.srt`) subtitle files beside a local file. Subtitles are SubRip only, external or embedded. A subtitle file is read by its byte order mark (UTF-8 or UTF-16), or else as UTF-8, and lines that aren't as Windows-1252. One that can't be read is named on standard error, and the film plays without it.
 - `file://` from drag-and-drop when it resolves to an existing local path. The CLI, `--playlist`, `loadlist`, IPC `loadfile`, playlist entries, and external files reject `file://`.
 

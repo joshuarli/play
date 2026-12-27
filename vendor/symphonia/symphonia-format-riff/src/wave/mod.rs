@@ -16,8 +16,9 @@ use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Sc
 use symphonia_core::formats::well_known::FORMAT_ID_WAVE;
 use symphonia_core::io::*;
 use symphonia_core::meta::well_known::METADATA_ID_WAVE;
-use symphonia_core::meta::{Metadata, MetadataInfo, MetadataLog};
+use symphonia_core::meta::{Metadata, MetadataInfo, MetadataLog, MetadataRevision, MetadataSideData};
 use symphonia_core::support_format;
+use symphonia_metadata::embedded::riff;
 
 use log::{debug, error};
 
@@ -92,7 +93,7 @@ impl<'s> WavReader<'s> {
         let mut riff_chunks = ChunksReader::<RiffWaveChunks>::new(None, ByteOrder::LittleEndian);
 
         let mut codec_params = AudioCodecParameters::new();
-        let mut metadata: MetadataLog = Default::default();
+        let mut tags = Tags::default();
         let mut packet_info = None;
         let mut fact = None;
         let mut after_format = None;
@@ -150,7 +151,7 @@ impl<'s> WavReader<'s> {
                         b"INFO" => {
                             let end = mss.pos() + u64::from(list.len);
                             match read_info_chunk(&mut mss, list.len) {
-                                Ok(info) => metadata.push(info),
+                                Ok(info) => tags.info = Some(info),
                                 // The sound can be played without it.
                                 Err(_) => {
                                     let _ = mss.ignore_bytes(end.saturating_sub(mss.pos()));
@@ -162,6 +163,11 @@ impl<'s> WavReader<'s> {
                         }
                     }
                 }
+                RiffWaveChunks::Id3(len) => {
+                    let end = mss.pos() + u64::from(len);
+                    tags.read_id3_chunk(&mut mss, len);
+                    let _ = mss.ignore_bytes(end.saturating_sub(mss.pos()));
+                }
                 RiffWaveChunks::Data(dat) => {
                     let data = dat.parse(&mut mss)?;
 
@@ -170,6 +176,11 @@ impl<'s> WavReader<'s> {
                     let stated_len = data.len.map(u64::from).or(large_data_len);
                     let data_len = usable_data_len(&mut mss, stated_len)?;
                     let data_end_pos = data_len.map(|len| data_start_pos + len);
+
+                    if let Some(end) = data_end_pos.filter(|_| mss.is_seekable()) {
+                        let _ = tags.read_after_data(&mut mss, end);
+                        mss.seek(SeekFrom::Start(data_start_pos))?;
+                    }
 
                     // Create the track.
                     let mut track = Track::new(0);
@@ -191,13 +202,17 @@ impl<'s> WavReader<'s> {
                         append_data_params(&mut track, data_len, &packet_info);
                     }
 
+                    // The last tag counts. ID3 has more to say than INFO, like a cover.
+                    let mut metadata = opts.external_data.metadata.unwrap_or_default();
+                    tags.info.into_iter().chain(tags.id3).for_each(|tag| metadata.push(tag));
+
                     // Instantiate the reader.
                     return Ok(WavReader {
                         reader: mss,
                         media_info: MediaInfo::from_track(&track),
                         tracks: vec![track],
-                        chapters: opts.external_data.chapters,
-                        metadata: opts.external_data.metadata.unwrap_or_default(),
+                        chapters: opts.external_data.chapters.or(tags.chapters),
+                        metadata,
                         packet_info,
                         data_start_pos,
                         data_end_pos,
@@ -205,6 +220,73 @@ impl<'s> WavReader<'s> {
                 }
             }
         }
+    }
+}
+
+/// What the chunks around the data chunk say about the sound, which can be played without it.
+#[derive(Default)]
+struct Tags {
+    info: Option<MetadataRevision>,
+    id3: Option<MetadataRevision>,
+    chapters: Option<ChapterGroup>,
+}
+
+impl Tags {
+    fn read_id3_chunk(&mut self, mss: &mut MediaSourceStream<'_>, len: u32) {
+        let mut side_data = Vec::new();
+        let mut chunk = ScopedStream::new(mss, u64::from(len));
+
+        if let Ok(tag) = riff::read_riff_id3_chunk(&mut chunk, &mut side_data) {
+            self.id3 = Some(tag);
+        }
+
+        for data in side_data {
+            if let MetadataSideData::Chapters(chapters) = data {
+                self.chapters = Some(chapters);
+            }
+        }
+    }
+
+    /// Reads the chunks that follow the data chunk, where most programs put the tags.
+    fn read_after_data(&mut self, mss: &mut MediaSourceStream<'_>, data_end: u64) -> Result<()> {
+        const MAX_CHUNKS: usize = 64;
+
+        let file_end = mss.byte_len().unwrap_or(0);
+        let mut pos = data_end;
+
+        for _ in 0..MAX_CHUNKS {
+            // A chunk starts at an even position, but some writers leave the padding out.
+            if pos & 1 == 1 && pos < file_end {
+                mss.seek(SeekFrom::Start(pos))?;
+                if !mss.read_u8()?.is_ascii_alphanumeric() {
+                    pos += 1;
+                }
+            }
+
+            if pos + 8 > file_end {
+                break;
+            }
+
+            mss.seek(SeekFrom::Start(pos))?;
+            let tag = mss.read_quad_bytes()?;
+            let len = mss.read_u32()?;
+
+            if !tag.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ') {
+                break;
+            }
+
+            match &tag {
+                b"LIST" if len >= 4 && mss.read_quad_bytes()? == *b"INFO" => {
+                    self.info = read_info_chunk(mss, len - 4).ok().or(self.info.take());
+                }
+                b"id3 " | b"ID3 " => self.read_id3_chunk(mss, len),
+                _ => (),
+            }
+
+            pos += 8 + u64::from(len);
+        }
+
+        Ok(())
     }
 }
 

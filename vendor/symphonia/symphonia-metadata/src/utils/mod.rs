@@ -14,3 +14,4 @@ pub mod itunes;
 
 pub(crate) mod base64;
 pub(crate) mod std_tag;
+pub(crate) mod windows_1252;

@@ -150,9 +150,9 @@ impl EngineSub {
     }
 }
 
-/// The text of a subtitle file. A byte order mark says how it is encoded. Without one, a line that isn't UTF-8 is read
-/// as Windows-1252, by itself, so that one bad byte doesn't garble the rest of a UTF-8 file.
-fn decode_text(bytes: &[u8]) -> String {
+/// The text of a subtitle file or a playlist. A byte order mark says how it is encoded. Without one, a line that isn't
+/// UTF-8 is read as Windows-1252, by itself, so that one bad byte doesn't garble the rest of a UTF-8 file.
+pub fn decode_text(bytes: &[u8]) -> String {
     let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
         String::from_utf16_lossy(&bytes.as_chunks::<2>().0.iter().map(|pair| unit(*pair)).collect::<Vec<_>>())
     };
@@ -173,8 +173,9 @@ fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
-/// The five bytes that have no character there are control characters, as in web browsers.
-fn windows_1252(byte: u8) -> char {
+/// The character of a byte in Windows-1252. The five bytes that have no character there are control characters, as in
+/// web browsers.
+pub fn windows_1252(byte: u8) -> char {
     const FROM_0X80: [char; 32] = [
         '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
         '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',

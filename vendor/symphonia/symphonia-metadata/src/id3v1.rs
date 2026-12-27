@@ -20,9 +20,9 @@ use symphonia_core::meta::{
     Tag,
 };
 use symphonia_core::support_metadata;
-use symphonia_core::util::text;
 
 use crate::utils::id3v1::get_genre_name;
+use crate::utils::windows_1252::decode_utf8_or_windows_1252;
 
 fn read_id3v1<B: ReadBytes>(reader: &mut B, builder: &mut MetadataBuilder) -> Result<()> {
     // Read the "TAG" header.
@@ -35,22 +35,22 @@ fn read_id3v1<B: ReadBytes>(reader: &mut B, builder: &mut MetadataBuilder) -> Re
     let mut buf = [0u8; 125];
     reader.read_buf_exact(&mut buf)?;
 
-    if let Some(title) = decode_iso8859_buf(&buf[0..30]) {
+    if let Some(title) = decode_text_buf(&buf[0..30]) {
         let tag = Tag::new_from_parts("TITLE", title.clone(), Some(StandardTag::TrackTitle(title)));
         builder.add_tag(tag);
     }
 
-    if let Some(artist) = decode_iso8859_buf(&buf[30..60]) {
+    if let Some(artist) = decode_text_buf(&buf[30..60]) {
         let tag = Tag::new_from_parts("ARTIST", artist.clone(), Some(StandardTag::Artist(artist)));
         builder.add_tag(tag);
     }
 
-    if let Some(album) = decode_iso8859_buf(&buf[60..90]) {
+    if let Some(album) = decode_text_buf(&buf[60..90]) {
         let tag = Tag::new_from_parts("ALBUM", album.clone(), Some(StandardTag::Album(album)));
         builder.add_tag(tag);
     }
 
-    if let Some(year) = decode_iso8859_buf(&buf[90..94]) {
+    if let Some(year) = decode_text_buf(&buf[90..94]) {
         let tag = Tag::new_from_parts(
             "YEAR",
             year.clone(),
@@ -67,10 +67,10 @@ fn read_id3v1<B: ReadBytes>(reader: &mut B, builder: &mut MetadataBuilder) -> Re
 
         builder.add_tag(Tag::new_from_parts("TRACK", track, Some(StandardTag::TrackNumber(track))));
 
-        decode_iso8859_buf(&buf[94..122])
+        decode_text_buf(&buf[94..122])
     }
     else {
-        decode_iso8859_buf(&buf[94..124])
+        decode_text_buf(&buf[94..124])
     };
 
     if let Some(comment) = comment {
@@ -88,11 +88,10 @@ fn read_id3v1<B: ReadBytes>(reader: &mut B, builder: &mut MetadataBuilder) -> Re
     Ok(())
 }
 
-fn decode_iso8859_buf(buf: &[u8]) -> Option<Arc<String>> {
-    // Decode a null-terminated string. ID3v1 does not specify an encoding, so assume ISO-8859-1
-    // such that all characters codes are valid.
-    let text =
-        text::decode_iso8859_1_lossy(buf).take_while(text::filter::not_null).collect::<String>();
+fn decode_text_buf(buf: &[u8]) -> Option<Arc<String>> {
+    // Decode a null-terminated string. ID3v1 does not specify an encoding.
+    let len = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
+    let text = decode_utf8_or_windows_1252(&buf[..len]);
 
     // Do not return an empty string.
     if !text.is_empty() { Some(Arc::new(text)) } else { None }

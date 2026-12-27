@@ -321,6 +321,12 @@ ffmpeg -fflags +bitexact -bitexact -f lavfi -i testsrc2=s=64x48:r=10:d=2.5 -f la
 
 The second one is a film in fragments. Its titles are in the first part, before the fragments.
 
+`many-chapters.mp3` has 40 chapters of 50 ms each, "Part 1" to "Part 40", from a `chapters.txt` like the one above. FFmpeg writes the size of their list as a plain number, where ID3v2.4 has another form from 128 bytes on:
+
+```sh
+ffmpeg -fflags +bitexact -bitexact -f lavfi -i sine=r=8000:d=2 -i chapters.txt -map 0:a -map_metadata 1 -b:a 8k -flags:a +bitexact many-chapters.mp3
+```
+
 `b-frames.avi` has two B-frames after each other picture:
 
 ```sh
