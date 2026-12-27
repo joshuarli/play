@@ -36,5 +36,6 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-format-ogg`: a stream without a page that is marked as its last one gets its length from the last page there is (2026-12-27).
 - `symphonia-format-ogg`: a chained file is one long track. The parts are looked for when it is opened, so that the length is that of all of them, times go on over a join, and a seek goes to the part that holds the target. `next_packet` still returns `ResetRequired` at a join, and `tracks` then has the codec parameters of the new part, but the same id, time base and length. The end of a part could be missed if the search for it ended inside of its last page (2026-12-27).
 - `symphonia-format-isomp4`, `symphonia-common`: AV1, VP8, VP9 and Motion JPEG tracks have a codec. It came from the settings atom alone, which wasn't read for AV1 and VP9 and doesn't exist for a `jpeg` entry, and object type 0x6C was unknown. `av1C` becomes the extra data (2026-12-27).
+- `symphonia-format-mkv`: in a block with several frames on a track without a default duration, the first frame has the time and the length of the block, and the others have the same time and no length. Before, the length was shared out evenly, which is wrong for Vorbis (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

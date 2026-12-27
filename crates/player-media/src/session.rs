@@ -207,6 +207,8 @@ pub struct MediaSession {
     symphonia: Option<std::cell::RefCell<Box<dyn symphonia::core::formats::FormatReader>>>,
     symphonia_path: Option<std::path::PathBuf>,
     symphonia_eof: bool,
+    /// The stream and time of the packet that was read last.
+    last_time: Option<(usize, i64)>,
     avi: Option<std::cell::RefCell<oxideav_avi::demuxer::AviDemuxer>>,
     _no_send: PhantomData<*mut ()>,
 }
@@ -928,6 +930,7 @@ impl MediaSession {
                 symphonia: Some(std::cell::RefCell::new(pilot)),
                 symphonia_path: Some(local.clone()),
                 symphonia_eof: false,
+                last_time: None,
                 avi: None,
                 _no_send: PhantomData,
             };
@@ -949,6 +952,7 @@ impl MediaSession {
                 symphonia: None,
                 symphonia_path: None,
                 symphonia_eof: false,
+                last_time: None,
                 avi: Some(std::cell::RefCell::new(avi)),
                 _no_send: PhantomData,
             };
@@ -1076,6 +1080,7 @@ impl MediaSession {
             symphonia: None,
             symphonia_path: None,
             symphonia_eof: false,
+            last_time: None,
             avi: None,
             _no_send: PhantomData,
         })
@@ -1669,10 +1674,14 @@ impl MediaSession {
         let pts = packet.pts.get().saturating_sub(start);
         let dts = packet.dts.get().saturating_sub(start);
         let duration = i64::try_from(packet.dur.get()).unwrap_or(i64::MAX);
+        // An MKV can store several packets of sound in a block, and then only the first one has a time.
+        let time = Some((stream_index, pts));
+        let has_time = duration > 0 || self.last_time != time || self.opened.get(stream_index).is_none_or(|stream| stream.kind != StreamKind::Audio);
+        self.last_time = time;
         Ok(Packet {
             stream_index,
-            pts_seconds: seconds(pts),
-            dts_seconds: seconds(dts),
+            pts_seconds: seconds(pts).filter(|_| has_time),
+            dts_seconds: seconds(dts).filter(|_| has_time),
             duration_seconds: seconds(duration),
             pts_ticks: Some(pts),
             dts_ticks: Some(dts),
@@ -1919,6 +1928,8 @@ impl MediaSession {
                 self.symphonia_eof = false;
             }
             drop(current);
+            // The packet that was read last can be the first one now.
+            self.last_time = None;
             self.find_part(false);
             return Ok(());
         }
@@ -2441,6 +2452,32 @@ mod tests {
                 let after = read_all(&mut session);
                 let wrong = after.iter().filter(|packet| !straight.contains(packet)).count();
                 assert_eq!((wrong, after.is_empty()), (0, false), "{name}: of {} packets after {target} s", after.len());
+            }
+        }
+    }
+
+    /// These files don't say how long a packet of sound is. A packet that only has the time of the one before it is
+    /// given out without a time, and after a seek there is none before it.
+    #[test]
+    fn mkv_sound_has_a_time_after_a_seek_to_the_packet_read_last() {
+        for name in ["unpacked-sound.mkv", "packed-sound.mkv", "packed-sound-lengths.mkv"] {
+            let sound = |session: &mut MediaSession| loop {
+                let packet = session.read_packet().expect("a packet of sound");
+                if session.streams()[packet.stream_index].kind == StreamKind::Audio {
+                    break packet;
+                }
+            };
+            for before in 0..12 {
+                let mut session = open_small(name);
+                let mut time = None;
+                for _ in 0..=before {
+                    time = sound(&mut session).pts_seconds.or(time);
+                }
+                let time = time.expect("the first packet has a time");
+                session.seek_seconds(time).expect("seeks");
+                let packet = sound(&mut session);
+                assert!(name == "packed-sound-lengths.mkv" || packet.duration_seconds == Some(0.0), "{packet:?}");
+                assert!(packet.pts_seconds.is_some_and(|at| at <= time), "{name}: {:?} after a seek to {time}", packet.pts_seconds);
             }
         }
     }
