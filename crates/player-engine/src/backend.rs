@@ -2004,6 +2004,47 @@ mod tests {
         }
     }
 
+    /// The sound of a film that is played from the start, and from `seek` on once it runs.
+    fn heard(film: &Path, seek: Option<f64>) -> Vec<f32> {
+        let (ready, _is_ready) = mpsc::channel();
+        let (engine, setup, links) = SchedulerEngine::prepare(film, SinkKind::Null, StartState::default(), true, false);
+        let demux = EngineDemux::open(film).unwrap();
+        let (info, form) = sound_form(&demux, demux.selected_audio_stream().unwrap()).unwrap();
+        let audio = EngineAudio::open(&info, 48_000, form.0).unwrap();
+        let tape = Arc::new(Mutex::new((Vec::new(), 0)));
+        let sink = Box::new(TapeSink { null: NullSink::new(1, 48_000), tape: tape.clone() });
+        let person = thread::spawn(move || {
+            if let Some(seek) = seek {
+                poll_until(&engine, StdDuration::from_secs(5), |status| status.position > 0.2);
+                engine.seek(seek, SeekPrecision::Exact);
+            }
+            poll_until(&engine, StdDuration::from_secs(10), |status| status.ended)
+        });
+        assert!(run_worker((setup, links, Announce::Ready(ready)), Some(Follow { demux, audio, sink, form })).is_none());
+        let status = person.join().unwrap();
+        assert!(status.error.is_none() && status.damage.is_none(), "{status:?}");
+        std::mem::take(&mut tape.lock().unwrap().0)
+    }
+
+    /// The pictures of two of these are 0.8 s behind their sound in the file, so a keyframe comes after the sound for it.
+    #[test]
+    fn the_sound_after_a_seek_is_whole() {
+        let films = ["chirp.mkv", "late-picture.mkv", "late-picture-no-index.mkv"];
+        let runs = films.map(|film| [None, Some(0.0), Some(1.1), Some(2.2)].map(|seek| (film, seek)));
+        let runs: Vec<_> = runs.into_iter().flatten().map(|(film, seek)| (film, seek, thread::spawn(move || heard(&media_fixture(film), seek)))).collect();
+        let runs: Vec<_> = runs.into_iter().map(|(film, seek, run)| (film, seek, run.join().unwrap())).collect();
+        let whole = &runs[0].2;
+        for (film, seek, tape) in &runs {
+            // The times in an MKV are rounded to 1 ms, so a seek can be off by that.
+            let from = seek.map_or(0, |seek| (seek * 48_000.0).round() as usize + 48);
+            let (end, tail) = (&whole[from..], &tape[tape.len().saturating_sub(whole.len() - from)..]);
+            assert_eq!(tail.len(), end.len(), "{film} {seek:?}");
+            let worst = tail.iter().zip(end).map(|(heard, sound)| (heard - sound).abs()).fold(0.0, f32::max);
+            // An MP3 packet can need the ones before it, so the first ones after a seek are not exact.
+            assert!(worst < 0.02, "{film} {seek:?}: the sound differs by {worst}");
+        }
+    }
+
     /// Where a file is about to follow another one.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(super) enum HandOver {

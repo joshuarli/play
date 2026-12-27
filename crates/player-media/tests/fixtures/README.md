@@ -44,6 +44,13 @@ ffmpeg "$@" -movflags empty_moov+default_base_moof+frag_keyframe fragments.mp4
 
 `late-packed-audio.mkv` is silent MP3 that starts at 0.040 s and has four packets in each block, as mkvmerge packs sound. `late-packed-audio.py` in this directory writes it. `late-packed-audio-no-index.mkv` is the same without the index, written with `--no-index`.
 
+`late-picture.mkv` is `chirp.mkv` with each picture 0.8 s behind its sound in the file, as FFmpeg writes a film whose encoder looks ahead. `late-picture-no-index.mkv` is the same without the index:
+
+```sh
+python3 late-picture.py chirp.mkv late-picture.mkv
+python3 late-picture.py chirp.mkv late-picture-no-index.mkv --no-index
+```
+
 The `song.*` files have 440 Hz at half of full scale for 0.3 s, and what their encoders added. `song-itunes.m4a` states it in the way of iTunes, without an edit list:
 
 ```sh

@@ -2549,6 +2549,34 @@ mod tests {
         }
     }
 
+    /// The first picture of these files comes after 0.8 s of sound, and its index entry points to it.
+    #[test]
+    fn mkv_seeks_back_to_the_sound_before_the_first_picture() {
+        for name in ["late-picture.mkv", "late-picture-no-index.mkv"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+            let mut session = MediaSession::open(&path).expect("fixture opens");
+            let video = session.streams().iter().find(|stream| stream.kind == StreamKind::Video).unwrap().index;
+            let mut first_times = |target| {
+                session.seek_seconds(target).expect("seeks");
+                let mut firsts = [None; 2];
+                while let [picture, sound] = &mut firsts
+                    && (picture.is_none() || sound.is_none())
+                {
+                    let packet = session.read_packet().expect("a packet");
+                    let first = if packet.stream_index == video { picture } else { sound };
+                    *first = first.or(packet.pts_ticks);
+                }
+                firsts.map(Option::unwrap)
+            };
+            assert_eq!(first_times(2.5)[0], 2000, "{name}");
+            // The sound starts with what the encoder added.
+            assert_eq!(first_times(0.0), [0, -69], "{name}");
+            // Between keyframes it is the keyframe, and its sound is further back.
+            let [picture, sound] = first_times(1.0);
+            assert!(picture == 1000 && sound > 1600, "{name}: the sound starts at {sound}");
+        }
+    }
+
     /// The index of this file also has the start of each subtitle, at 0.2 and 1.6 s.
     #[test]
     fn mkv_seeks_start_at_a_keyframe_with_subtitles_in_the_index() {

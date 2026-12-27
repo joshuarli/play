@@ -707,7 +707,7 @@ impl<'s> MkvReader<'s> {
 
         let entry = match &self.cues {
             // If cues exist, seek to the nearest cue point.
-            Some(cues) if !cues.points.is_empty() => find_cue(cues, id, tb, ts)?,
+            Some(cues) if !cues.points.is_empty() => find_cue(cues, id, tb, ts, self.first_cluster)?,
             _ => self.find_entry(id, ts)?,
         };
 
@@ -727,7 +727,15 @@ impl<'s> MkvReader<'s> {
     fn find_entry(&mut self, id: u32, ts: Timestamp) -> Result<Entry> {
         self.walk_clusters(id, ts)?;
 
+        let first = *self.walked.first().ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
+        let first_ts = self.block_ts(id, first.timestamp, 0.into()).unwrap_or(ts);
+
         for index in (0..self.walked.len()).rev() {
+            // Sound that belongs to the first picture can be before it, so the start is the start of the file.
+            if ts <= first_ts {
+                break;
+            }
+
             let cluster = self.walked[index];
 
             if cluster.no_keyframe_of != Some(id)
@@ -737,9 +745,6 @@ impl<'s> MkvReader<'s> {
                 return Ok(entry);
             }
         }
-
-        let first = self.walked.first().ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
-        let first_ts = self.block_ts(id, first.timestamp, 0.into()).unwrap_or(ts);
 
         Ok(Entry { ts: first_ts, cluster_pos: first.pos, cluster_rel_pos: None })
     }
@@ -1322,8 +1327,9 @@ fn block_size(bytes: &[u8; SCAN_LEN], tracks: &HashMap<u32, TrackState>) -> Opti
     (block_size >= 4 && block_size <= data_size && tracks.contains_key(&track_num)).then_some(size)
 }
 
-/// Find the last cue point of a track at or before `ts`.
-fn find_cue(cues: &CuesElement, id: u32, tb: TimeBase, ts: Timestamp) -> Result<Entry> {
+/// Find the last cue point of a track at or before `ts`. If there is none before it, use the start of the first
+/// cluster, because sound that belongs to the first picture can be before the cue point.
+fn find_cue(cues: &CuesElement, id: u32, tb: TimeBase, ts: Timestamp, first_cluster: u64) -> Result<Entry> {
     // Convert the timestamp being seeked to for iterating the cue points. If the timestamp is
     // negative, then this is an error because cue points only contain unsigned ticks.
     let ts = SignedTrackTicks::from(ts)
@@ -1338,7 +1344,6 @@ fn find_cue(cues: &CuesElement, id: u32, tb: TimeBase, ts: Timestamp) -> Result<
     let mut entry = None;
 
     for cue_point in &cues.points {
-        // Nothing can be read before the first cue point, so start there for an earlier time.
         if cue_point.time > ts && entry.is_some() {
             break;
         }
@@ -1346,12 +1351,13 @@ fn find_cue(cues: &CuesElement, id: u32, tb: TimeBase, ts: Timestamp) -> Result<
         let mut positions = cue_point.positions.iter();
 
         if let Some(positions) = positions.find(|it| !has_own || is_own(it)) {
+            let is_start = entry.is_none() && cue_point.time >= ts && first_cluster < positions.cluster_pos;
             entry = Some(Entry {
                 // The cue time is in Segment ticks, which are the track time base units in this
                 // demuxer, so it is already the actual ts.
                 ts: Timestamp::new(cue_point.time.get() as i64),
-                cluster_pos: positions.cluster_pos,
-                cluster_rel_pos: positions.cluster_rel_pos,
+                cluster_pos: if is_start { first_cluster } else { positions.cluster_pos },
+                cluster_rel_pos: positions.cluster_rel_pos.filter(|_| !is_start),
             });
         }
     }

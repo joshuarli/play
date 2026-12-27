@@ -31,7 +31,8 @@ mod tests {
         /// If given, the file states this length, and a seek beyond it fails.
         length: Option<f64>,
         seeks: usize,
-        failed_seeks: usize,
+        /// Whether each seek failed.
+        failed_seeks: Vec<bool>,
     }
 
     impl FakeDemux {
@@ -146,7 +147,7 @@ mod tests {
                 failing_seeks: Vec::new(),
                 length: None,
                 seeks: 0,
-                failed_seeks: 0,
+                failed_seeks: Vec::new(),
             }
         }
     }
@@ -181,13 +182,14 @@ mod tests {
         fn seek(&mut self, seconds: f64) -> Result<(), String> {
             self.seeks += 1;
             if !self.failing_seeks.is_empty() && self.failing_seeks[(self.seeks - 1) % self.failing_seeks.len()] {
-                self.failed_seeks += 1;
+                self.failed_seeks.push(true);
                 return Err("no way to seek".to_string());
             }
             if self.length.is_some_and(|length| seconds > length) {
-                self.failed_seeks += 1;
+                self.failed_seeks.push(true);
                 return Err("beyond the end".to_string());
             }
+            self.failed_seeks.push(false);
             let seconds = match self.keyframe_interval {
                 Some(interval) => self.keyframe_at(interval, seconds),
                 None => seconds,
