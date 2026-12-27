@@ -33,7 +33,7 @@ pub fn text_width(text: &str) -> usize {
 /// Whether a character that takes no cell would change more than the one before it: the direction of the line, or
 /// the width of a symbol.
 fn is_left_out(ch: char) -> bool {
-    matches!(ch, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fe0f}')
+    matches!(ch, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fe0f}')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,7 +305,7 @@ mod tests {
     fn marks_are_written_with_the_character_before_them() {
         let (fg, bg) = ((255, 255, 255), (0, 0, 0));
         let mut canvas = Canvas::new(6, 1, bg);
-        assert_eq!(canvas.put(0, 0, "e\u{323}\u{302}\u{202e}語\u{301}a", fg, bg, false), 4);
+        assert_eq!(canvas.put(0, 0, "e\u{323}\u{302}\u{202e}\u{61c}語\u{301}a", fg, bg, false), 4);
         assert_eq!(canvas.cells[0].marks, ['\u{323}', '\u{302}', '\0', '\0']);
         assert_eq!((canvas.cells[1].ch, canvas.cells[3].ch), ('語', 'a'));
         assert!(canvas.render(None).contains("e\u{323}\u{302}\u{1b}[1;2H語\u{301}\u{1b}[1;4Ha"));
