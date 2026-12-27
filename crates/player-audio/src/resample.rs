@@ -1,5 +1,7 @@
 use std::f64::consts::PI;
 
+use crate::dot::{LANES, dot};
+
 /// Changes the sample rate with a windowed sinc filter, which leaves out what the lower one of the rates can't have.
 pub struct Resampler {
     in_rate: u32,
@@ -27,9 +29,6 @@ const KAISER_BETA: f64 = 9.0;
 /// A higher ratio of rates only comes from damaged files, and would need a very long filter.
 const LARGEST_RATIO: f64 = 16.0;
 
-/// How many products are added up side by side, which the processor can do at once.
-const LANES: usize = 8;
-
 /// The filter for each place, one after the other.
 fn filter(ratio: f64) -> (Vec<f32>, usize) {
     let stretch = ratio.clamp(1.0, LARGEST_RATIO);
@@ -51,17 +50,6 @@ fn filter(ratio: f64) -> (Vec<f32>, usize) {
         out.extend(row.iter().map(|value| (value / sum) as f32));
     }
     (out, 2 * half)
-}
-
-/// The sum of the samples, each with its weight.
-fn weighed(samples: &[f32], weights: &[f32]) -> f32 {
-    let mut sums = [0.0; LANES];
-    for (samples, weights) in samples.as_chunks::<LANES>().0.iter().zip(weights.as_chunks::<LANES>().0) {
-        for ((sum, sample), weight) in sums.iter_mut().zip(samples).zip(weights) {
-            *sum += sample * weight;
-        }
-    }
-    sums.iter().sum()
 }
 
 /// The modified Bessel function of the first kind, of order 0.
@@ -172,7 +160,7 @@ impl Resampler {
             self.weights.clear();
             self.weights.extend(before.iter().zip(after).map(|(before, after)| before + (after - before) * share));
             let needed = first..first + self.taps;
-            output.extend(self.scratch.iter().map(|samples| weighed(&samples[needed.clone()], &self.weights)));
+            output.extend(self.scratch.iter().map(|samples| dot(&samples[needed.clone()], &self.weights)));
             self.emitted += 1;
         }
     }

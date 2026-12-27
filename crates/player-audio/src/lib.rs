@@ -6,6 +6,7 @@ pub mod backend_alsa;
 pub mod backend_coreaudio;
 pub mod clock;
 pub mod decode;
+mod dot;
 pub mod mix;
 pub mod pipeline;
 pub mod resample;
