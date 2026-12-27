@@ -57,5 +57,8 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-metadata`: ID3 text that is stated as ISO/IEC 8859-1, ID3v1 and RIFF INFO text that isn't UTF-8 are read as Windows-1252. Before, a quote or dash of it was U+FFFD, or a control code from ID3v1, and so was each letter above ASCII in RIFF INFO (2026-12-27).
 - `symphonia-metadata`: each value of an ID3v2.4 text frame with several is a tag of its own, such as the artists of a song. Before, it was one tag with a list and no standard meaning (2026-12-27).
 - `symphonia-format-riff`: the tags of a WAV file are in `metadata`. Its `INFO` list was read and then left out, and lists after the sound, and `id3 ` chunks, weren't read (2026-12-27).
+- `symphonia-format-mkv`: without cues, a seek looks by halves for a cluster before the time and walks from there. Before, it walked all clusters up to the time, which are thousands of reads in a long recording. The walked clusters stay in order, with a mark at each gap, and a gap is filled when the last keyframe can be in it (2026-12-27).
+- `symphonia-format-isomp4`: a seek in a fragmented file looks by halves for the fragments around the time, by the times in `tfdt`. Before, it read all fragments up to the time. The fragments that are passed over aren't known then, so a seek back can forget the known ones and start anew. If the fragments don't say their times, or these aren't in order, all are read as before (2026-12-27).
+- `symphonia-format-isomp4`: the last fragment is read even if no `mdat` header follows it (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

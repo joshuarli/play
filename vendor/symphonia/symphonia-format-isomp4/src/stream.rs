@@ -38,6 +38,12 @@ pub trait StreamSegment: Send + Sync {
     /// Gets the sequence number of this segment.
     fn sequence_num(&self) -> u32;
 
+    /// Gets the byte position of the atom that this segment is from.
+    fn start_pos(&self) -> u64;
+
+    /// Returns `true` if it is known when a track goes on after this segment.
+    fn is_placed(&self, track_num: usize) -> bool;
+
     /// Returns `true` if all tracks end in this segment.
     fn all_tracks_ended(&self) -> bool;
 
@@ -76,6 +82,8 @@ pub trait StreamSegment: Send + Sync {
 /// Track-to-stream sequencing information.
 #[derive(Copy, Clone, Debug, Default)]
 struct SequenceInfo {
+    /// Whether it is known when the track goes on, which it isn't after a gap until a fragment says so.
+    is_placed: bool,
     /// The sample number of the first sample of a track in a fragment.
     first_sample: u32,
     /// The timestamp of the first sample of a track in a fragment.
@@ -185,6 +193,24 @@ fn fragment_start(base_time: u64, prev_end: u64, timescale: u32, origin: &mut i6
     prev_end
 }
 
+/// How much earlier than the other tracks a track's next fragment can start.
+pub const MAX_LEAD_SECS: f64 = 60.0;
+
+/// Get the time in seconds at which the first track of a fragment starts, if each of its tracks says so.
+pub fn start_time(moof: &MoofAtom, moov: &MoovAtom, origins: &[i64]) -> Option<f64> {
+    let mut first: Option<f64> = None;
+
+    for traf in &moof.trafs {
+        let track_num = moov.traks.iter().position(|trak| trak.tkhd.id == traf.tfhd.track_id)?;
+        let time = i64::try_from(traf.tfdt.as_ref()?.base_media_decode_time).ok()?;
+        let time = time.checked_sub(*origins.get(track_num)?)? as f64;
+        let time = time / f64::from(moov.traks[track_num].mdia.mdhd.timescale.get());
+        first = Some(first.map_or(time, |first| first.min(time)));
+    }
+
+    first
+}
+
 pub struct MoofSegment {
     moof: MoofAtom,
     moov: Arc<MoovAtom>,
@@ -194,15 +220,18 @@ pub struct MoofSegment {
 
 impl MoofSegment {
     /// Instantiate a new segment from a `MoofAtom`. `origins` has the time of each track that the
-    /// fragments state for the start of the stream.
+    /// fragments state for the start of the stream. `is_after_gap` says that the fragments after `prev` were passed
+    /// over.
     pub fn new(
         moof: MoofAtom,
         moov: Arc<MoovAtom>,
         prev: &dyn StreamSegment,
+        is_after_gap: bool,
         placements: Arc<[Placement]>,
         origins: &mut [i64],
     ) -> Result<MoofSegment> {
         let mvex = moov.mvex.as_ref().expect("mvex atom present");
+        let start = is_after_gap.then(|| start_time(&moof, &moov, origins)).flatten();
 
         let mut seq = Vec::with_capacity(mvex.trexs.len());
 
@@ -211,8 +240,16 @@ impl MoofSegment {
             let mut info = SequenceInfo {
                 first_sample: prev.track_sample_range(track_num).end,
                 first_ts: prev.track_ts_range(track_num).end,
+                is_placed: prev.is_placed(track_num),
                 ..Default::default()
             };
+
+            // The next fragment of a track can start a bit before this one, and says when.
+            if let (Some(start), Some(trak)) = (start, moov.traks.get(track_num)) {
+                let start = (start - MAX_LEAD_SECS).max(0.0);
+                info.first_ts = (start * f64::from(trak.mdia.mdhd.timescale.get())) as u64;
+                info.is_placed = false;
+            }
 
             // Find the track fragment for the track.
             for (traf_idx, traf) in moof.trafs.iter().enumerate() {
@@ -238,12 +275,14 @@ impl MoofSegment {
                     (&traf.tfdt, moov.traks.get(track_num), origins.get_mut(track_num))
                 {
                     let timescale = trak.mdia.mdhd.timescale.get();
-                    info.first_ts = fragment_start(
-                        tfdt.base_media_decode_time,
-                        info.first_ts,
-                        timescale,
-                        origin,
-                    );
+                    let base_time = tfdt.base_media_decode_time;
+                    info.first_ts = if info.is_placed {
+                        fragment_start(base_time, info.first_ts, timescale, origin)
+                    }
+                    else {
+                        base_time.saturating_sub_signed(*origin)
+                    };
+                    info.is_placed = true;
                 }
             }
 
@@ -270,6 +309,14 @@ impl MoofSegment {
 impl StreamSegment for MoofSegment {
     fn sequence_num(&self) -> u32 {
         self.moof.mfhd.sequence_number
+    }
+
+    fn start_pos(&self) -> u64 {
+        self.moof.moof_base_pos
+    }
+
+    fn is_placed(&self, track_num: usize) -> bool {
+        self.seq[track_num].is_placed
     }
 
     fn all_tracks_ended(&self) -> bool {
@@ -549,6 +596,14 @@ impl StreamSegment for MoovSegment {
     fn sequence_num(&self) -> u32 {
         // The segment defined by the moov atom is always 0.
         0
+    }
+
+    fn start_pos(&self) -> u64 {
+        0
+    }
+
+    fn is_placed(&self, _track_num: usize) -> bool {
+        true
     }
 
     fn all_tracks_ended(&self) -> bool {
