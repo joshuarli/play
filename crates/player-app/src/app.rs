@@ -1138,9 +1138,6 @@ impl App {
             Some(_) => self.paused,
             None => status.paused,
         };
-        self.volume = status.volume as f64 * 100.0;
-        self.muted = status.muted;
-        self.speed = status.speed;
         self.update_osc(&status);
         let failed = status.failed || status.error.is_some();
         if let Some(damage) = status.damage.as_deref().filter(|_| !failed && !self.damage_reported) {
@@ -1968,8 +1965,8 @@ impl TuiPlayer for App {
             pos: status.position,
             duration,
             playing: !self.paused && !path.as_os_str().is_empty(),
-            volume: status.volume as f64,
-            muted: status.muted,
+            volume: self.volume / 100.0,
+            muted: self.muted,
             failure: self.failure.as_ref().map(|(text, _)| text.clone()),
         }
     }
@@ -2359,6 +2356,30 @@ mod tests {
             assert_eq!(selected(&status, TrackKind::Subtitle), wanted, "{sid:?}, {count} subtitles");
         }
         std::fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn every_press_of_a_key_counts_while_the_player_is_busy() {
+        let mut app = App::new(Options { volume: 40.0, ..film_options() });
+        app.open_files(vec![fixture("chirp.mp4")], false).unwrap();
+        for _ in 0..5 {
+            for key in ["RIGHT", "LEFT", "UP", "]", "m"] {
+                app.keypress(key).unwrap();
+                app.tick().unwrap();
+            }
+        }
+        let check = |app: &App| {
+            assert_eq!((app.volume, (app.speed * 10.0).round(), app.muted), (50.0, 15.0, true));
+        };
+        check(&app);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (app.status().volume - 0.5).abs() > 1e-6 || (app.status().speed - 1.5).abs() > 1e-6 || !app.status().muted {
+            assert!(Instant::now() < deadline, "{:?}", app.status());
+            app.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.tick().unwrap();
+        check(&app);
     }
 
     #[test]

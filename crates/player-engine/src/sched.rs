@@ -297,6 +297,11 @@ where
     }
 
     pub fn send(&mut self, command: Command) {
+        // A new speed starts the sound again, so of several in a row only the last one counts.
+        if let (Command::SetSpeed(_), Some(last @ Command::SetSpeed(_))) = (&command, self.commands.last_mut()) {
+            *last = command;
+            return;
+        }
         let (Command::Seek(_, _, generation) | Command::SeekBy(_, _, generation) | Command::Step { generation, .. }) = command else {
             self.commands.push(command);
             return;
@@ -708,12 +713,12 @@ where
                 Command::SetSpeed(speed) => {
                     if matches!(
                         *self.machine.state(),
-                        State::Playing | State::Paused { .. } | State::Draining
+                        State::Playing | State::Paused { .. } | State::Draining | State::Ended
                     ) && speed.is_finite() && (0.01..=100.0).contains(&speed) {
                         if speed != self.clock.speed() {
                             self.observe(now);
                             let position = self.clock.position(now);
-                            if self.has_active_audio() {
+                            if self.has_active_audio() && *self.machine.state() != State::Ended {
                                 self.restart_audio(position, now);
                                 if matches!(self.machine.state(), State::Error) { return; }
                             }

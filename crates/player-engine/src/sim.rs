@@ -1866,6 +1866,24 @@ mod tests {
     }
 
     #[test]
+    fn a_speed_set_at_the_end_holds_for_what_plays_next() {
+        let mut h = Harness::new(FakeDemux::av(1.0, 25.0, 0.04), false);
+        h.run(400, DT, &[]);
+        assert_eq!(h.sim.state(), State::Ended);
+        let position = h.sim.clock_position(h.now);
+        for speed in [1.5, 2.0] {
+            h.sim.send(Command::SetSpeed(speed));
+        }
+        h.step_checked(DT);
+        assert_eq!((h.sim.state(), h.sim.clock_position(h.now), h.sim.speed()), (State::Ended, position, 2.0));
+        h.sim.send(Command::Seek(0.0, SeekPrecision::Exact, 1));
+        h.step_checked(DT);
+        let before = h.sim.clock_position(h.now);
+        let _ = played(&mut h, 0.3);
+        assert!((h.sim.clock_position(h.now) - before - 0.6).abs() < 0.05);
+    }
+
+    #[test]
     fn speed_change_advances_system_clock_faster() {
         let mut h = Harness::new(FakeDemux::build(1.0, 25.0, 0.0, 0, false, false), false);
         h.sim.open();
@@ -1994,7 +2012,7 @@ mod tests {
         let mut h = Harness::new(FakeDemux::av(0.4, 25.0, 0.04), false);
         h.run(300, DT, &[]);
         assert_eq!(h.sim.state(), State::Ended);
-        h.sim.send(Command::SetSpeed(2.0));
+        h.sim.send(Command::DisableAudio);
         h.sim.send(Command::SwitchAudio(3));
         for _ in 0..5 {
             h.sim.audio_output_mut().consume(DT);
