@@ -352,3 +352,13 @@ done
 ```sh
 ffmpeg -fflags +bitexact -bitexact -f lavfi -i "color=gray:s=50x38:r=10:d=0.2,geq=lum='if(lt(X,25),50,200)':cb='if(lt(X,12),60,190)':cr=128" -pix_fmt yuv420p -c:v mpeg4 -q:v 2 -flags:v +bitexact odd-size.avi
 ```
+
+The `many-*` recordings and `few-keyframes.mp4` are four minutes long and have no index. The MP4s have a fragment every 2 seconds, and `many-fragments.mp4` a keyframe in each. The other two have a keyframe every 30 seconds. The MKV has a cluster every 1.5 seconds or less, and is written to a pipe, so that it gets no cues:
+
+```sh
+small=(-fflags +bitexact -f lavfi -i testsrc2=s=16x16:r=2:d=240 -f lavfi -i anullsrc=r=8000:cl=mono:d=240 -c:v libx264 -x264-params info=0 -crf 50 -c:a aac -b:a 8k -flags:v +bitexact -flags:a +bitexact -shortest)
+ffmpeg "${small[@]}" -g 4 -movflags frag_keyframe+empty_moov+default_base_moof+skip_trailer many-fragments.mp4
+ffmpeg "${small[@]}" -g 60 -keyint_min 60 -sc_threshold 0 -frag_duration 2000000 -movflags empty_moov+default_base_moof+skip_trailer few-keyframes.mp4
+ffmpeg "${small[@]}" -g 60 -keyint_min 60 -sc_threshold 0 few-keyframes.mkv
+ffmpeg -fflags +bitexact -i few-keyframes.mkv -c copy -cluster_time_limit 1500 -f matroska - | cat > many-clusters.mkv
+```

@@ -398,6 +398,11 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         self.reader.is_seekable()
     }
 
+    /// The length of the source as it is now, if it is known.
+    pub(crate) fn len_now(&self) -> Option<u64> {
+        self.reader.len_now()
+    }
+
     /// Save and return the state of the iterator.
     pub(crate) fn save_state(&self) -> EbmlIteratorState<S> {
         EbmlIteratorState {

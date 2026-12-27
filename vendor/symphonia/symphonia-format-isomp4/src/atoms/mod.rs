@@ -654,10 +654,22 @@ pub trait Atom: Sized {
 }
 
 /// A place among the atoms, from [`AtomIterator::place`].
+#[derive(Copy, Clone)]
 pub(crate) struct Place {
     pending: Option<AtomHeader>,
     pos: u64,
     finished: bool,
+}
+
+impl Place {
+    /// The place of the atom at `pos`, which is in no other one.
+    pub(crate) fn at(pos: u64) -> Self {
+        Place { pending: None, pos, finished: false }
+    }
+
+    pub(crate) fn pos(&self) -> u64 {
+        self.pos
+    }
 }
 
 /// An ISO Base Media File Format (ISOBMFF) Atom iterator supporting hierarchical traversal.
@@ -906,6 +918,39 @@ impl<R: ReadAtom> AtomIterator<R> {
         }
 
         Ok(())
+    }
+
+    /// Find the first place from `pos` on, and before `end`, where `accept` takes the `len` bytes that follow. The
+    /// iterator must then be sent somewhere.
+    pub(crate) fn scan(
+        &mut self,
+        pos: u64,
+        end: u64,
+        len: usize,
+        accept: impl Fn(&[u8]) -> bool,
+    ) -> Result<Option<u64>>
+    where
+        R: MediaSource,
+    {
+        const CHUNK_LEN: u64 = 32 * 1024;
+        let mut from = pos;
+
+        while from < end {
+            // The chunks overlap, so that each place is seen whole.
+            let chunk_len = (end - from).min(CHUNK_LEN) as usize + len - 1;
+            self.seek_reader(from)?;
+            let chunk = self.reader.read_boxed_slice(chunk_len)?;
+
+            if let Some(index) = chunk.windows(len).position(&accept) {
+                return Ok(Some(from + index as u64));
+            }
+            if chunk.len() < chunk_len {
+                break;
+            }
+            from += CHUNK_LEN;
+        }
+
+        Ok(None)
     }
 
     /// End iteration. No more atoms will be returned, but raw data can still be read from any

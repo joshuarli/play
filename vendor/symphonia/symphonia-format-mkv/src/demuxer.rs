@@ -17,7 +17,7 @@ use symphonia_core::formats::well_known::FORMAT_ID_MKV;
 use symphonia_core::io::*;
 use symphonia_core::meta::{Metadata, MetadataLog};
 use symphonia_core::support_format;
-use symphonia_core::units::TimeBase;
+use symphonia_core::units::{Time, TimeBase};
 
 use log::{info, warn};
 
@@ -68,7 +68,7 @@ pub struct MkvReader<'s> {
     frames: VecDeque<Frame>,
     /// The position of the first cluster, relative to the segment's data.
     first_cluster: u64,
-    /// The clusters found so far by walking the file, in order. Only used without cues.
+    /// The clusters found so far by walking the file, in the order of their positions. Only used without cues.
     walked: Vec<WalkedCluster>,
     /// Where the data stopped making sense. Reading goes on at the next cluster after it.
     damaged_at: Option<u64>,
@@ -85,6 +85,8 @@ struct WalkedCluster {
     timestamp: SegmentTicks,
     /// A track that is known to have no keyframe in this cluster.
     no_keyframe_of: Option<u32>,
+    /// The clusters between this one and the one before it in the list aren't known.
+    is_after_gap: bool,
 }
 
 /// A place to start reading from.
@@ -108,6 +110,15 @@ struct ClusterState {
 /// How much of the end of the file is searched for the last cluster: more each time, but never so
 /// much that a large file takes longer to open.
 const TAIL_LENS: [u64; 4] = [1 << 18, 1 << 20, 1 << 22, 1 << 24];
+
+/// How far clusters are walked one after another to a time. Something farther away is looked for by halves first.
+const MAX_WALK_LEN: u64 = 1 << 23;
+
+/// How far the next cluster is looked for from the middle of what is left. Few clusters are longer.
+const MAX_PROBE_LEN: u64 = 1 << 24;
+
+/// How long before a cluster without a keyframe the last one is looked for: more each time, and at last everywhere.
+const LEADS_SECS: [f64; 3] = [10.0, 60.0, 600.0];
 
 impl<'s> MkvReader<'s> {
     pub fn try_new(mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
@@ -730,7 +741,12 @@ impl<'s> MkvReader<'s> {
         let first = *self.walked.first().ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
         let first_ts = self.block_ts(id, first.timestamp, 0.into()).unwrap_or(ts);
 
-        for index in (0..self.walked.len()).rev() {
+        let mut index = self.walked.len();
+        let mut leads = LEADS_SECS.into_iter();
+
+        while index > 0 {
+            index -= 1;
+
             // Sound that belongs to the first picture can be before it, so the start is the start of the file.
             if ts <= first_ts {
                 break;
@@ -738,15 +754,41 @@ impl<'s> MkvReader<'s> {
 
             let cluster = self.walked[index];
 
+            if self.block_ts(id, cluster.timestamp, 0.into()).is_none_or(|start| start > ts) {
+                continue;
+            }
+
             if cluster.no_keyframe_of != Some(id)
-                && self.block_ts(id, cluster.timestamp, 0.into()).is_some_and(|start| start <= ts)
                 && let Some(entry) = self.find_keyframe(index, id, ts)?
             {
                 return Ok(entry);
             }
+
+            // The last keyframe is in the part that was jumped over, and most likely near its end.
+            if cluster.is_after_gap && index > 0 {
+                let mut next = index;
+
+                if let Some(before) = leads.next().and_then(|lead| self.ts_before(id, cluster.timestamp, lead))
+                    && let Some(near) = self.find_near(id, before, index)?
+                {
+                    self.walked.insert(index, near);
+                    next += 1;
+                }
+
+                self.walk(id, ts, next)?;
+                index = self.walked.partition_point(|walked| walked.pos < cluster.pos);
+                self.walked[index].is_after_gap = false;
+            }
         }
 
         Ok(Entry { ts: first_ts, cluster_pos: first.pos, cluster_rel_pos: None })
+    }
+
+    /// Get the time some seconds before a cluster in the timebase of a track.
+    fn ts_before(&self, id: u32, cluster: SegmentTicks, seconds: f64) -> Option<Timestamp> {
+        let time_base = self.tracks.iter().find(|track| track.id == id)?.time_base?;
+        let time = time_base.calc_time(self.block_ts(id, cluster, 0.into())?)?.as_secs_f64();
+        time_base.calc_timestamp(Time::try_from_secs_f64((time - seconds).max(0.0))?)
     }
 
     /// Get the time of a block in the timebase of its track.
@@ -755,19 +797,95 @@ impl<'s> MkvReader<'s> {
         calculate_block_pts(cluster, rel_ts, track).map(|pts| pts.into_ts())
     }
 
-    /// Find clusters from the last known one on, until one starts after `ts` or there are no more.
-    ///
-    /// Every step moves on in the file, so this ends at the end of the file at the latest.
+    /// Find the cluster that `ts` is in, and the one after it.
     fn walk_clusters(&mut self, id: u32, ts: Timestamp) -> Result<()> {
-        let is_past = |reader: &Self, timestamp| reader.block_ts(id, timestamp, 0.into()).is_none_or(|start| start > ts);
+        if self.walked.is_empty() {
+            self.walk(id, ts, 0)?;
+        }
 
-        if self.walked.last().is_some_and(|last| is_past(self, last.timestamp)) {
+        // The place of the first cluster after `ts`.
+        let is_past = |cluster: &WalkedCluster| self.is_past(id, cluster.timestamp, ts);
+        let mut next = self.walked.iter().rposition(|cluster| !is_past(cluster)).map_or(0, |index| index + 1);
+
+        if next == 0 || self.walked.get(next).is_some_and(|cluster| !cluster.is_after_gap) {
             return Ok(());
         }
 
+        if let Some(near) = self.find_near(id, ts, next)? {
+            self.walked.insert(next, near);
+            next += 1;
+        }
+
+        self.walk(id, ts, next)
+    }
+
+    fn is_past(&self, id: u32, timestamp: SegmentTicks, ts: Timestamp) -> bool {
+        self.block_ts(id, timestamp, 0.into()).is_none_or(|start| start > ts)
+    }
+
+    /// Look by halves for a cluster not long before `ts`, between the walked ones at `next - 1` and `next`. Returns
+    /// `None` if the one at `next - 1` is as good, or if the times aren't in order.
+    fn find_near(&mut self, id: u32, ts: Timestamp, next: usize) -> Result<Option<WalkedCluster>> {
+        self.iter.pop_elements_upto(MkvElement::Segment)?;
+
+        let Some(segment) = self.iter.parent()
+        else {
+            return Ok(None);
+        };
+        let segment_pos = segment.data_pos();
+        let file_end = self.iter.len_now().map(|len| len.saturating_sub(segment_pos));
+        let segment_end = segment.size().into_iter().chain(file_end).min();
+
+        let known = self.walked[next - 1];
+        let mut near = known;
+        let mut end = match self.walked.get(next) {
+            Some(cluster) => cluster.pos,
+            None => segment_end.unwrap_or(0),
+        };
+
+        while end.saturating_sub(near.pos) > MAX_WALK_LEN {
+            let middle = near.pos + (end - near.pos) / 2;
+            let from = segment_pos + middle;
+            let probe_end = segment_pos + end.min(middle.saturating_add(MAX_PROBE_LEN));
+
+            // The part before a place that can't be read may still have it.
+            if !self.find_cluster_until(from, Some(probe_end)).unwrap_or(false) {
+                end = middle;
+                continue;
+            }
+
+            let pos = self.iter.pos() - segment_pos;
+            let Some(timestamp) = self.read_timestamp()
+            else {
+                return Ok(None);
+            };
+
+            if timestamp < near.timestamp {
+                return Ok(None);
+            }
+
+            if self.is_past(id, timestamp, ts) {
+                end = middle;
+            }
+            else {
+                near = WalkedCluster { pos, timestamp, no_keyframe_of: None, is_after_gap: true };
+            }
+        }
+
+        Ok(Some(near).filter(|near| near.pos > known.pos))
+    }
+
+    /// Find clusters from the walked one at `next - 1` on, or from the first one, until one starts after `ts`, the
+    /// walked one at `next` follows, or there are no more.
+    ///
+    /// Every step moves on in the file, so this ends at the end of the file at the latest.
+    fn walk(&mut self, id: u32, ts: Timestamp, mut next: usize) -> Result<()> {
+        // Only the first cluster is needed to look for the others by halves.
+        let is_first = next == 0;
+
         self.iter.pop_elements_upto(MkvElement::Segment)?;
         let segment_pos = self.iter.parent().map_or(0, |segment| segment.data_pos());
-        self.iter.seek_to_child(self.walked.last().map_or(self.first_cluster, |last| last.pos))?;
+        self.iter.seek_to_child(if is_first { self.first_cluster } else { self.walked[next - 1].pos })?;
 
         loop {
             let start = self.next_pos();
@@ -788,7 +906,15 @@ impl<'s> MkvReader<'s> {
             };
 
             let pos = header.pos() - segment_pos;
-            let has_end = header.end().is_some();
+            let has_end = header.end().is_some() || is_first;
+
+            if let Some(known) = self.walked.get_mut(next)
+                && known.pos <= pos
+            {
+                known.is_after_gap = false;
+                break;
+            }
+
             let mut timestamp = None;
 
             self.iter.push_element()?;
@@ -809,7 +935,7 @@ impl<'s> MkvReader<'s> {
                     Err(_) => break false,
                 }
 
-                if timestamp.is_some_and(|timestamp| has_end || is_past(self, timestamp)) {
+                if timestamp.is_some_and(|timestamp| has_end || self.is_past(id, timestamp, ts)) {
                     break true;
                 }
             };
@@ -818,12 +944,14 @@ impl<'s> MkvReader<'s> {
             self.iter.pop_element()?;
 
             if let Some(timestamp) = timestamp {
-                // The walk starts with the last known cluster.
-                if self.walked.last().is_none_or(|last| last.pos < pos) {
-                    self.walked.push(WalkedCluster { pos, timestamp, no_keyframe_of: None });
+                // The walk starts with a known cluster.
+                if next == 0 || self.walked[next - 1].pos < pos {
+                    let cluster = WalkedCluster { pos, timestamp, no_keyframe_of: None, is_after_gap: false };
+                    self.walked.insert(next, cluster);
+                    next += 1;
                 }
 
-                if is_past(self, timestamp) {
+                if is_first || self.is_past(id, timestamp, ts) {
                     break;
                 }
             }
@@ -880,13 +1008,18 @@ impl<'s> MkvReader<'s> {
     /// The four bytes of a cluster's ID can be in a frame too, so the cluster must also start with
     /// its timestamp.
     fn find_cluster(&mut self, pos: u64) -> Result<bool> {
+        self.find_cluster_until(pos, None)
+    }
+
+    /// Like [`Self::find_cluster`], for a cluster that starts before `end`.
+    fn find_cluster_until(&mut self, pos: u64, end: Option<u64>) -> Result<bool> {
         self.iter.pop_elements_upto(MkvElement::Segment)?;
         self.current_cluster = None;
 
         let Some(segment) = self.iter.parent() else {
             return Ok(false);
         };
-        let (segment_pos, segment_end) = (segment.data_pos(), segment.end());
+        let (segment_pos, segment_end) = (segment.data_pos(), segment.end().into_iter().chain(end).min());
         let mut from = pos.max(segment_pos);
 
         loop {
@@ -962,24 +1095,29 @@ impl<'s> MkvReader<'s> {
 
     /// Returns `true` if the next element is a cluster that has its timestamp before any block.
     fn starts_with_timestamp(&mut self) -> bool {
+        self.read_timestamp().is_some()
+    }
+
+    /// Reads the timestamp of the cluster that is the next element, if it comes before any block.
+    fn read_timestamp(&mut self) -> Option<SegmentTicks> {
         if !matches!(self.iter.next_header(), Ok(Some(it)) if it.element_type() == MkvElement::Cluster)
             || self.iter.push_element().is_err()
         {
-            return false;
+            return None;
         }
 
         // A checksum and padding can come first.
         for _ in 0..3 {
             match self.iter.next_header() {
                 Ok(Some(child)) if child.element_type() == MkvElement::Timestamp => {
-                    return self.iter.read_u64().is_ok();
+                    return self.iter.read_u64().ok().map(|value| value.unwrap_or(0).into());
                 }
                 Ok(Some(_)) => (),
-                _ => return false,
+                _ => return None,
             }
         }
 
-        false
+        None
     }
 
     /// Find the last keyframe of a track at or before `ts` in a walked cluster.

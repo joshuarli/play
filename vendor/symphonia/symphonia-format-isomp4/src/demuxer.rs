@@ -24,7 +24,7 @@ use std::io::{Seek, SeekFrom};
 use std::num::NonZero;
 use std::sync::Arc;
 
-use crate::atoms::{AtomError, AtomIterator, AtomType, HandlerType, ReadAtom};
+use crate::atoms::{AtomError, AtomIterator, AtomType, HandlerType, Place, ReadAtom};
 use crate::atoms::{FtypAtom, MetaAtom, MoofAtom, MoovAtom, SidxAtom, TrakAtom};
 use crate::chapters::{MAX_TEXT_LEN, chapters, sample_text};
 use crate::stream::*;
@@ -309,6 +309,14 @@ pub struct IsoMp4Reader<'s> {
     placements: Arc<[Placement]>,
     /// The time of each track that the fragments state for the start of the stream.
     origins: Vec<i64>,
+    /// Where the fragments start, if they can be gone to.
+    fragments: Option<Place>,
+    /// The time of each track that the first fragments state.
+    first_origins: Vec<i64>,
+    /// The fragments between the movie atom and the next segment were passed over.
+    is_after_gap: bool,
+    /// The segments that were known before the reader went elsewhere for a seek.
+    left_segs: Option<(Vec<Box<dyn StreamSegment>>, bool)>,
 }
 
 impl<'s> IsoMp4Reader<'s> {
@@ -599,6 +607,8 @@ impl<'s> IsoMp4Reader<'s> {
         media_info.with_time_base(TimeBase::from_recip(moov.mvhd.timescale));
         media_info.with_duration(Duration::new(moov.mvhd.duration));
 
+        let fragments = (is_seekable && moov.is_fragmented()).then(|| it.place());
+
         let mut reader = IsoMp4Reader {
             iter: it,
             media_info,
@@ -611,7 +621,11 @@ impl<'s> IsoMp4Reader<'s> {
             total_len,
             last_cut_seg: None,
             placements,
+            first_origins: origins.clone(),
             origins,
+            fragments,
+            is_after_gap: false,
+            left_segs: None,
         };
         reader.chapters = reader.track_chapters().or_else(|| reader.listed_chapters(movie.1)).or(opts.external_data.chapters);
 
@@ -870,6 +884,7 @@ impl<'s> IsoMp4Reader<'s> {
                             moof,
                             self.moov.clone(),
                             last_seg.as_ref(),
+                            self.is_after_gap && self.segs.len() == 1,
                             self.placements.clone(),
                             &mut self.origins,
                         )?;
@@ -919,6 +934,8 @@ impl<'s> IsoMp4Reader<'s> {
                     let time =
                         tb.calc_time(ts).ok_or(Error::SeekError(SeekErrorKind::Unseekable))?;
 
+                    self.approach(time)?;
+
                     // Seek all tracks excluding the primary track to the desired time.
                     for t in 0..self.track_states.len() {
                         if t != track_num {
@@ -945,6 +962,8 @@ impl<'s> IsoMp4Reader<'s> {
                     None => 0,
                 };
 
+                self.approach(time)?;
+
                 // Seek all tracks excluding the selected track and discard the result.
                 for t in 0..self.track_states.len() {
                     if t != track_num {
@@ -956,6 +975,200 @@ impl<'s> IsoMp4Reader<'s> {
                 self.seek_track_by_time(track_num, time)
             }
         }
+    }
+
+    /// Reads the fragments around `time`, if they are far from those that are known. Without this, a seek reads all
+    /// those before it, which are thousands of places in a long recording. Nothing is passed over if the fragments don't
+    /// say when they start.
+    fn approach(&mut self, time: Time) -> Result<()> {
+        let (Some(fragments), Some(len)) = (self.fragments, self.iter.stream_len())
+        else {
+            return Ok(());
+        };
+        let seconds = time.as_secs_f64();
+
+        if self.is_after_gap && !self.is_covered(seconds) {
+            self.go_elsewhere(fragments, false)?;
+        }
+        if self.is_passed(seconds) {
+            return Ok(());
+        }
+
+        let known = self.segs.last().filter(|_| self.segs.len() > 1);
+        let mut from = known.map_or(fragments.pos(), |seg| seg.start_pos());
+        let mut end = len;
+        let mut before = seconds;
+        let mut is_covered = true;
+
+        for lead in LEADS_SECS {
+            let place = self.iter.place();
+            let Some((pos, start)) = self.find_fragment(before - lead, from, end, len)
+            else {
+                self.iter.go_back(place)?;
+                break;
+            };
+
+            self.go_elsewhere(Place::at(pos), true)?;
+
+            while !self.is_passed(seconds) && self.try_read_more_segments()? {}
+
+            is_covered = self.is_covered(seconds);
+            if is_covered {
+                break;
+            }
+
+            // The last keyframe is before that place.
+            (from, end, before) = (fragments.pos(), pos, start);
+            self.origins.clone_from(&self.first_origins);
+        }
+
+        if !is_covered {
+            self.go_elsewhere(fragments, false)?;
+        }
+
+        Ok(())
+    }
+
+    /// The tracks to play, with a time in the time scale of each.
+    fn played_at(&self, seconds: f64) -> impl Iterator<Item = (usize, bool, u64)> + '_ {
+        self.tracks.iter().enumerate().filter_map(move |(track_num, track)| {
+            let is_sound = match track.codec_params {
+                Some(CodecParameters::Audio(_)) => true,
+                Some(CodecParameters::Video(_)) => false,
+                _ => return None,
+            };
+            let timescale = self.moov.traks[track_num].mdia.mdhd.timescale.get();
+            Some((track_num, is_sound, (seconds.max(0.0) * f64::from(timescale)) as u64))
+        })
+    }
+
+    /// Returns `true` if all tracks that are played go on after a time in the known segments, apart from those that
+    /// have nothing there.
+    fn is_passed(&self, seconds: f64) -> bool {
+        let last = self.segs.last().expect("always at least one segment from moov atom");
+        self.played_at(seconds).all(|(track_num, _, ts)| last.track_ts_range(track_num).end > ts)
+            || self.is_far_past(seconds)
+    }
+
+    /// Returns `true` if a track that is played goes on for so long after a time in the known segments that the other
+    /// tracks have nothing there.
+    fn is_far_past(&self, seconds: f64) -> bool {
+        let last = self.segs.last().expect("always at least one segment from moov atom");
+        self.played_at(seconds + MAX_LEAD_SECS).any(|(track_num, _, ts)| last.track_ts_range(track_num).end > ts)
+    }
+
+    /// Returns `true` if all tracks can be decoded from a time on with the known segments.
+    fn is_covered(&self, seconds: f64) -> bool {
+        self.played_at(seconds).all(|(track_num, is_sound, ts)| {
+            let mut last_sample = None;
+
+            if self.is_far_past(seconds)
+                && self.segs[1..].iter().all(|seg| seg.track_sample_range(track_num).is_empty())
+            {
+                return true;
+            }
+
+            for seg in self.segs[1..].iter().rev() {
+                let samples = seg.track_sample_range(track_num);
+
+                if samples.is_empty() || seg.track_ts_range(track_num).start > ts {
+                    continue;
+                }
+                if is_sound {
+                    return true;
+                }
+
+                let sample = match last_sample {
+                    Some(sample) => sample,
+                    None => match seg.ts_sample(track_num, ts) {
+                        Ok(sample) => sample.unwrap_or(samples.end - 1),
+                        Err(_) => return false,
+                    },
+                };
+                if matches!(seg.sync_sample(track_num, sample, ts), Ok(Some(_))) {
+                    return true;
+                }
+                last_sample = Some(samples.start.saturating_sub(1));
+            }
+
+            false
+        })
+    }
+
+    /// Forgets the known fragments, and goes on at another place.
+    fn go_elsewhere(&mut self, place: Place, is_after_gap: bool) -> Result<()> {
+        let moov_seg = Box::new(MoovSegment::new(self.moov.clone(), self.placements.clone()));
+        let segs = std::mem::replace(&mut self.segs, vec![moov_seg]);
+        self.left_segs.get_or_insert((segs, self.is_after_gap));
+        self.is_after_gap = is_after_gap;
+        self.last_cut_seg = None;
+        if !is_after_gap {
+            self.origins.clone_from(&self.first_origins);
+        }
+
+        for state in self.track_states.iter_mut() {
+            state.cur_seg = 0;
+            state.next_sample = self.segs[0].track_sample_range(state.track_num).end;
+            state.next_sample_pos = 0;
+            state.base_pos = None;
+        }
+
+        Ok(self.iter.go_back(place)?)
+    }
+
+    /// Looks by halves for a fragment that starts not long before a time, between two places, and gets where and when it
+    /// starts. Returns `None` if it is near enough to `from` to read on from there, or if the fragments don't have times
+    /// in order.
+    fn find_fragment(&mut self, seconds: f64, mut from: u64, mut end: u64, len: u64) -> Option<(u64, f64)> {
+        let (mut from_seconds, mut near) = (0.0, None);
+
+        while end.saturating_sub(from) > MAX_WALK_LEN {
+            let middle = from + (end - from) / 2;
+            let probe_end = end.min(middle + MAX_PROBE_LEN);
+
+            let Some((pos, moof)) = self.next_fragment(middle, probe_end, len)
+            else {
+                end = middle;
+                continue;
+            };
+            let start = start_time(&moof, &self.moov, &self.origins)?;
+
+            if start < from_seconds {
+                return None;
+            }
+            if start > seconds {
+                end = middle;
+            }
+            else {
+                (from, from_seconds, near) = (pos, start, Some((pos, start)));
+            }
+        }
+
+        near
+    }
+
+    /// Finds the first whole fragment that starts from `pos` on and before `end`.
+    fn next_fragment(&mut self, mut pos: u64, end: u64, len: u64) -> Option<(u64, MoofAtom)> {
+        // The four bytes can be in a frame too, so the header that comes first must follow.
+        const START_LEN: usize = 16;
+        let is_start = |bytes: &[u8]| &bytes[4..8] == b"moof" && &bytes[12..16] == b"mfhd";
+
+        // Something else that looks like one is rare.
+        for _ in 0..4 {
+            let found = self.iter.scan(pos, end, START_LEN, is_start).ok()??;
+            self.iter.go_back(Place::at(found)).ok()?;
+
+            let is_whole = self
+                .iter
+                .next_header()
+                .is_ok_and(|header| header.and_then(|header| header.end()).is_some_and(|end| end <= len));
+            if is_whole && let Ok(moof) = self.iter.read_atom::<MoofAtom>() {
+                return Some((found, moof));
+            }
+            pos = found + 1;
+        }
+
+        None
     }
 
     fn seek_track_by_time(&mut self, track_num: usize, time: Time) -> Result<SeekedTo> {
@@ -983,6 +1196,8 @@ impl<'s> IsoMp4Reader<'s> {
             return seek_error(SeekErrorKind::OutOfRange);
         }
 
+        let time_base = self.tracks[track_num].time_base;
+        let seconds = time_base.and_then(|time_base| time_base.calc_time(ts)).map(|time| time.as_secs_f64());
         let mut seg_skip = 0;
 
         let mut seek_loc = 'locate: loop {
@@ -999,7 +1214,7 @@ impl<'s> IsoMp4Reader<'s> {
 
             // Otherwise, try to read more segments from the stream. A track that ends before the
             // timestamp is left at its last sample, so that the other tracks can still be seeked.
-            if !self.try_read_more_segments()? {
+            if seconds.is_some_and(|seconds| self.is_far_past(seconds)) || !self.try_read_more_segments()? {
                 let last = self.segs.iter().enumerate().rev().find_map(|(seg_idx, seg)| {
                     let range = seg.track_sample_range(track_num);
                     (!range.is_empty()).then(|| SeekLocation { seg_idx, sample_num: range.end - 1 })
@@ -1210,13 +1425,21 @@ impl FormatReader for IsoMp4Reader<'_> {
         // back, so that reading goes on where it was and meets a damaged segment in its own time.
         let track_states = self.track_states.clone();
         let num_segs = self.segs.len();
+        let origins = self.origins.clone();
         let place = self.iter.place();
+        self.left_segs = None;
 
         let result = self.seek_tracks(to);
+        let left = self.left_segs.take();
 
         if result.is_err() {
             self.track_states = track_states;
+            if let Some((segs, is_after_gap)) = left {
+                self.segs = segs;
+                self.is_after_gap = is_after_gap;
+            }
             self.segs.truncate(num_segs);
+            self.origins = origins;
 
             if self.iter.go_back(place).is_err() {
                 warn!("could not go back after a failed seek");
@@ -1249,6 +1472,15 @@ fn needs_length(moov: &MoovAtom) -> bool {
 /// How much of the end of the file is searched for the last fragments: more each time, but never
 /// so much that a large file takes longer to open.
 const TAIL_LENS: [u64; 4] = [1 << 18, 1 << 20, 1 << 22, 1 << 24];
+
+/// How far fragments are read one after another to a time. Something farther away is looked for by halves first.
+const MAX_WALK_LEN: u64 = 1 << 23;
+
+/// How far the next fragment is looked for from the middle of what is left. Few fragments are longer.
+const MAX_PROBE_LEN: u64 = 1 << 24;
+
+/// How long before a time the reader starts, to have the last keyframe and the start of all tracks: more each time.
+const LEADS_SECS: [f64; 3] = [10.0, 60.0, 600.0];
 
 /// How many fragments at the end of the file are read.
 const MAX_LAST_FRAGMENTS: usize = 16;

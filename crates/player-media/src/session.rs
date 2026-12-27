@@ -2325,6 +2325,174 @@ mod tests {
     }
 
 
+    /// Pieces of a file with zeros between them, as a film has frames there. Counts the places that are read.
+    struct Spread {
+        pieces: Vec<(u64, Vec<u8>)>,
+        len: u64,
+        pos: u64,
+        read_to: u64,
+        places: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::io::Read for Spread {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos != self.read_to {
+                self.places.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let len = buf.len().min((self.len - self.pos) as usize);
+            buf[..len].fill(0);
+            let first = self.pieces.partition_point(|(start, piece)| start + piece.len() as u64 <= self.pos);
+            for (start, piece) in &self.pieces[first..] {
+                let (from, to) = (self.pos.max(*start), (self.pos + len as u64).min(start + piece.len() as u64));
+                if from >= to {
+                    break;
+                }
+                buf[(from - self.pos) as usize..(to - self.pos) as usize]
+                    .copy_from_slice(&piece[(from - start) as usize..(to - start) as usize]);
+            }
+            self.pos += len as u64;
+            self.read_to = self.pos;
+            Ok(len)
+        }
+    }
+
+    impl std::io::Seek for Spread {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.pos = match to {
+                std::io::SeekFrom::Start(pos) => pos,
+                std::io::SeekFrom::End(delta) => self.len.saturating_add_signed(delta),
+                std::io::SeekFrom::Current(delta) => self.pos.saturating_add_signed(delta),
+            }
+            .min(self.len);
+            Ok(self.pos)
+        }
+    }
+
+    impl symphonia::core::io::MediaSource for Spread {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.len)
+        }
+    }
+
+    /// The places where the fragments or clusters of a file start. They have `word` `offset` bytes after that.
+    fn piece_starts(bytes: &[u8], word: &[u8; 4], offset: usize) -> Vec<usize> {
+        let found = bytes.windows(4).enumerate().filter(|(_, bytes)| *bytes == word);
+        found.map(|(at, _)| at - offset).collect()
+    }
+
+    type Reader = Box<dyn symphonia::core::formats::FormatReader>;
+
+    /// Opens a file with `gap`, of which the first bytes are given, 1 MB long, before each of `starts`.
+    fn open_spread(bytes: &[u8], starts: &[usize], gap: &[u8]) -> (Reader, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let mut pieces = Vec::new();
+        let (mut from, mut pos) = (0, 0);
+        for &start in starts {
+            pieces.push((pos, [&bytes[from..start], gap].concat()));
+            pos += (start - from) as u64 + 0x10_0000;
+            from = start;
+        }
+        pieces.push((pos, bytes[from..].to_vec()));
+
+        let places = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let len = pos + (bytes.len() - from) as u64;
+        let source = Spread { pieces, len, pos: 0, read_to: 0, places: places.clone() };
+        let mss = symphonia::core::io::MediaSourceStream::new(Box::new(source), Default::default());
+        let reader = symphonia::default::get_probe().probe(&Default::default(), mss, Default::default(), Default::default());
+        (reader.expect("opens"), places)
+    }
+
+    fn seek_reader(reader: &mut Reader, seconds: u32) -> Option<symphonia::core::units::Timestamp> {
+        use symphonia::core::formats::{SeekMode, SeekTo};
+
+        let time = symphonia::core::units::Time::try_from_secs_f64(f64::from(seconds)).expect("a time");
+        reader.seek(SeekMode::Coarse, SeekTo::Time { time, track_id: None }).ok().map(|to| to.actual_ts)
+    }
+
+    const FREE_1MB: &[u8] = b"\x00\x10\x00\x00free";
+    const VOID_1MB: &[u8] = b"\xec\x01\x00\x00\x00\x00\x0f\xff\xf7";
+
+    /// Reading all fragments or clusters before a time takes minutes for a long recording on a slow drive.
+    #[test]
+    fn a_far_seek_without_an_index_reads_few_places() {
+        // The last two have a keyframe every 30 seconds, which can be some fragments or clusters before the time.
+        for (name, word, offset, gap, most) in [
+            ("many-fragments.mp4", b"mfhd", 12, FREE_1MB, 40),
+            ("few-keyframes.mp4", b"mfhd", 12, FREE_1MB, 100),
+            ("many-clusters.mkv", &[0x1f, 0x43, 0xb6, 0x75], 0, VOID_1MB, 160),
+        ] {
+            let bytes = std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).expect("reads");
+            let starts = piece_starts(&bytes, word, offset);
+            assert!(starts.len() >= 120, "{name} has {} pieces", starts.len());
+
+            let ((mut near, _), (mut far, places)) = (open_spread(&bytes, &[], gap), open_spread(&bytes, &starts, gap));
+            for seconds in [230, 100, 101, 3, 170, 239, 60, 0, 120, 119, 500] {
+                let land = |reader: &mut Reader| {
+                    let landed = seek_reader(reader, seconds);
+                    // Which track comes first can depend on how much is known of what follows.
+                    let mut packets = [Vec::new(), Vec::new()];
+                    while packets.iter().any(|packets| packets.len() < 8)
+                        && let Ok(Some(packet)) = reader.next_packet()
+                    {
+                        let packets = &mut packets[packet.track_id as usize - 1];
+                        packets.push((packet.pts, packet.dts, packet.data));
+                        packets.truncate(8);
+                    }
+                    (landed, packets)
+                };
+                let expected = land(&mut near);
+                let (mut fresh, fresh_places) = open_spread(&bytes, &starts, gap);
+                for (reader, places) in [(&mut far, &places), (&mut fresh, &fresh_places)] {
+                    places.store(0, std::sync::atomic::Ordering::Relaxed);
+                    assert!(land(reader) == expected, "{name} lands somewhere else for {seconds} s");
+                    let read = places.load(std::sync::atomic::Ordering::Relaxed);
+                    assert!(read < most, "{name} reads {read} places for {seconds} s");
+                }
+            }
+        }
+    }
+
+    /// Three recordings that were joined, so that the time starts at 0 again twice. The second one has a pause of 5
+    /// seconds. A seek beyond that reads the start of the third one, and then fails at a damaged fragment.
+    #[test]
+    fn a_failed_far_seek_keeps_the_times_of_what_follows() {
+        let path = format!("{}/tests/fixtures/many-fragments.mp4", env!("CARGO_MANIFEST_DIR"));
+        let mut bytes = std::fs::read(path).expect("reads");
+        let starts = piece_starts(&bytes, b"mfhd", 12);
+
+        // Each fragment has the pictures first, and then the sound with 8000 units per second.
+        let times = piece_starts(&bytes, b"tfdt", 0);
+        let time = |bytes: &[u8], at: usize| u64::from_be_bytes(bytes[at + 8..at + 16].try_into().expect("eight bytes"));
+        for track in [0, 1] {
+            let second = if track == 0 { time(&bytes, times[2]) / 2 } else { 8000 };
+            for (first, last) in [(40, 97), (97, starts.len())] {
+                let origin = time(&bytes, times[2 * first + track]);
+                for fragment in first..last {
+                    let at = times[2 * fragment + track];
+                    let pause = if (46..97).contains(&fragment) { 5 * second } else { 0 };
+                    let new = time(&bytes, at) - origin + pause;
+                    bytes[at + 8..at + 16].copy_from_slice(&new.to_be_bytes());
+                }
+            }
+        }
+        bytes[starts[100] + 12..starts[100] + 16].copy_from_slice(b"free");
+
+        let times_of = |seconds: Option<u32>| {
+            let (mut reader, _) = open_spread(&bytes, &starts, FREE_1MB);
+            let mut times = Vec::new();
+            while let Ok(Some(packet)) = reader.next_packet() {
+                times.push((packet.track_id, packet.pts));
+                if times.len() == 43 * 20 && let Some(seconds) = seconds {
+                    assert!(seek_reader(&mut reader, seconds).is_none(), "the damaged fragment is read");
+                }
+            }
+            times
+        };
+        assert_eq!(times_of(Some(220)), times_of(None));
+    }
+
     /// PLAY-76 regression pin: a matroska cue-based seek must land on the
     /// keyframe cluster covering the target and timestamp packets in
     /// segment-tick units — before the fix, the cluster timestamp was
