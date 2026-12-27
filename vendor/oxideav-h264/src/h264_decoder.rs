@@ -55,6 +55,7 @@ use crate::decoder::{Decoder as H264Driver, Event};
 use crate::dpb_output::{DpbOutput, OutputEntry, max_dpb_mbs_for_level};
 use crate::frame_thread::{FtProvider, FtRef, Pool, SharedPlanes};
 use crate::mb_grid::MbGrid;
+use crate::nal::{AnnexBSplitter, AvccSplitter};
 use crate::out_shape::{OutShape, ShapeTraits};
 use crate::picture::Picture;
 use crate::poc::{PocResult, PocSlice, PocSps, PocState, derive_poc};
@@ -3538,6 +3539,16 @@ impl H264CodecDecoder {
 
     fn send_packet_nals(&mut self, packet: &Packet) -> Result<()> {
         let data = packet.data.clone();
+        // The slice headers don't always tell that a picture is new:
+        // where two clips are joined, two IDR pictures can follow each
+        // other with the same idr_pic_id. New parameter sets must not
+        // replace those of a picture that is still being decoded.
+        if starts_a_picture(&data, self.length_size)
+            && (self.flush_pending_dp_slice().is_err()
+                | self.finalize_in_progress_picture().is_err())
+        {
+            self.decode_errors += 1;
+        }
         match self.length_size {
             Some(n) => {
                 // AVCC framing — walk length-prefixed NAL units and
@@ -3887,6 +3898,24 @@ fn picture_to_video_frame_owned(pic: Picture, pts: Option<i64>, crop: FrameCropM
     VideoFrame { pts, planes }
 }
 
+/// Whether the first slice of a packet has `first_mb_in_slice` 0. A
+/// packet that goes on with the picture before it, which shouldn't
+/// exist, starts with another slice.
+fn starts_a_picture(data: &[u8], length_size: Option<u8>) -> bool {
+    // ue(v) 0 is a single bit that is set.
+    let is_first = |nal: &[u8]| match nal {
+        [header, slice, ..] if matches!(header & 0x1f, 1 | 2 | 5) => Some(slice & 0x80 != 0),
+        _ => None,
+    };
+    let first = match length_size {
+        Some(n) => AvccSplitter::new(data, n)
+            .ok()
+            .and_then(|nals| nals.map_while(|nal| nal.ok()).find_map(is_first)),
+        None => AnnexBSplitter::new(data).find_map(is_first),
+    };
+    first.unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     //! Unit tests for the §C.2.2 / §C.4 wiring through
@@ -3906,6 +3935,30 @@ mod tests {
     //! * Annex A Table A-1 — level-derived MaxDpbMbs defaults
     use super::*;
     use crate::dpb_output::OutputEntry;
+
+    #[test]
+    fn a_packet_with_the_first_slice_starts_a_picture() {
+        let sps: &[u8] = &[0x67, 0x4d, 0x00];
+        for (nals, expected) in [
+            (vec![sps, &[0x65, 0x88], &[0x65, 0x40]], true),
+            (vec![&[0x41, 0x9a]], true),
+            (vec![sps, &[0x65, 0x40], &[0x65, 0x88]], false),
+            (vec![sps], false),
+            (vec![&[0x65]], false),
+            (vec![], false),
+        ] {
+            let framed = |prefix: &dyn Fn(usize) -> Vec<u8>| -> Vec<u8> {
+                let framed = |nal: &&[u8]| [prefix(nal.len()), nal.to_vec()].concat();
+                nals.iter().flat_map(framed).collect()
+            };
+            let start_codes = framed(&|_| vec![0, 0, 0, 1]);
+            let lengths = framed(&|len| vec![0, len as u8]);
+            assert_eq!(starts_a_picture(&start_codes, None), expected, "{nals:x?}");
+            assert_eq!(starts_a_picture(&lengths, Some(2)), expected, "{nals:x?}");
+        }
+        // The length goes beyond the end.
+        assert!(!starts_a_picture(&[0, 9, 0x65, 0x88], Some(2)));
+    }
 
     /// Build a tiny VideoFrame so tests can track individual pictures
     /// without carrying real pixel data.

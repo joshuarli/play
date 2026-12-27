@@ -16,4 +16,6 @@ Vendored as plain source for the RUST-7 H.264 software decoder. Local modificati
 
 - A field without its partner comes as a picture of the full height with each row twice. It came at half the height, which is a change of size in the middle of the film (2026-12-27).
 
+- A packet whose first slice starts at the first macroblock ends the picture before it. Where two clips are joined, two IDR pictures could follow each other with the same `idr_pic_id`; they were taken for one picture, and new parameter sets for part of the picture before them (2026-12-27).
+
 `git log -- vendor/oxideav-h264` lists every local change.

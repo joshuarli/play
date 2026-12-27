@@ -3407,6 +3407,49 @@ mod tests {
         }
     }
 
+    /// Where two clips are joined, two pictures that depend on nothing can follow each other with the same number. New
+    /// settings are not for the picture before them.
+    #[test]
+    fn pictures_with_the_same_number_are_not_one() {
+        let settings = |height: u32| {
+            Unit::default().bits(24, 0x4d_00_1e).codes(&[0, 0, 0, 4, 2]).bits(1, 0).codes(&[0, height - 1]).bits(4, 0b1100).finish(0x67)
+        };
+        let more_settings = Unit::default().codes(&[0, 0]).bits(2, 0).codes(&[0, 0, 0]).bits(3, 0).codes(&[0, 0, 0]).bits(3, 0b100);
+        let more_settings = more_settings.finish(0x68);
+        let picture = |height: u32, luma: u32| {
+            let mut unit = Unit::default().codes(&[0, 7, 0]).bits(4, 0).codes(&[0]).bits(8, 0).bits(2, 0).codes(&[0, 1]);
+            for _ in 0..height {
+                unit = unit.codes(&[25]).align();
+                unit = (0..256).fold(unit, |unit, _| unit.bits(8, luma));
+                unit = (0..128).fold(unit, |unit, _| unit.bits(8, 128));
+            }
+            unit.finish(0x65)
+        };
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/size-changes-h264.mkv");
+        let mut video = VideoSession::open(&path, 0, HwRequest::None).expect("opens");
+        let packets = [
+            [settings(1), more_settings.clone(), picture(1, 40)].concat(),
+            picture(1, 60),
+            [settings(2), more_settings, picture(2, 80)].concat(),
+            picture(2, 100),
+        ];
+        let mut pictures = Vec::new();
+        let mut take = |video: &mut VideoSession| {
+            while let Some(frame) = video.receive().expect("a picture") {
+                let luma = trimmed_planes(&frame).swap_remove(0);
+                assert!(luma.iter().all(|sample| *sample == luma[0]), "{luma:?}");
+                pictures.push((frame.pts_ticks(), frame.height(), luma[0]));
+            }
+        };
+        for (at, packet) in (0..).zip(&packets) {
+            video.send_ticks(packet, Some(at)).expect("decodes");
+            take(&mut video);
+        }
+        video.drain().expect("drains");
+        take(&mut video);
+        assert_eq!(pictures, [(0, 16, 40), (1, 16, 60), (2, 32, 80), (3, 32, 100)]);
+    }
+
     /// The film is 50x38, in blocks that make 64x48. It is dark on the left and bright on the right.
     #[test]
     fn mpeg4_pictures_end_where_the_film_does() {
