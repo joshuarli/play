@@ -1348,6 +1348,13 @@ impl MediaSession {
         }
     }
 
+    /// Whether a track only holds the titles of the chapters.
+    pub fn is_chapters(&self, index: usize) -> bool {
+        use symphonia::core::formats::TrackFlags;
+        let reader = self.symphonia.as_ref().map(|reader| reader.borrow());
+        reader.is_some_and(|reader| reader.tracks().get(index).is_some_and(|track| track.flags.contains(TrackFlags::CHAPTERS)))
+    }
+
     /// Names a track by its place in the file and what the file calls its codec.
     pub fn track_name(&self, index: usize) -> String {
         use oxideav_core::Demuxer as _;
@@ -2993,6 +3000,72 @@ mod tests {
             std::fs::remove_file(&copy).expect("copy removes");
             assert!(full - end < 0.01 && errors.is_empty(), "{name} ends at {end} of {full}: {errors:?}");
         }
+    }
+
+    /// Such as an audiobook. Its chapters are in the samples of a text track and in a list, and either can be missing.
+    #[test]
+    fn an_mp4_has_the_chapters_of_its_track_or_its_list() {
+        let whole = std::fs::read(small("chapters.m4a")).expect("fixture reads");
+        let without = |atoms: &[&[u8; 4]]| {
+            let mut bytes = whole.clone();
+            for atom in atoms {
+                let at = bytes.windows(4).position(|word| word == *atom).expect("has the atom");
+                bytes[at..at + 4].copy_from_slice(b"none");
+            }
+            let path = std::env::temp_dir().join(format!("chapters-{}.m4a", std::process::id()));
+            std::fs::write(&path, &bytes).expect("copy writes");
+            let session = MediaSession::open(&path).expect("opens");
+            std::fs::remove_file(&path).expect("copy removes");
+            let chapters = session.chapters().into_iter().map(|chapter| {
+                let milliseconds = |seconds: f64| (seconds * 1000.0).round() as i64;
+                (milliseconds(chapter.start_seconds), milliseconds(chapter.end_seconds), chapter.title.unwrap_or_default())
+            });
+            ((0..session.track_count()).map(|index| session.is_chapters(index)).collect::<Vec<_>>(), Vec::from_iter(chapters))
+        };
+        let chapters = [(0, 1000, "Eins"), (1000, 1500, "Fünf"), (1500, 2500, "Three")];
+        let chapters = chapters.map(|(start, end, title)| (start, end, title.to_owned())).to_vec();
+        assert_eq!(without(&[]), (vec![false, true], chapters.clone()));
+        assert_eq!(without(&[b"chpl"]), (vec![false, true], chapters.clone()));
+        assert_eq!(without(&[b"chap"]), (vec![false, false], chapters));
+        assert_eq!(without(&[b"chap", b"chpl"]), (vec![false, false], vec![]));
+    }
+
+    /// A damaged table can give each title the size of the whole film.
+    #[test]
+    fn chapter_titles_are_read_whatever_size_the_table_states() {
+        let whole = std::fs::read(small("chapters.m4a")).expect("fixture reads");
+        // The title track is the last one. Its table says 0 for sizes of their own, and that there are three.
+        let sizes = whole.windows(4).rposition(|word| word == b"stsz").expect("has sizes") + 8;
+        assert_eq!(whole[sizes..sizes + 8], [0, 0, 0, 0, 0, 0, 0, 3]);
+        let path = std::env::temp_dir().join(format!("chapter-sizes-{}.m4a", std::process::id()));
+        // The second length is a film of 12 GB, in a file with a hole. Its zeros aren't looked at either.
+        for len in [whole.len() as u64, 12_000_000_000] {
+            let mut bytes = whole.clone();
+            bytes[sizes..sizes + 4].copy_from_slice(&4_000_000_000u32.to_be_bytes());
+            std::fs::write(&path, &bytes).expect("copy writes");
+            std::fs::File::options().write(true).open(&path).and_then(|file| file.set_len(len)).expect("copy grows");
+            let mut session = MediaSession::open(&path).expect("opens");
+            let titles: Vec<_> = session.chapters().into_iter().map(|chapter| chapter.title).collect();
+            let packets = read_all(&mut session);
+            std::fs::remove_file(&path).expect("copy removes");
+            assert_eq!(titles, [Some("Eins".to_owned()), None, None], "{len} bytes");
+            assert_eq!(packets.len(), 21, "all of the sound and no title");
+        }
+    }
+
+    /// The titles are read before the first packet, and the reader then finds its way back to the fragments.
+    #[test]
+    fn an_mp4_in_fragments_with_chapters_plays_to_its_end() {
+        let mut session = open_small("chapters-in-fragments.mp4");
+        let chapters: Vec<_> = session.chapters().into_iter().map(|chapter| (chapter.start_seconds, chapter.title.unwrap_or_default())).collect();
+        assert_eq!(chapters, [(0.0, "Eins".to_owned()), (1.0, "Fünf".to_owned()), (1.5, "Three".to_owned())]);
+        assert!(session.is_chapters(2));
+        // As many pictures and sounds as ffprobe finds. The titles aren't there to be played.
+        let count = |packets: &[(usize, Option<i64>, Vec<u8>)]| [0, 1, 2].map(|index| packets.iter().filter(|(of, _, _)| *of == index).count());
+        assert_eq!(count(&read_all(&mut session)), [25, 21, 0]);
+        session.seek_seconds(1.2).expect("seeks");
+        let [pictures, sounds, titles] = count(&read_all(&mut session));
+        assert!((13..=15).contains(&pictures) && sounds > 9 && titles == 0, "{pictures} pictures and {sounds} sounds");
     }
 
     fn open_small(name: &str) -> MediaSession {

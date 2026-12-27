@@ -16,7 +16,7 @@ use symphonia_core::formats::TrackFlags;
 use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
 use symphonia_core::formats::well_known::FORMAT_ID_ISOMP4;
 use symphonia_core::io::*;
-use symphonia_core::meta::{Metadata, MetadataBuilder, MetadataLog, Tag};
+use symphonia_core::meta::{ChapterGroup, Metadata, MetadataBuilder, MetadataLog, Tag};
 use symphonia_core::units::Time;
 
 use std::collections::HashMap;
@@ -24,8 +24,9 @@ use std::io::{Seek, SeekFrom};
 use std::num::NonZero;
 use std::sync::Arc;
 
-use crate::atoms::{AtomError, AtomIterator, AtomType, ReadAtom};
+use crate::atoms::{AtomError, AtomIterator, AtomType, HandlerType, ReadAtom};
 use crate::atoms::{FtypAtom, MetaAtom, MoofAtom, MoovAtom, SidxAtom, TrakAtom};
+use crate::chapters::{MAX_TEXT_LEN, chapters, sample_text};
 use crate::stream::*;
 
 use log::{debug, info, trace, warn};
@@ -266,6 +267,7 @@ pub struct IsoMp4Reader<'s> {
     media_info: MediaInfo,
     tracks: Vec<Track>,
     metadata: MetadataLog,
+    chapters: Option<ChapterGroup>,
     /// Segments of the movie. Sorted in ascending order by sequence number.
     segs: Vec<Box<dyn StreamSegment>>,
     /// State tracker for each track.
@@ -372,6 +374,12 @@ impl<'s> IsoMp4Reader<'s> {
                     if let Some(rev) = meta.take_metadata() {
                         metadata.push(rev);
                     }
+                }
+                // It goes on to the end of the file. Zeros after the last atom look like that, and there can be
+                // gigabytes of them.
+                _ if header.size().is_none() && moov.is_some() && ftyp.is_some() => {
+                    it.skip_atom()?;
+                    break;
                 }
                 AtomType::Free => (),
                 AtomType::Skip => (),
@@ -539,11 +547,12 @@ impl<'s> IsoMp4Reader<'s> {
         media_info.with_time_base(TimeBase::from_recip(moov.mvhd.timescale));
         media_info.with_duration(Duration::new(moov.mvhd.duration));
 
-        Ok(IsoMp4Reader {
+        let mut reader = IsoMp4Reader {
             iter: it,
             media_info,
             tracks,
             metadata,
+            chapters: None,
             track_states,
             segs,
             moov,
@@ -551,7 +560,66 @@ impl<'s> IsoMp4Reader<'s> {
             last_cut_seg: None,
             placements,
             origins,
-        })
+        };
+        reader.chapters = reader.track_chapters().or_else(|| reader.listed_chapters(movie.1)).or(opts.external_data.chapters);
+
+        Ok(reader)
+    }
+
+    /// Gets the chapters from the text track that another track names for them, as QuickTime has it, and marks
+    /// that track.
+    fn track_chapters(&mut self) -> Option<ChapterGroup> {
+        // Each chapter is a read somewhere else in the file.
+        const MAX_CHAPTERS: usize = 1000;
+
+        let moov = self.moov.clone();
+        let is_named = |id: u32| moov.traks.iter().filter_map(|trak| trak.tref.as_ref()).any(|tref| tref.chapters.contains(&id));
+        let (num, _) = moov.traks.iter().enumerate().find(|(_, trak)| {
+            matches!(trak.mdia.hdlr.handler_type, HandlerType::Text | HandlerType::Subtitle) && is_named(trak.tkhd.id)
+        })?;
+        self.tracks[num].flags |= TrackFlags::CHAPTERS;
+
+        // The titles lie between the frames.
+        let total_len = self.total_len?;
+        let time_base = self.tracks[num].time_base?;
+        let mut starts = Vec::new();
+        let mut end = None;
+
+        for sample in self.segs[0].track_sample_range(num).take(MAX_CHAPTERS) {
+            let Ok(Some(timing)) = self.segs[0].sample_timing(num, sample)
+            else {
+                break;
+            };
+            let time = |ts: u64| time_base.calc_time(ts.try_into().ok()?);
+            let start = time(timing.ts)?;
+            end = time(timing.ts.saturating_add(timing.dur.into()));
+
+            // A damaged table can state any size. A file that was cut short, or is still being written, can lack titles.
+            let place = self.segs[0].sample_data(num, sample, true).ok().map(|data| {
+                let pos = data.base_pos.saturating_add(data.offset.unwrap_or(0));
+                (pos, u64::from(data.size).min(MAX_TEXT_LEN).min(total_len.saturating_sub(pos)))
+            });
+            let title = place
+                .and_then(|(pos, len)| self.iter.read_raw_boxed_slice_exact(pos, len as usize).ok())
+                .and_then(|sample| sample_text(&sample));
+            starts.push((start, title.unwrap_or_default()));
+        }
+
+        chapters(starts, end)
+    }
+
+    /// Gets the chapters from the list that Nero added to the format. `lead` is how long nothing is presented at the
+    /// start of the movie, which is left out.
+    fn listed_chapters(&self, lead: u64) -> Option<ChapterGroup> {
+        let list = self.moov.udta.as_ref()?.chpl.as_ref()?;
+        let time_base = self.media_info.time_base?;
+        let lead = u128::from(lead) * 1_000_000_000 / u128::from(self.moov.mvhd.timescale.get());
+        let starts = list.chapters.iter().filter_map(|(start, title)| {
+            let start = (u128::from(*start) * 100).saturating_sub(lead);
+            Some((Time::try_from_nanos_u128(start)?, title.clone()))
+        });
+
+        chapters(starts.collect(), time_base.calc_time(self.moov.mvhd.duration.try_into().ok()?))
     }
 
     /// Idempotently gets information regarding the next sample of the media stream. This function
@@ -562,7 +630,10 @@ impl<'s> IsoMp4Reader<'s> {
         // TODO: Consider returning samples based on lowest byte position in the track instead of
         // timestamp. This may be important if video tracks are ever decoded (i.e., DTS vs. PTS).
 
-        for (state, track) in self.track_states.iter().zip(&self.tracks) {
+        // The titles of the chapters have been read.
+        let is_played = |track: &Track| !track.flags.contains(TrackFlags::CHAPTERS);
+
+        for (state, track) in self.track_states.iter().zip(&self.tracks).filter(|(_, track)| is_played(track)) {
             // Get the timebase of the track used to calculate the presentation time.
             let tb = track.time_base.expect("track always created with a timebase");
 
@@ -989,6 +1060,10 @@ impl FormatReader for IsoMp4Reader<'_> {
 
     fn media_info(&self) -> &MediaInfo {
         &self.media_info
+    }
+
+    fn chapters(&self) -> Option<&ChapterGroup> {
+        self.chapters.as_ref()
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {

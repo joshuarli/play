@@ -42,6 +42,7 @@ pub fn readable(session: &mut MediaSession) -> Result<Tracks, String> {
         .collect();
     let names: Vec<String> = left_out
         .iter()
+        .filter(|index| !session.is_chapters(**index))
         .map(|index| {
             let name = session.track_name(*index);
             match errors.iter().find(|(of, _)| of == index) {
@@ -125,6 +126,16 @@ mod tests {
         // The tag of MP3 in the sound's format, which its number of channels and its rate follow.
         let picture = read_with(film, &[(b"strf\x1e\0\0\0\x55\0", b"strf\x1e\0\0\0\0\x20")]).unwrap();
         assert_eq!((indexes(&picture), picture.left_out.len()), (vec![0], 1));
+    }
+
+    /// It isn't there to be played, so nothing is missing.
+    #[test]
+    fn a_track_of_chapters_is_left_out_without_a_word() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../player-media/tests/fixtures/chapters.m4a");
+        let tracks = read_with(path, &[]).expect("plays");
+        assert_eq!((indexes(&tracks), tracks.left_out), (vec![0], Vec::<String>::new()));
+        let tracks = read_with(path, &[(b"chap", b"none")]).expect("plays");
+        assert_eq!(tracks.left_out, ["track 2 (text)"]);
     }
 
     #[test]
