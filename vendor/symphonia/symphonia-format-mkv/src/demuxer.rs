@@ -30,7 +30,7 @@ use crate::schema::{MkvElement, MkvSchema};
 use crate::segment::{
     AttachmentsElement, BlockGroupElement, ChaptersElement, CueTrackPositionsElement, CuesElement,
     EbmlHeaderElement, InfoElement, MatroskaTicks, NonZeroMatroskaTicks, SeekHeadElement,
-    SegmentTicks, SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement,
+    SegmentTicks, SignedMatroskaTicks, SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement,
 };
 
 const CLUSTER_ID: [u8; 4] = [0x1f, 0x43, 0xb6, 0x75];
@@ -1125,11 +1125,11 @@ impl<'s> MkvReader<'s> {
                         };
 
                         // Get block data and duration.
-                        let (data, duration) = match block_type {
-                            MkvElement::SimpleBlock => (self.iter.read_binary()?, None),
+                        let (data, duration, padding) = match block_type {
+                            MkvElement::SimpleBlock => (self.iter.read_binary()?, None, None),
                             MkvElement::BlockGroup => {
                                 let group = self.iter.read_master_element::<BlockGroupElement>()?;
-                                (group.data, group.duration)
+                                (group.data, group.duration, group.discard_padding)
                             }
                             _ => unreachable!(),
                         };
@@ -1143,6 +1143,13 @@ impl<'s> MkvReader<'s> {
                             &mut self.frames,
                         )? {
                             return decode_error("mkv: pts for block is too large");
+                        }
+
+                        if let Some(padding) = padding.and_then(SignedMatroskaTicks::unsigned)
+                            && let Some(last) = self.frames.back_mut()
+                            && let Some(track) = self.track_states.get(&last.track_num)
+                        {
+                            last.padding = padding.into_track_ticks(track.track_time_base);
                         }
                     }
                     // All other elements.
@@ -1242,12 +1249,14 @@ impl FormatReader for MkvReader<'_> {
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         loop {
             if let Some(frame) = self.frames.pop_front() {
-                return Ok(Some(Packet::new(
-                    frame.track_num,
-                    frame.pts.into_ts(),
-                    frame.dur.into_dur(),
-                    frame.data,
-                )));
+                let padding = frame.padding.into_dur();
+                let packet = PacketBuilder::new()
+                    .track_id(frame.track_num)
+                    .pts(frame.pts.into_ts())
+                    .dur(frame.dur.into_dur().saturating_sub(padding))
+                    .trim_end(padding)
+                    .data(frame.data);
+                return Ok(Some(packet.build()));
             }
 
             if let Some(pos) = self.damaged_start.take() {

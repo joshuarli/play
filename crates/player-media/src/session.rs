@@ -193,6 +193,9 @@ pub struct Packet {
     pub pts_ticks: Option<i64>,
     pub dts_ticks: Option<i64>,
     pub duration_ticks: Option<i64>,
+    /// How many seconds of its sound the encoder added at the start and at the end. They aren't to be heard, and the
+    /// time and the duration are without them.
+    pub trim_seconds: (f64, f64),
     pub time_base: (i32, i32),
     pub keyframe: bool,
     pub data: Vec<u8>,
@@ -1806,18 +1809,28 @@ impl MediaSession {
         let pts = packet.pts.get().saturating_sub(start);
         let dts = packet.dts.get().saturating_sub(start);
         let duration = i64::try_from(packet.dur.get()).unwrap_or(i64::MAX);
+        // What comes before the start isn't to be heard, also if the reader doesn't say so.
+        let ticks = |ticks: u64| seconds(i64::try_from(ticks).unwrap_or(i64::MAX)).unwrap_or(0.0);
+        let before = pts.saturating_neg().max(0) as u64;
+        let trim_start = packet.trim_start.get().max(before);
+        let duration = duration.saturating_sub_unsigned(trim_start - packet.trim_start.get()).max(0);
+        let trim_seconds = (ticks(trim_start), ticks(packet.trim_end.get()));
         // An MKV can store several packets of sound in a block, and then only the first one has a time.
         let time = Some((stream_index, pts));
-        let has_time = duration > 0 || self.last_time != time || self.opened.get(stream_index).is_none_or(|stream| stream.kind != StreamKind::Audio);
+        let is_sound = self.opened.get(stream_index).is_some_and(|stream| stream.kind == StreamKind::Audio);
+        let has_time = duration > 0 || self.last_time != time || !is_sound;
         self.last_time = time;
+        // Without what comes before the start, sound starts there.
+        let heard = if is_sound { pts.max(0) } else { pts };
         Ok(Packet {
             stream_index,
-            pts_seconds: seconds(pts).filter(|_| has_time),
+            pts_seconds: seconds(heard).filter(|_| has_time),
             dts_seconds: seconds(dts).filter(|_| has_time),
             duration_seconds: seconds(duration),
             pts_ticks: Some(pts),
             dts_ticks: Some(dts),
             duration_ticks: Some(duration),
+            trim_seconds,
             time_base,
             keyframe: true,
             data: packet.data.to_vec(),
@@ -1907,6 +1920,7 @@ impl MediaSession {
             pts_ticks: packet.pts,
             dts_ticks: packet.dts,
             duration_ticks: packet.duration,
+            trim_seconds: (0.0, 0.0),
             time_base,
             keyframe: packet.flags.keyframe,
             data: packet.data,
@@ -1985,6 +1999,7 @@ impl MediaSession {
                 pts_ticks: ticks(pts),
                 dts_ticks: ticks(dts),
                 duration_ticks: ticks(duration),
+                trim_seconds: (0.0, 0.0),
                 time_base,
                 keyframe: flags & 0x0001 != 0,
                 data: Vec::new(),
@@ -2001,6 +2016,7 @@ impl MediaSession {
                 pts_ticks: ticks(pts),
                 dts_ticks: ticks(dts),
                 duration_ticks: ticks(duration),
+                trim_seconds: (0.0, 0.0),
                 time_base,
                 keyframe: flags & 0x0001 != 0,
                 data,

@@ -90,6 +90,7 @@ mod tests {
                     duration: None,
                     payload: vec![index as u8],
                     part: None,
+                    trim: (0.0, 0.0),
                 });
                 index += 1;
             }
@@ -111,6 +112,7 @@ mod tests {
                         duration: Some(audio_every),
                         payload: vec![tick as u8],
                         part: None,
+                        trim: (0.0, 0.0),
                     });
                 }
                 tick += 1;
@@ -2393,6 +2395,7 @@ mod tests {
                 duration: Some(0.5),
                 payload: text.as_bytes().to_vec(),
                 part: None,
+                trim: (0.0, 0.0),
             });
         }
         demux.script.sort_by(|a, b| a.pts.unwrap().total_cmp(&b.pts.unwrap()));

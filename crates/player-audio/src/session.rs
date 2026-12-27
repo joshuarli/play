@@ -25,6 +25,24 @@ pub struct DecodedAudio {
     pub pcm: Vec<f32>,
 }
 
+impl DecodedAudio {
+    /// Leaves out what the encoder added at the start and at the end.
+    fn trim(&mut self, (start, end): (f64, f64), duration: Option<f64>) {
+        if start <= 0.0 && end <= 0.0 {
+            return;
+        }
+        let frames = |seconds: f64| (seconds * f64::from(self.sample_rate)).round() as usize;
+        // The decoder of ALAC leaves out the end by itself.
+        let missing = frames(start + end + duration.unwrap_or(0.0)).saturating_sub(self.frames);
+        let start = frames(start).min(self.frames);
+        let end = frames(end).saturating_sub(missing).min(self.frames - start);
+        let channels = self.channels.count();
+        self.pcm.truncate((self.frames - end) * channels);
+        self.pcm.drain(..start * channels);
+        self.frames -= start + end;
+    }
+}
+
 pub struct DecoderSession {
     decoder: PacketCodec,
     stream_index: usize,
@@ -34,6 +52,8 @@ pub struct DecoderSession {
     /// The part of a joined file that the decoder is for, if it isn't the first one.
     part: Option<Arc<StreamInfo>>,
     is_reset: bool,
+    /// The decoder of Opus leaves out the start of the file by itself, but not after a seek back to it.
+    skips_start: bool,
 }
 
 enum PacketCodec {
@@ -175,6 +195,7 @@ impl DecoderSession {
             first_part: stream.clone(),
             part: None,
             is_reset: false,
+            skips_start: stream.codec_name == "opus",
         })
     }
 
@@ -190,6 +211,7 @@ impl DecoderSession {
         self.decoder.reset();
         self.cursor = None;
         self.is_reset = true;
+        self.skips_start = false;
     }
 
     /// Opens another decoder if the packet is from another part of a joined file.
@@ -197,6 +219,7 @@ impl DecoderSession {
         if part.map(Arc::as_ptr) != self.part.as_ref().map(Arc::as_ptr) {
             self.decoder = PacketCodec::open(part.map_or(&self.first_part, |part| part))?;
             self.part = part.cloned();
+            self.skips_start = !self.is_reset && self.first_part.codec_name == "opus";
             // After a seek, the packet isn't the first one of its part.
             if self.is_reset {
                 self.decoder.reset();
@@ -217,7 +240,7 @@ impl DecoderSession {
         let to_ticks = |seconds: f64| (seconds * den as f64 / num as f64).round().max(0.0) as u64;
         let timestamp = packet.pts_seconds.map(to_ticks).or(self.cursor).unwrap_or(0);
         let duration = packet.duration_seconds.map(to_ticks).unwrap_or(0);
-        let decoded = match &mut self.decoder {
+        let mut decoded = match &mut self.decoder {
             PacketCodec::HighEfficiency { decoder, channels, .. } => {
                 let audio = decoder.decode(&packet.data, Some(timestamp.min(i64::MAX as u64) as i64))
                     .map_err(|error| error.to_string())?;
@@ -265,6 +288,9 @@ impl DecoderSession {
                 }?
             }
         };
+        let (start, end) = packet.trim_seconds;
+        self.skips_start &= start > 0.0;
+        decoded.trim((if self.skips_start { 0.0 } else { start }, end), packet.duration_seconds);
         if decoded.sample_rate > 0 {
             let advance =
                 decoded.frames as u64 * den as u64 / decoded.sample_rate as u64;
@@ -467,8 +493,8 @@ mod tests {
         let quiet_sound = play(quiet.to_str().expect("a UTF-8 path"));
         std::fs::remove_file(&quiet).expect("cleans up");
 
-        // 51 packets of 20 ms without the pre-skip.
-        assert_eq!(sound.len(), 51 * 960 - 312);
+        // 51 packets of 20 ms hold one second, without what the encoder added at the start and at the end.
+        assert_eq!(sound.len(), 48_000);
         assert_eq!(quiet_sound.len(), sound.len());
         let peak = |sound: &[f32]| sound.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
         assert!((peak(&quiet_sound) / peak(&sound) - 0.5).abs() < 0.001);
@@ -688,7 +714,8 @@ mod he_aac_tests {
                         pcm.extend(decoded.pcm);
                     }
                     if let Some(previous) = previous { assert_eq!(pcm, previous); }
-                    let output = &pcm[2112 * 2..2112 * 2 + reference.len()];
+                    // What the encoder added at the start is left out.
+                    let output = &pcm[..reference.len()];
                     let signal = reference.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
                     let error = output.iter().zip(&reference).map(|(a,b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
                     assert!((error / signal).sqrt() < 0.0001, "{name}, explicit={explicit}");

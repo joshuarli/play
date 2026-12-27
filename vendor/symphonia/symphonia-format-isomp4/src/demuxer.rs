@@ -16,7 +16,7 @@ use symphonia_core::formats::TrackFlags;
 use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
 use symphonia_core::formats::well_known::FORMAT_ID_ISOMP4;
 use symphonia_core::io::*;
-use symphonia_core::meta::{ChapterGroup, Metadata, MetadataBuilder, MetadataLog, Tag};
+use symphonia_core::meta::{ChapterGroup, Metadata, MetadataBuilder, MetadataLog, MetadataRevision, RawValue, Tag};
 use symphonia_core::units::Time;
 
 use std::collections::HashMap;
@@ -71,6 +71,33 @@ fn rotation_degrees(a: f64, b: f64) -> Option<i32> {
     let normalized = ((rounded as i32) % 360 + 360) % 360;
     Some(normalized)
 }
+
+/// The longest sound that an encoder adds at the end, in parts of a second. If more follows, the stated end is wrong.
+const MAX_ENCODER_GAP: u64 = 8;
+
+/// Whether what follows `media_end` in a track can be what its encoder added.
+fn is_encoder_gap(timespan: &TimeSpan, media_end: u64) -> bool {
+    timespan
+        .duration
+        .get()
+        .checked_sub(media_end)
+        .is_some_and(|gap| gap <= u64::from(timespan.timescale.get()) / MAX_ENCODER_GAP)
+}
+
+/// Gets where the sound starts and how long it is from the tag of iTunes, in frames. The tag has hexadecimal numbers: one
+/// that is always 0, what the encoder added in front and at the end, and the length without that.
+fn itunes_gapless(revision: &MetadataRevision) -> Option<(u64, u64)> {
+    let tag = revision.media.tags.iter().find(|tag| tag.raw.key.ends_with(":iTunSMPB"))?;
+    let RawValue::String(value) = &tag.raw.value else { return None };
+    let mut numbers = value.split_whitespace().skip(1).map(|number| u64::from_str_radix(number, 16).ok());
+    let start = numbers.next()??;
+    let _padding = numbers.next()??;
+    let len = numbers.next()??;
+    (start > 0 && start <= MAX_ITUNES_START && len > 0).then_some((start, len))
+}
+
+/// Two frames of AAC, twice as long for HE-AAC, and some more.
+const MAX_ITUNES_START: u64 = 8192;
 
 impl TrackState {
     pub fn make(
@@ -480,7 +507,9 @@ impl<'s> IsoMp4Reader<'s> {
                 Tag::new_from_parts("compatible_brands", compatible, None),
             ]
         };
+        let mut gapless = None;
         if let Some(mut rev) = moov.take_metadata() {
+            gapless = itunes_gapless(&rev);
             for tag in brand_tags {
                 rev.media.tags.push(tag);
             }
@@ -498,7 +527,7 @@ impl<'s> IsoMp4Reader<'s> {
         let mut tracks = Vec::with_capacity(moov.traks.len());
         let mut track_states = Vec::with_capacity(moov.traks.len());
         let movie = (moov.mvhd.timescale.get(), movie_lead(&moov));
-        let placements: Arc<[Placement]> =
+        let mut placements: Vec<Placement> =
             moov.traks.iter().map(|trak| Placement::new(&moov, trak, movie.1)).collect();
 
         for (t, trak) in moov.traks.iter().enumerate() {
@@ -522,8 +551,29 @@ impl<'s> IsoMp4Reader<'s> {
                 TimeSpan::new(trak.mdia.mdhd.timescale, duration)
             };
 
-            let (track_state, track) = 
+            // Without an edit list, iTunes says in a tag what its encoder added.
+            let gapless = gapless.filter(|(start, len)| {
+                trak.edts.is_none()
+                    && moov.traks.len() == 1
+                    && is_encoder_gap(&timespan, start.saturating_add(*len))
+            });
+            if let Some((start, _)) = gapless {
+                placements[t].media_start = start as i64;
+            }
+
+            let (track_state, mut track) =
                 TrackState::make(t, trak, &timespan, movie, placements[t]);
+
+            if let Some((_, len)) = gapless {
+                track.with_duration(Duration::from(len));
+            }
+
+            if let (Some(CodecParameters::Audio(_)), Some(len)) = (&track.codec_params, track.duration) {
+                let Placement { delay, media_start, .. } = placements[t];
+                let media_end = len.get().saturating_sub(delay).saturating_add_signed(media_start);
+                placements[t].filled_sample = trak.mdia.minf.stbl.stts.shorter_end();
+                placements[t].sound_end = is_encoder_gap(&timespan, media_end).then_some(len.get());
+            }
 
             tracks.push(track);
             track_states.push(track_state);
@@ -535,6 +585,8 @@ impl<'s> IsoMp4Reader<'s> {
                 return decode_error("isomp4: mvex and moov track number mismatch");
             }
         }
+
+        let placements: Arc<[Placement]> = placements.into();
 
         // The moov atom will be shared among all segments and the demuxer using an Arc.
         let moov = Arc::new(moov);
@@ -1123,6 +1175,25 @@ impl FormatReader for IsoMp4Reader<'_> {
             data,
         );
         packet.dts = next_sample_info.dts;
+
+        // What the encoder added isn't part of the sound.
+        let num = next_sample_info.track_num;
+        if matches!(self.tracks[num].codec_params, Some(CodecParameters::Audio(_))) {
+            let Placement { delay, media_start, sound_end, filled_sample } = self.placements[num];
+            let early = if delay == 0 { media_start.saturating_sub(packet.dts.get()).max(0) } else { 0 };
+            packet.trim_start = Duration::from(early as u64).min(packet.dur);
+            packet.dur = packet.dur.saturating_sub(packet.trim_start);
+
+            let end = (packet.pts.get().max(0) as u64).saturating_add(packet.dur.get());
+            packet.trim_end = Duration::from(sound_end.map_or(0, |last| end.saturating_sub(last))).min(packet.dur);
+            packet.dur = packet.dur.saturating_sub(packet.trim_end);
+
+            if let Some((last, missing)) = filled_sample
+                && self.track_states[num].next_sample == last + 1
+            {
+                packet.trim_end = packet.trim_end.saturating_add(Duration::from(missing));
+            }
+        }
         Ok(Some(packet))
     }
 
@@ -1374,3 +1445,43 @@ impl From<AtomError> for Error {
 //         ((duration as u128 * dst_timescale.get() as u128) / src_timescale.get() as u128) as u64,
 //     )
 // }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia_core::meta::well_known::METADATA_ID_ISOMP4;
+    use symphonia_core::meta::MetadataInfo;
+
+    fn from_tag(value: &str) -> Option<(u64, u64)> {
+        let info = MetadataInfo { metadata: METADATA_ID_ISOMP4, short_name: "isomp4", long_name: "ISO Base Media" };
+        let mut builder = MetadataBuilder::new(info);
+        builder.add_tag(Tag::new_from_parts("com.apple.iTunes:iTunSMPB", value, None));
+        itunes_gapless(&builder.build())
+    }
+
+    #[test]
+    fn verify_itunes_gapless() {
+        let zeros = " 00000000".repeat(8);
+        assert_eq!(from_tag(&format!(" 00000000 00000840 000001CA 00000000003F31F6{zeros}")), Some((2112, 0x3f31f6)));
+        // No start, no length, a start that no encoder has, and other text.
+        for value in [
+            "",
+            " 00000000 00000840 000001CA",
+            " 00000000 00000000 000001CA 00000000003F31F6",
+            " 00000000 00000840 000001CA 0000000000000000",
+            " 00000000 7FFFFFFF 000001CA 00000000003F31F6",
+            " 00000000 00000840 what 00000000003F31F6",
+        ] {
+            assert_eq!(from_tag(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn verify_is_encoder_gap() {
+        let span = TimeSpan::new(NonZero::new(48_000).unwrap(), Duration::new(100_000));
+        assert!(is_encoder_gap(&span, 100_000));
+        assert!(is_encoder_gap(&span, 94_000));
+        assert!(!is_encoder_gap(&span, 93_999));
+        assert!(!is_encoder_gap(&span, 100_001));
+    }
+}

@@ -96,6 +96,10 @@ pub struct Placement {
     pub delay: u64,
     /// The media time that is presented first after that.
     pub media_start: i64,
+    /// When the sound ends, if the file says that what its encoder added follows.
+    pub sound_end: Option<u64>,
+    /// The number of the last sample, and how much of it follows the end, if the sample table says so.
+    pub filled_sample: Option<(u32, u32)>,
 }
 
 impl Placement {
@@ -110,7 +114,7 @@ impl Placement {
             * u128::from(trak.mdia.mdhd.timescale.get())
             / u128::from(moov.mvhd.timescale.get());
 
-        Placement { delay: u64::try_from(delay).unwrap_or(0), media_start }
+        Placement { delay: u64::try_from(delay).unwrap_or(0), media_start, sound_end: None, filled_sample: None }
     }
 
     /// Gets the times that a sample is presented and decoded at, from its decode time in the media

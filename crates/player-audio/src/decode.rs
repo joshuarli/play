@@ -242,6 +242,7 @@ mod tests {
             keyframe: false,
             data: (0..frames).flat_map(|_| value.to_le_bytes()).collect(),
             part: None,
+            trim_seconds: (0.0, 0.0),
         }
     }
 

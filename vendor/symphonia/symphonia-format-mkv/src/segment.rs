@@ -177,6 +177,14 @@ impl From<NonZeroU64> for NonZeroMatroskaTicks {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SignedMatroskaTicks(i64);
 
+impl SignedMatroskaTicks {
+    /// Get the value if it isn't negative.
+    #[inline]
+    pub fn unsigned(self) -> Option<MatroskaTicks> {
+        u64::try_from(self.0).ok().map(MatroskaTicks)
+    }
+}
+
 impl From<i64> for SignedMatroskaTicks {
     #[inline]
     fn from(value: i64) -> Self {

@@ -52,6 +52,18 @@ impl SttsAtom {
         None
     }
 
+    /// Get how much shorter the last sample is than those before it, and its number. FFmpeg says in this way that an
+    /// encoder filled up the last frame.
+    pub fn shorter_end(&self) -> Option<(u32, u32)> {
+        let [.., before, SampleDurationEntry { sample_count: 1, sample_delta }] = &self.entries[..]
+        else {
+            return None;
+        };
+        let missing = before.sample_delta.checked_sub(*sample_delta)?;
+        let count = self.entries.iter().try_fold(0u32, |sum, entry| sum.checked_add(entry.sample_count))?;
+        (missing > 0).then_some((count - 1, missing))
+    }
+
     /// Get the sample that contains the timestamp indicated by `ts`. Note, the returned `sample_num`
     /// is indexed relative to the `SttsAtom`. Complexity of this function in O(N).
     pub fn find_sample_for_timestamp(&self, ts: u64) -> Option<u32> {
@@ -101,5 +113,24 @@ impl Atom for SttsAtom {
         }
 
         Ok(SttsAtom { entries, total_duration })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_shorter_end() {
+        let atom = |entries: &[(u32, u32)]| {
+            let entries =
+                entries.iter().map(|&(sample_count, sample_delta)| SampleDurationEntry { sample_count, sample_delta });
+            SttsAtom { entries: entries.collect(), total_duration: 0 }
+        };
+        assert_eq!(atom(&[(13, 1024), (1, 100)]).shorter_end(), Some((13, 924)));
+        assert_eq!(atom(&[(1, 512), (13, 1024), (1, 1023)]).shorter_end(), Some((14, 1)));
+        for entries in [&[][..], &[(13, 1024)], &[(13, 1024), (2, 100)], &[(13, 1024), (1, 1025)]] {
+            assert_eq!(atom(entries).shorter_end(), None, "{entries:?}");
+        }
     }
 }

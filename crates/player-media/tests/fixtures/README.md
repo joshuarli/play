@@ -44,6 +44,18 @@ ffmpeg "$@" -movflags empty_moov+default_base_moof+frag_keyframe fragments.mp4
 
 `late-packed-audio.mkv` is silent MP3 that starts at 0.040 s and has four packets in each block, as mkvmerge packs sound. `late-packed-audio.py` in this directory writes it. `late-packed-audio-no-index.mkv` is the same without the index, written with `--no-index`.
 
+The `song.*` files have 440 Hz at half of full scale for 0.3 s, and what their encoders added. `song-itunes.m4a` states it in the way of iTunes, without an edit list:
+
+```sh
+song() { ffmpeg -fflags +bitexact -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=0.3" -flags:a +bitexact "$@"; }
+song -b:a 64k song.mp3
+song -b:a 64k song.m4a
+song -b:a 48k song.opus
+song -c:a libopus -b:a 48k song.webm
+song -b:a 64k -use_editlist 0 -metadata title=song plain.m4a
+python3 itunes-times.py plain.m4a song-itunes.m4a 14400
+```
+
 `hevc-x265-settings.mp4` has the settings that x265 writes in its `hvcC` box, which is 2.4 kB long:
 
 ```sh

@@ -20,6 +20,8 @@ pub struct Packet {
     pub pts: Option<f64>,
     pub pts_ticks: Option<i64>,
     pub duration: Option<f64>,
+    /// How many seconds of its sound aren't to be heard, at the start and at the end.
+    pub trim: (f64, f64),
     pub payload: Vec<u8>,
     pub part: Option<Arc<StreamInfo>>,
 }

@@ -48,5 +48,9 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-format-mkv`: an `A_MS/ACM` track with PCM, µ-law, A-law, MP2 or MP3 has its codec, from the wave format in its private data (2026-12-27).
 - `symphonia-bundle-mp3`: a frame is decoded as the layer that it states. MP4 has one name for MP2 and MP3 (2026-12-27).
 - `symphonia-codec-adpcm`: the step of a damaged Microsoft ADPCM block stays below what overflows, as in FFmpeg (2026-12-27).
+- `symphonia-core`: `PacketBuilder::trimmed_dur` takes the trims off the duration. Before, it took off none, and a packet beyond the end had a trim longer than itself (2026-12-27).
+- `symphonia-format-isomp4`: the packets of sound have in `trim_start` and `trim_end` what the encoder added: what is outside of the edit list or of the `iTunSMPB` tag of iTunes, and what a shorter last sample leaves out. Before, both were always 0. If more than an eighth of a second follows the stated end, it isn't trimmed (2026-12-27).
+- `symphonia-format-ogg`: the times of Opus are without the pre-skip, as RFC 7845 says, and start before 0 by that much. Before, only the first page did, so that a hole of the same length followed it (2026-12-27).
+- `symphonia-format-mkv`: `DiscardPadding` is in `trim_end` (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

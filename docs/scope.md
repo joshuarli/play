@@ -17,6 +17,8 @@ A film starts with the first sound track and the first subtitles that it marks a
 
 The sound of each `--audio-file` is one more track, after those of the film, and every film starts with the first of them. It plays from the same time as the film. The length stays the film's, and playback ends when both have ended.
 
+What an MP3, AAC or Opus encoder added at the start and at the end of a song is not played if the file says how much it is.
+
 A file plays when Play can read at least one of its sound or picture tracks. The tracks it can't read, such as a camera's time code or sound in AC-3, are left out: they are named on standard error and for four seconds on the screen, and are not in `track-list`. A file with no track to play ends with an error that names them all. The chapters of an MP4 come from its chapter track, or else from the list that Nero added to the format.
 
 A film plays without its sound if no sound device takes it, and says so on standard error and for four seconds on the screen. If the device is pulled out, playback goes on with the next one that `--audio-device` allows, or without sound until there is one. Music ends with an error if there is none.

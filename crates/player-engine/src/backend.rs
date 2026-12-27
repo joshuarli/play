@@ -81,6 +81,7 @@ impl Reader {
                         pts: packet.pts_seconds.filter(|_| !has_damaged_time),
                         pts_ticks: packet.pts_ticks.filter(|_| !has_damaged_time),
                         duration: packet.duration_seconds,
+                        trim: packet.trim_seconds,
                         payload: packet.data,
                         part: packet.part,
                     });
@@ -427,6 +428,7 @@ impl AudioDecoder for EngineAudio {
             pts_ticks: packet.pts_ticks,
             dts_ticks: None,
             duration_ticks: None,
+            trim_seconds: packet.trim,
             time_base: (1, 1),
             keyframe: false,
             data: packet.payload,
@@ -1459,7 +1461,7 @@ mod tests {
         let packet = |pts: f64, value: i16| Packet {
             stream: 0, kind: StreamKind::Audio, pts: Some(pts), pts_ticks: None, duration: Some(0.01),
             payload: (0..441).flat_map(|_| value.to_le_bytes()).collect(),
-            part: None,
+            part: None, trim: (0.0, 0.0),
         };
         let mut audio = EngineAudio::open(&info, 48_000, player_audio::mix::Layout::Mono).unwrap();
         audio.send(packet(1.0, 12_000)).unwrap();
