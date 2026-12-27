@@ -2942,6 +2942,39 @@ mod tests {
         }
     }
 
+    /// A download that has its full size from the start has zeros where nothing has come yet.
+    #[test]
+    fn an_mkv_plays_on_after_zeros() {
+        const CLUSTER_ID: [u8; 4] = [0x1f, 0x43, 0xb6, 0x75];
+        let whole = std::fs::read(small("chirp.mkv")).expect("fixture reads");
+        let find = |bytes: &[u8]| whole.windows(4).rposition(|word| word == bytes).expect("it is there");
+        let (segment, last_cluster) = (find(&[0x18, 0x53, 0x80, 0x67]), find(&CLUSTER_ID));
+        let read = |path: &std::path::Path| {
+            let mut session = MediaSession::open(path).expect("opens");
+            let (mut packets, mut errors) = (0, 0);
+            loop {
+                match session.read_packet() {
+                    Ok(_) => packets += 1,
+                    Err(MediaError::Eof) => return (packets, errors),
+                    Err(_) => errors += 1,
+                }
+            }
+        };
+        let expected = read(small("chirp.mkv").as_ref());
+        assert_eq!(expected.1, 0);
+
+        // The reader takes 32 KiB at a time, so the cluster lies at each place around the end of that.
+        for zeros in (32_740..32_800).chain([1, 15, 16, 17, 5_000_000]) {
+            let len = (whole.len() - segment - 12 + zeros) as u64 | 1 << 56;
+            let head = [&whole[..segment + 4], &len.to_be_bytes(), &whole[segment + 12..last_cluster]].concat();
+            let path = std::env::temp_dir().join(format!("zeros-{}-{zeros}.mkv", std::process::id()));
+            std::fs::write(&path, [&head[..], &vec![0; zeros], &whole[last_cluster..]].concat()).expect("copy writes");
+            let (packets, errors) = read(&path);
+            std::fs::remove_file(&path).expect("copy removes");
+            assert_eq!((packets, errors), (expected.0, 1), "{zeros} zeros");
+        }
+    }
+
     /// Such as a download that is still going on, or a copy from a camera.
     #[test]
     fn a_file_that_grows_plays_to_its_end() {

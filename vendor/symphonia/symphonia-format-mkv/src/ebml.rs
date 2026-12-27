@@ -459,32 +459,47 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         Ok(())
     }
 
-    /// Find the next place, before `end` if it is given, where `accept` takes the bytes that follow.
+    /// Find the next place, before `end` if it is given, where `accept` takes the bytes that follow. The reader is then
+    /// anywhere after that place.
     pub(crate) fn scan(
         &mut self,
         end: Option<u64>,
         mut accept: impl FnMut(u64, &[u8; SCAN_LEN]) -> bool,
     ) -> Result<Option<u64>> {
+        const CHUNK_LEN: usize = 32 * 1024;
+        const ZEROS: [u8; CHUNK_LEN] = [0; CHUNK_LEN];
+
         self.current = None;
-        let mut bytes = 0u128;
+        let mut chunk = vec![0; CHUNK_LEN];
+        // The number of bytes at the start of the chunk that are left from the last one.
+        let mut held = 0;
 
-        for count in 1.. {
-            if end.is_some_and(|end| self.reader.pos() >= end) {
-                break;
-            }
-            match self.reader.read_byte() {
-                Ok(byte) => bytes = (bytes << 8) | u128::from(byte),
-                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+        loop {
+            let rest = end.map_or(u64::MAX, |end| end.saturating_sub(self.reader.pos()));
+            let want = rest.min((CHUNK_LEN - held) as u64) as usize;
+            let pos = self.reader.pos() - held as u64;
+            let read = match self.reader.read_buf(&mut chunk[held..held + want]) {
+                Ok(0) => return Ok(None),
+                Ok(read) => read,
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(err) => return Err(err.into()),
+            };
+            let bytes = &chunk[..held + read];
+
+            // A download that has the whole size from the start can have gigabytes of zeros.
+            if bytes != &ZEROS[..bytes.len()] {
+                for (index, window) in bytes.windows(SCAN_LEN).enumerate() {
+                    let window = window.try_into().expect("a window has that length");
+                    if accept(pos + index as u64, window) {
+                        return Ok(Some(pos + index as u64));
+                    }
+                }
             }
 
-            let pos = self.reader.pos() - SCAN_LEN as u64;
-            if count >= SCAN_LEN && accept(pos, &bytes.to_be_bytes()) {
-                return Ok(Some(pos));
-            }
+            let len = bytes.len();
+            held = len.min(SCAN_LEN - 1);
+            chunk.copy_within(len - held..len, 0);
         }
-
-        Ok(None)
     }
 
     /// Read the next master element.
