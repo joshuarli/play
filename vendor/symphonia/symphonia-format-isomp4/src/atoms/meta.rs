@@ -9,6 +9,7 @@ use std::fmt::Debug;
 
 use symphonia_core::meta::MetadataRevision;
 
+use crate::atoms::ilst::KeyedIlstAtom;
 use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, IlstAtom, ReadAtom, Result};
 
 /// User data atom.
@@ -34,14 +35,26 @@ impl MetaAtom {
 impl Atom for MetaAtom {
     #[allow(clippy::single_match)]
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
-        let (_, _) = it.read_extended_header()?;
+        // In a QuickTime file, there is no extended header.
+        if !it.starts_with(b"hdlr")? {
+            it.read_extended_header()?;
+        }
 
         let mut metadata = None;
+        let mut names = None;
 
-        while let Some(header) = it.next_header()? {
+        while let Ok(Some(header)) = it.next_header() {
             match header.atom_type {
+                AtomType::MetaKeys => {
+                    names = it.read_atom::<KeysAtom>().ok().map(|keys| keys.names);
+                }
                 AtomType::MetaList => {
-                    metadata = Some(it.read_atom::<IlstAtom>()?.metadata);
+                    metadata = match &names {
+                        Some(names) => {
+                            it.read_atom::<KeyedIlstAtom>().ok().map(|list| list.into_metadata(names))
+                        }
+                        None => it.read_atom::<IlstAtom>().ok().map(|list| list.metadata),
+                    };
                 }
                 // TODO: Support country and language lists.
                 _ => (),
@@ -49,5 +62,36 @@ impl Atom for MetaAtom {
         }
 
         Ok(MetaAtom { metadata })
+    }
+}
+
+/// The names of the tags in a QuickTime file.
+struct KeysAtom {
+    /// Empty if it isn't of a kind that is known.
+    names: Vec<String>,
+}
+
+impl Atom for KeysAtom {
+    fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
+        let (_, _) = it.read_extended_header()?;
+        let count = it.read_u32()?;
+        let mut names = Vec::new();
+
+        for _ in 0..count {
+            // The size includes itself and the namespace.
+            let Some(len) = it.read_u32()?.checked_sub(8)
+            else {
+                break;
+            };
+            let namespace = it.read_u32()?;
+            let name = it.read_boxed_slice_exact(len as usize)?;
+
+            names.push(match &namespace.to_be_bytes() {
+                b"mdta" => String::from_utf8_lossy(&name).into_owned(),
+                _ => String::new(),
+            });
+        }
+
+        Ok(KeysAtom { names })
     }
 }

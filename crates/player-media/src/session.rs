@@ -699,6 +699,8 @@ fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
             StandardTag::Album(_) => "album",
             StandardTag::AlbumArtist(_) => "album_artist",
             StandardTag::Composer(_) => "composer",
+            // iTunes has no other place for the composer.
+            StandardTag::Writer(_) if tag.raw.key == "\u{a9}wrt" => "composer",
             StandardTag::Genre(_) => "genre",
             StandardTag::RecordingYear(_) | StandardTag::RecordingDate(_) => "date",
             // This is the only date of an M4A.
@@ -742,6 +744,8 @@ fn pilot_tag_value(tag: &symphonia::core::meta::Tag) -> Option<String> {
     match (&tag.std, &tag.raw.value) {
         (Some(StandardTag::Genre(genre)), _) => Some(genre.to_string()),
         (_, RawValue::String(value)) => Some(value.to_string()),
+        // An M4A has the number and the total as two numbers.
+        (Some(StandardTag::TrackNumber(number) | StandardTag::DiscNumber(number)), _) => Some(number.to_string()),
         _ => None,
     }
 }
@@ -1484,7 +1488,7 @@ impl MediaSession {
                 // so compound comments surface exactly once. A song can
                 // have several artists, each in a comment of its own,
                 // which are joined as ffmpeg does it.
-                let mut seen = std::collections::HashMap::new();
+                let mut seen = std::collections::HashMap::<String, usize>::new();
                 for tag in &revision.media.tags {
                     let mut key = pilot_tag_key(tag);
                     // An MKV can say the same of the song and of its album. The song comes first.
@@ -1497,6 +1501,13 @@ impl MediaSession {
                     }
                     if key.is_empty() {
                         // Split-off fragments never consume the raw key.
+                        use symphonia::core::meta::{RawValue, StandardTag};
+                        if let Some(StandardTag::TrackTotal(total) | StandardTag::DiscTotal(total)) = &tag.std
+                            && !matches!(tag.raw.value, RawValue::String(_))
+                            && let Some(&at) = seen.get(&tag.raw.key.to_ascii_lowercase())
+                        {
+                            out[at].1 += &format!("/{total}");
+                        }
                         continue;
                     }
                     let Some(value) = pilot_tag_value(tag) else {
@@ -3713,6 +3724,80 @@ mod tests {
         assert_eq!(session.metadata(), pairs(&[("title", "Night")]));
         assert_eq!(session.cover().expect("reads").expect("a cover").data, b"3");
         assert_eq!(session.streams().iter().filter(|stream| stream.attached).count(), 2);
+    }
+
+    /// An atom of an MP4.
+    fn atom(name: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        [&(body.len() as u32 + 8).to_be_bytes(), name, &body].concat()
+    }
+
+    /// A fixture whose last atom is `moov`, with more in that atom.
+    fn with_atoms(name: &str, atoms: &[u8]) -> Vec<u8> {
+        let mut bytes = std::fs::read(small(name)).expect("fixture reads");
+        let moov = bytes.windows(4).rposition(|word| word == b"moov").expect("has a moov") - 4;
+        let len = (bytes.len() - moov + atoms.len()) as u32;
+        bytes[moov..moov + 4].copy_from_slice(&len.to_be_bytes());
+        [&bytes[..], atoms].concat()
+    }
+
+    /// Older files have texts right in the user data. Newer ones have a list of names and one of values, in an atom
+    /// that has a version when FFmpeg writes it, and none when a camera does.
+    #[test]
+    fn the_tags_of_a_quicktime_film_are_read() {
+        let tags = |atoms: &[&[u8]]| {
+            let (mut tags, ..) = tags_of("tagged.mov", &with_atoms("sound-s8.mov", &atoms.concat()));
+            tags.retain(|(key, _)| !key.contains("brand") && key != "minor_version");
+            tags
+        };
+        let text = |name: &[u8], text: &[u8]| atom(&[b"\xa9", name].concat(), &[&(text.len() as u16).to_be_bytes(), &[0, 0], text]);
+        let old = [text(b"nam", b"Caf\x8e \xd2Low\xd3"), text(b"ART", "J\u{fc}rgen".as_bytes()), text(b"day", b"1999"), text(b"mak", b"Canon")];
+        let old = atom(b"udta", &[&old.concat(), &[0; 4]]);
+        let from_old = [("title", "Caf\u{e9} \u{201c}Low\u{201d}"), ("artist", "J\u{fc}rgen"), ("date", "1999"), ("\u{a9}mak", "Canon")];
+        assert_eq!(tags(&[&old]), pairs(&from_old));
+
+        let list = |version: &[u8], values: &[(&str, &str)]| {
+            let name = |name: &str| atom(b"mdta", &[name.as_bytes()]);
+            let names = values.iter().flat_map(|(key, _)| name(key)).collect::<Vec<u8>>();
+            let count = values.len() as u32;
+            let value = |(index, (_, text)): (usize, &(&str, &str))| {
+                atom(&(index as u32 + 1).to_be_bytes(), &[&atom(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], text.as_bytes()])])
+            };
+            let values = values.iter().enumerate().flat_map(value).collect::<Vec<u8>>();
+            let handler = atom(b"hdlr", &[&[0; 8], b"mdta", &[0; 14]]);
+            let names = atom(b"keys", &[&[0; 4], &count.to_be_bytes(), &names]);
+            atom(b"meta", &[version, &handler, &names, &atom(b"ilst", &[&values])])
+        };
+        let camera = list(&[], &[("com.apple.quicktime.title", "Sea"), ("com.apple.quicktime.model", "Phone")]);
+        let from_camera = [("title", "Sea"), ("com.apple.quicktime.model", "Phone")];
+        assert_eq!(tags(&[&camera]), pairs(&from_camera));
+        let ffmpeg = list(&[0; 4], &[("title", "Night"), ("track", "3/12")]);
+        assert_eq!(tags(&[&atom(b"udta", &[&ffmpeg])]), pairs(&[("title", "Night"), ("track", "3/12")]));
+
+        // What is in two places is there once.
+        assert_eq!(tags(&[&old, &camera]), pairs(&[&from_camera[..], &from_old[1..]].concat()));
+    }
+
+    /// The other tags, and the song, are there without it.
+    #[test]
+    fn a_damaged_tag_keeps_no_song_from_opening() {
+        let data = |kind: &[u8; 4], value: &[u8]| atom(b"data", &[kind, &[0; 4], value]);
+        let text = |name: &[u8], value: &[u8]| atom(name, &[&data(&[0, 0, 0, 1], value)]);
+        let song = [
+            text(b"\xa9nam", b"Night"),
+            atom(b"\xa9ART", &[&data(&[7, 0, 0, 1], b"?")]),
+            text(b"\xa9wrt", b"Bo"),
+            atom(b"trkn", &[&data(&[0; 4], &[0, 0, 0, 3, 0, 12, 0, 0])]),
+            atom(b"disk", &[&data(&[0; 4], &[0, 0, 0, 2, 0, 0])]),
+        ];
+        let handler = atom(b"hdlr", &[&[0; 8], b"mdir", &[0; 13]]);
+        let list = |end: &[u8]| atom(b"udta", &[&atom(b"meta", &[&[0; 4], &handler, &atom(b"ilst", &[&song.concat(), end])])]);
+        let (_, _, sound) = tags_of("whole.mov", &with_atoms("sound-s8.mov", &[]));
+        for end in [&b""[..], b"\0\0\0\x03\xa9albLow!"] {
+            let (tags, _, still) = tags_of("damaged.mov", &with_atoms("sound-s8.mov", &list(end)));
+            assert_eq!(tags[..4], pairs(&[("title", "Night"), ("composer", "Bo"), ("track", "3/12"), ("disc", "2")]));
+            assert_eq!(still, sound);
+        }
     }
 
     /// iTunes wrote the sizes of ID3v2.4 frames as plain numbers. Text that is stated as Latin-1 is often Windows-1252.

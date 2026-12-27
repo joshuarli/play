@@ -349,19 +349,23 @@ fn add_visual_tag<R: ReadAtom>(
 
     // There could be more than one attached image.
     for value in tag.values {
-        let image_info = try_get_image_info(&value.data);
-
-        builder.add_visual(Visual {
-            media_type: image_info.as_ref().map(|info| info.media_type.clone()),
-            dimensions: image_info.as_ref().map(|info| info.dimensions),
-            color_mode: image_info.as_ref().map(|info| info.color_mode),
-            usage: Some(StandardVisualKey::FrontCover),
-            tags: Default::default(),
-            data: value.data,
-        });
+        builder.add_visual(front_cover(value.data));
     }
 
     Ok(())
+}
+
+fn front_cover(data: Box<[u8]>) -> Visual {
+    let image_info = try_get_image_info(&data);
+
+    Visual {
+        media_type: image_info.as_ref().map(|info| info.media_type.clone()),
+        dimensions: image_info.as_ref().map(|info| info.dimensions),
+        color_mode: image_info.as_ref().map(|info| info.color_mode),
+        usage: Some(StandardVisualKey::FrontCover),
+        tags: Default::default(),
+        data,
+    }
 }
 
 fn add_advisory_tag<R: ReadAtom>(
@@ -675,16 +679,17 @@ impl Atom for MetaTagAtom {
         let mut name = None;
         let mut values = Vec::new();
 
-        while let Some(header) = it.next_header()? {
+        // A damaged tag is left out. The file can be played without it.
+        while let Ok(Some(header)) = it.next_header() {
             match header.atom_type {
                 AtomType::MetaTagData => {
-                    values.push(it.read_atom::<MetaTagDataAtom>()?);
+                    values.extend(it.read_atom::<MetaTagDataAtom>().ok());
                 }
                 AtomType::MetaTagName => {
-                    name = Some(it.read_atom::<MetaTagNamespaceAtom>()?);
+                    name = it.read_atom::<MetaTagNamespaceAtom>().ok();
                 }
                 AtomType::MetaTagMeaning => {
-                    mean = Some(it.read_atom::<MetaTagNamespaceAtom>()?);
+                    mean = it.read_atom::<MetaTagNamespaceAtom>().ok();
                 }
                 _ => (),
             }
@@ -742,7 +747,7 @@ impl Atom for IlstAtom {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         let mut mb = MetadataBuilder::new(ISOMP4_METADATA_INFO);
 
-        while let Some(header) = it.next_header()? {
+        while let Ok(Some(header)) = it.next_header() {
             // Ignore standard atoms, check if other is a metadata atom.
             match &header.atom_type {
                 AtomType::AdvisoryTag => add_advisory_tag(it, &mut mb)?,
@@ -939,6 +944,74 @@ impl Atom for IlstAtom {
 
         Ok(IlstAtom { metadata: mb.build() })
     }
+}
+
+/// The tag list of a QuickTime file, whose tags are named in the `keys` atom before it.
+pub struct KeyedIlstAtom {
+    /// The tags, each with the number of its name. The first name has the number 1.
+    tags: Vec<(u32, MetaTagAtom)>,
+}
+
+impl KeyedIlstAtom {
+    /// Puts the names and the tags together.
+    pub fn into_metadata(self, names: &[String]) -> MetadataRevision {
+        let mut mb = MetadataBuilder::new(ISOMP4_METADATA_INFO);
+
+        for (number, tag) in self.tags {
+            let Some(name) = (number as usize).checked_sub(1).and_then(|index| names.get(index))
+            else {
+                continue;
+            };
+
+            for value in tag.values {
+                if matches!(value.data_type, DataType::Jpeg | DataType::Png | DataType::Bmp) {
+                    mb.add_visual(front_cover(value.data));
+                }
+                else if let Some(raw_value) = parse_tag_value(value.data_type, &value.data) {
+                    let std_tag = match &raw_value {
+                        RawValue::String(text) => map_quicktime_key(name, text.clone()),
+                        _ => None,
+                    };
+                    mb.add_tag(Tag::new_from_parts(name.as_str(), raw_value, std_tag));
+                }
+            }
+        }
+
+        mb.build()
+    }
+}
+
+impl Atom for KeyedIlstAtom {
+    fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
+        let mut tags = Vec::new();
+
+        while let Ok(Some(header)) = it.next_header() {
+            let number = u32::from_be_bytes(header.tag());
+            tags.extend(it.read_atom::<MetaTagAtom>().ok().map(|tag| (number, tag)));
+        }
+
+        Ok(KeyedIlstAtom { tags })
+    }
+}
+
+/// The standard tag for a name in a `keys` atom. Cameras have names like `com.apple.quicktime.title`, and FFmpeg writes
+/// its own.
+fn map_quicktime_key(name: &str, text: Arc<String>) -> Option<StandardTag> {
+    let tag = match name.strip_prefix("com.apple.quicktime.").unwrap_or(name) {
+        "title" => StandardTag::TrackTitle(text),
+        "artist" => StandardTag::Artist(text),
+        "album" => StandardTag::Album(text),
+        "album_artist" => StandardTag::AlbumArtist(text),
+        "composer" => StandardTag::Composer(text),
+        "genre" => StandardTag::Genre(text),
+        "comment" => StandardTag::Comment(text),
+        "copyright" => StandardTag::Copyright(text),
+        "description" => StandardTag::Description(text),
+        "date" | "year" => StandardTag::ReleaseDate(text),
+        "encoder" => StandardTag::Encoder(text),
+        _ => return None,
+    };
+    Some(tag)
 }
 
 /// Get a raw tag key for a given metadata atom type.

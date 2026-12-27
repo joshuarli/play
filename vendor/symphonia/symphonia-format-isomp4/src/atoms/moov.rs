@@ -7,9 +7,10 @@
 
 use symphonia_core::meta::MetadataRevision;
 
+use crate::atoms::udta::merge;
 use crate::atoms::{
-    Atom, AtomHeader, AtomIterator, AtomType, MvexAtom, MvhdAtom, ReadAtom, Result, TrakAtom,
-    UdtaAtom, decode_error,
+    Atom, AtomHeader, AtomIterator, AtomType, MetaAtom, MvexAtom, MvhdAtom, ReadAtom, Result,
+    TrakAtom, UdtaAtom, decode_error,
 };
 
 use log::warn;
@@ -26,12 +27,18 @@ pub struct MoovAtom {
     pub mvex: Option<MvexAtom>,
     /// User data (usually metadata).
     pub udta: Option<UdtaAtom>,
+    /// The tags of a QuickTime file.
+    pub meta: Option<MetaAtom>,
 }
 
 impl MoovAtom {
     /// If metadata was read, consumes the metadata and returns it.
     pub fn take_metadata(&mut self) -> Option<MetadataRevision> {
-        self.udta.as_mut().and_then(|udta| udta.take_metadata())
+        let metadata = self.meta.as_mut().and_then(|meta| meta.take_metadata());
+        match self.udta.as_mut().and_then(|udta| udta.take_metadata()) {
+            Some(other) => Some(merge(metadata, other)),
+            None => metadata,
+        }
     }
 
     /// Is the movie segmented.
@@ -46,6 +53,7 @@ impl Atom for MoovAtom {
         let mut traks = Vec::new();
         let mut mvex = None;
         let mut udta = None;
+        let mut meta = None;
 
         while let Some(header) = it.next_header()? {
             match header.atom_type {
@@ -60,7 +68,10 @@ impl Atom for MoovAtom {
                     mvex = Some(it.read_atom::<MvexAtom>()?);
                 }
                 AtomType::UserData => {
-                    udta = Some(it.read_atom::<UdtaAtom>()?);
+                    udta = it.read_atom::<UdtaAtom>().ok();
+                }
+                AtomType::Meta => {
+                    meta = it.read_atom::<MetaAtom>().ok();
                 }
                 _ => (),
             }
@@ -83,6 +94,6 @@ impl Atom for MoovAtom {
             }
         }
 
-        Ok(MoovAtom { mvhd, traks, mvex, udta })
+        Ok(MoovAtom { mvhd, traks, mvex, udta, meta })
     }
 }

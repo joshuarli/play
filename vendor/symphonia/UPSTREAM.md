@@ -63,5 +63,7 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-format-mkv`: the title of the segment is a tag, and attached pictures are visuals, the one named `cover.*` as the front cover. The tags of all `Tags` elements are in one revision, not each in one that hides those before it. A file without the names of the programs that wrote it opens (2026-12-27).
 - `symphonia-format-isomp4`: a file without an `ftyp` atom opens, as old cameras and QuickTime wrote it. The probe still looks for `ftyp`, so such a file has to be given to `IsoMp4Reader` (2026-12-27).
 - `symphonia-common`: in an `ESDescriptor`, what follows the decoder configuration can be missing or have a wrong length. Nothing in it is used, and some programs leave it out (2026-12-27).
+- `symphonia-format-isomp4`: a damaged tag, or list of tags, is left out. Before, such a file didn't open (2026-12-27).
+- `symphonia-format-isomp4`: the tags of QuickTime files are in `metadata`: the texts right in `udta`, such as `©nam`, and those named in a `keys` atom, in a `meta` atom with or without a version, in `udta` or in `moov` (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

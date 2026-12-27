@@ -219,6 +219,7 @@ pub enum AtomType {
     MediaInfo,
     MediaTypeTag,
     Meta,
+    MetaKeys,
     MetaList,
     MetaTagData,
     MetaTagMeaning,
@@ -369,6 +370,7 @@ impl From<[u8; 4]> for AtomType {
             b"moof" => AtomType::MovieFragment,
             b"moov" => AtomType::Movie,
             b"mp4a" => AtomType::AudioSampleEntryMp4a,
+            b"keys" => AtomType::MetaKeys,
             b"jpeg" => AtomType::VisualSampleEntryJpeg,
             b"mp4v" => AtomType::VisualSampleEntryMp4v,
             b"mvex" => AtomType::MovieExtends,
@@ -1067,6 +1069,22 @@ impl<R: ReadAtom> AtomIterator<R> {
         }
 
         Ok(())
+    }
+
+    /// Whether the first child of the atom being read is a `tag` atom right at the start, with no extended header in
+    /// front of it. Reads nothing.
+    pub(crate) fn starts_with(&mut self, tag: &[u8; 4]) -> Result<bool> {
+        self.ensure_no_pending_atom()?;
+
+        if self.data_left()?.is_some_and(|left| left < u64::from(AtomHeader::HEADER_SIZE)) {
+            return Ok(false);
+        }
+
+        let pos = self.reader.pos();
+        let size_and_tag = self.reader.read_be_u64()?;
+        // The last few bytes are always in the buffer.
+        self.reader.seek_buffered(pos);
+        Ok(size_and_tag as u32 == u32::from_be_bytes(*tag))
     }
 
     /// Reads the extended header fields.
