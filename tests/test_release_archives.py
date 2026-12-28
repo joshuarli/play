@@ -14,13 +14,18 @@ ROOT = Path(__file__).resolve().parents[1]
 class ReleaseArchiveTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux")
     def test_linux_release_propagates_packaged_player_version_failure(self):
+        for machine in ("x86_64", "aarch64"):
+            with self.subTest(machine=machine):
+                self.check_linux_release_failure(machine)
+
+    def check_linux_release_failure(self, machine: str) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             scripts = root / "scripts"
             scripts.mkdir()
             dist = root / "dist"
             (dist / "lib").mkdir(parents=True)
-            manifest = root / ".work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/manifest.json"
+            manifest = root / f".work/deps/ffmpeg-runtime/{machine}-unknown-linux-musl/share/ffmpeg-build/manifest.json"
             manifest.parent.mkdir(parents=True)
             manifest.write_text(
                 '{"sources":{"ffmpeg":{"version":"9.1","commit":"test"}}}'
@@ -30,6 +35,7 @@ class ReleaseArchiveTest(unittest.TestCase):
             (licenses / "FFmpeg-COPYING.LGPLv2.1").write_text("lgpl")
             shutil.copy(ROOT / "scripts/release-linux.sh", scripts)
             scripts_to_stub = {
+                scripts / "uname": f'[ "$1" = -m ] || exit 1; echo {machine}',
                 scripts / "build-linux.sh": "exit 0",
                 scripts / "audit-linux.sh": 'printf "audit %s\\n" "${PLAYER:-initial}"',
                 scripts / "package-linux.sh": 'tar -cJf "$2" -C "$1" README bin lib licenses',
@@ -54,6 +60,7 @@ class ReleaseArchiveTest(unittest.TestCase):
                 text=True,
             )
             self.assertIn("tar.xz: OK", result.stdout)
+            self.assertTrue((dist / f"player-{machine}-linux-musl.tar.xz").is_file())
             self.assertEqual(result.returncode, 42, (result.stdout, result.stderr))
 
     def test_archive_is_sorted_and_reproducible(self):

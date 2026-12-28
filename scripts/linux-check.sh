@@ -11,7 +11,10 @@ fail() {
 kernel=$(uname -s)
 machine=$(uname -m)
 [ "$kernel" = "Linux" ] || fail "requires Linux, found $kernel"
-[ "$machine" = "x86_64" ] || fail "requires x86_64, found $machine"
+case "$machine/$(ldd --version 2>&1)" in
+    x86_64/*musl*|aarch64/*musl*) ;;
+    *) fail "requires x86_64 or aarch64 musl, found $machine" ;;
+esac
 
 for tool in gcc pkg-config python3 cargo rustc strip wayland-scanner weston ffmpeg unshare; do
     command -v "$tool" >/dev/null 2>&1 || fail "missing build tool: $tool"
@@ -25,4 +28,4 @@ ls /usr/share/vulkan/icd.d/lvp_icd*.json >/dev/null 2>&1 || fail "missing Mesa l
 
 [ -f "$ROOT/Cargo.toml" ] || fail "missing Cargo.toml"
 
-printf 'linux-check: Alpine x86_64 container has the build tools, Vulkan, and Wayland.\n'
+printf 'linux-check: Alpine %s container has the build tools, Vulkan, and Wayland.\n' "$machine"

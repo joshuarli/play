@@ -6,7 +6,9 @@ cd "$ROOT"
 
 case "$(uname -s)" in
     Darwin) "$ROOT/scripts/build-ffmpeg-vendored.sh" aarch64-apple-darwin ;;
-    Linux) "$ROOT/scripts/build-ffmpeg-vendored.sh" x86_64-unknown-linux-musl ;;
+    Linux)
+        target="$(uname -m)-unknown-linux-musl"
+        "$ROOT/scripts/build-ffmpeg-vendored.sh" "$target" ;;
 esac
 
 if [ "$(uname -s)" = "Linux" ]; then

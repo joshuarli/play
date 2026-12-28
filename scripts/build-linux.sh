@@ -5,7 +5,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BUILD_DIR="$ROOT/build-linux"
 DEPS="$ROOT/.work/deps/linux"
 RUST_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.work/deps/player-linux/target}"
-RUST_TRIPLE=x86_64-unknown-linux-musl
+RUST_TRIPLE="$(uname -m)-unknown-linux-musl"
 DIST="$ROOT/dist"
 
 "$ROOT/scripts/linux-check.sh"

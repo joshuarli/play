@@ -173,7 +173,7 @@ class LibplaceboPythonTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
 
     def test_libplacebo_uses_pinned_python_packages(self):
-        target = "x86_64-unknown-linux-musl" if sys.platform.startswith("linux") else "aarch64-apple-darwin"
+        target = f"{os.uname().machine}-unknown-linux-musl" if sys.platform.startswith("linux") else "aarch64-apple-darwin"
         gluon = Path(subprocess.run([str(ROOT / "scripts/fetch-gluon.sh"), target], check=True,
                                     capture_output=True, text=True).stdout.strip())
         real_meson = str(gluon / "meson")

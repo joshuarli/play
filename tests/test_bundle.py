@@ -15,6 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class BundleTest(unittest.TestCase):
     def test_bundle_preserves_dependencies_and_replaces_generated_linux_layout(self):
+        for machine in ("x86_64", "aarch64"):
+            with self.subTest(machine=machine):
+                self.check_linux_layout(machine)
+
+    def check_linux_layout(self, machine: str) -> None:
         scratch = ROOT / ".work/tmp"
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=scratch, prefix="bundle-test-") as directory:
@@ -81,10 +86,10 @@ PY
             runtime_lib.mkdir(parents=True)
             for name in ("libavformat.63.dylib", "libavcodec.63.dylib", "libavutil.61.dylib"):
                 (runtime_lib / name).write_bytes(name.encode())
-            linux_runtime = root / ".work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/lib"
+            linux_runtime = root / f".work/deps/ffmpeg-runtime/{machine}-unknown-linux-musl/lib"
             linux_runtime.mkdir(parents=True)
             (linux_runtime / "libavcodec.so.63").write_bytes(b"linux ffmpeg")
-            linux_fontconfig = root / ".work/deps/rust-fontconfig/x86_64-unknown-linux-musl/lib"
+            linux_fontconfig = root / f".work/deps/rust-fontconfig/{machine}-unknown-linux-musl/lib"
             linux_fontconfig.mkdir(parents=True)
             (linux_fontconfig / "librust_fontconfig.so.5.0.2").write_bytes(b"linux fontconfig")
             linux_lib = root / "dist/lib"

@@ -93,6 +93,18 @@ exit 2
             self.assertLess(arguments.index(prepared), arguments.index("echo"))
             self.assertEqual(arguments[-1], "hello")
             self.assertTrue(kache_store.is_dir())
+            for machine, platform, cargo_arch in (("x86_64", "amd64", "X86_64"), ("aarch64", "arm64", "AARCH64")):
+                result = subprocess.run([str(root / "scripts/linux-container.sh"), "echo", "hello"],
+                                        env=dict(environment, PLAYER_LINUX_ARCH=machine), capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                arguments = result.stdout.split()
+                self.assertEqual(arguments[arguments.index("--platform") + 1], f"linux/{platform}")
+                self.assertIn(f"CARGO_TARGET_{cargo_arch}_UNKNOWN_LINUX_MUSL_LINKER=/work/docker/linux/musl-cc-wrap.sh",
+                              arguments)
+            result = subprocess.run([str(root / "scripts/linux-container.sh"), "echo", "hello"],
+                                    env=dict(environment, PLAYER_LINUX_ARCH="riscv64"), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("unsupported Linux build architecture", result.stderr)
 
 
 if __name__ == "__main__":
