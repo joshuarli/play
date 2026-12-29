@@ -28,7 +28,6 @@ COPY --from=graphics-headers /sdk/usr/include/va /usr/include/va
 RUN ln -s libharfbuzz.so.0 /usr/lib/libharfbuzz.so && ln -s libva.so.2 /usr/lib/libva.so
 
 FROM build-tools AS tools-arm64
-RUN apk add --no-cache --repository=https://mirror.17166969.xyz/current/alpine/v3.24/main --repository=https://mirror.17166969.xyz/current/alpine/v3.24/community cmake=4.2.3-r0 ffmpeg=8.1.4-r0
 
 FROM build-tools AS tools-amd64
 RUN archive=ffmpeg-fixtures-9.0.2-x86_64-unknown-linux-musl.tar.xz \

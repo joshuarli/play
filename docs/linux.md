@@ -72,4 +72,15 @@ The guest asserts PCM state and reads kernel transfer counts for the short-write
 
 ## Fixtures
 
-`tests/fixtures/gen.sh` generates the corpus with the pinned ffmpeg-build fixtures archive (FFmpeg 9.0.2) on x86-64 or Alpine FFmpeg 8.1.4 on AArch64; `tests/fixtures/manifest.json` lists the files. Stream structure matches the manifest exactly. The external encoders choose threads and SIMD paths from the host at run time and change bytes between versions, so their output differs between Linux hosts and across Homebrew upgrades; the gate compares stream structure on every platform, and the manifest's byte hashes are a record, not a check. After an intended structural change, review the drift and run `tests/fixtures/gen.sh --write-manifest`.
+Both architectures use the test-only FFmpeg 9.0.2 generator. The x86-64 image installs the pinned archive. For ARM64, build the fixture tools in a trusted checkout of `laputa-systems/ffmpeg-build` at `d7c3d0a1decacdaf1fc45775a787ac0bc9519c4c`. Run the following from Play on an ARM64 Docker host.
+
+```sh
+producer="$HOME/repos/laputa-systems/ffmpeg-build"
+(cd "$producer" && scripts/linux-build.sh aarch64-unknown-linux-musl fixtures)
+export PLAYER_ARM64_FIXTURE_BIN="$producer/.work/stage/aarch64-unknown-linux-musl/fixtures/bin"
+PLAYER_LINUX_ARCH=aarch64 scripts/linux-container.sh tests/run.sh fixtures
+```
+
+The container mounts the generator directory read-only. The player build does not require that mount. Keep it set for tests that use the corpus. The runtime FFmpeg lacks the external encoders.
+
+`tests/fixtures/gen.sh` generates the files listed in `tests/fixtures/manifest.json`. The gate compares stream structure across hosts. Encoder thread counts and SIMD paths can change the output bytes, so the manifest records hashes for reference. After an intended structural change, review the drift and run `tests/fixtures/gen.sh --write-manifest`.
