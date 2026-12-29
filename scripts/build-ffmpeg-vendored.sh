@@ -2,6 +2,9 @@
 set -eu
 
 TARGET=${1:?usage: build-ffmpeg-vendored.sh TARGET}
+if [ "$TARGET" = native-linux ]; then
+    TARGET="$(uname -m)-unknown-linux-musl"
+fi
 ROOT=$(cd -- "$(dirname -- "$0")/.." >/dev/null && pwd)
 SRC="$ROOT/vendor/ffmpeg"
 WORK="$ROOT/.work/tmp/ffmpeg-vendored/$TARGET"

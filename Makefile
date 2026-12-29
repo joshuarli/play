@@ -42,7 +42,9 @@ lint:
 ifeq ($(shell uname -s),Darwin)
 	cargo check --workspace --all-targets
 else
-	scripts/linux-container.sh bash -c 'scripts/build-ffmpeg-vendored.sh "$(uname -m)-unknown-linux-musl" && scripts/build-rust-fontconfig-linux.sh && cargo check --workspace --all-targets'
+	scripts/linux-container.sh scripts/build-ffmpeg-vendored.sh native-linux
+	scripts/linux-container.sh scripts/build-rust-fontconfig-linux.sh
+	scripts/linux-container.sh cargo check --workspace --all-targets
 endif
 
 test:
