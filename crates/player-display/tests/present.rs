@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use player_display::Window;
-use player_output::{ColorSpec, PixelLayout, Plane};
+use player_output::{ColorSpec, PixelLayout, Plane, VideoGeometry};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,7 @@ fn wayland_window_presents_frames() {
                 PixelLayout::Rgba8,
                 ColorSpec::bt709_full(),
                 &planes,
+                VideoGeometry::default(),
                 None,
             )
             .expect("frame presents");
@@ -147,6 +148,7 @@ fn present_gray(window: &mut Window, width: i32, height: i32) {
             PixelLayout::Rgba8,
             ColorSpec::bt709_full(),
             &planes,
+            VideoGeometry::default(),
             None,
         )
         .expect("frame presents");
@@ -226,8 +228,7 @@ fn window_presents_with_overlay() {
             PixelLayout::Rgba8,
             ColorSpec::bt709_full(),
             &planes,
-            320,
-            240,
+            VideoGeometry::default(),
             Some(&overlay),
         )
         .expect("frame with overlay presents");
@@ -253,6 +254,18 @@ fn window_input_without_seat() {
     );
     let events = window.drain_input().expect("input drains");
     assert!(events.is_empty(), "seatless compositor sends no input");
+
+    present_gray(&mut window, 320, 240);
+    window.set_fullscreen(true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !window.fullscreen() {
+        window.drain_input().expect("input drains");
+        assert!(Instant::now() < deadline, "compositor never acked fullscreen");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_ne!((window.width(), window.height()), (320, 240));
+    let (width, height) = (window.width(), window.height());
+    present_gray(&mut window, width, height);
 }
 
 #[test]
