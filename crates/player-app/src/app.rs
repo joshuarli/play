@@ -306,6 +306,9 @@ impl App {
 
     pub fn set_display(&mut self, width: u32, height: u32) {
         self.display = Some((width, height));
+        if let Some(osc) = &mut self.osc {
+            osc.resize(width, height);
+        }
     }
 
     pub fn show_text(&mut self, text: &str, duration: Duration) {
@@ -2338,6 +2341,18 @@ impl ScreenshotRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_resize_reflows_osc_before_the_next_playback_update() {
+        let mut app = App::new(Options::default());
+        for (width, height) in [(1280, 720), (1024, 640)] {
+            app.set_display(width, height);
+            let (stable, dynamic) = app.osc.as_mut().unwrap().layers().unwrap();
+            for layer in [stable, dynamic] {
+                assert_eq!((layer.width, layer.height), (width, height));
+            }
+        }
+    }
 
     #[test]
     fn unloading_clears_the_previous_files_frame() {

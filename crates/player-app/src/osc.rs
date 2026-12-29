@@ -578,11 +578,15 @@ impl Osc {
         self.show(now);
     }
 
+    pub(super) fn resize(&mut self, width: u32, height: u32) {
+        self.size = (width.max(1), height.max(1));
+        self.relayout();
+    }
+
     pub fn update(&mut self, playback: Playback, width: u32, height: u32, now: Instant) {
         self.now = now;
         self.playback = playback;
-        self.size = (width.max(1), height.max(1));
-        self.relayout();
+        self.resize(width, height);
         match self.phase {
             Phase::Shown {
                 hide_at: Some(deadline),
