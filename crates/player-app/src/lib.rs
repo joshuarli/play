@@ -9,6 +9,7 @@ pub mod playlist;
 pub mod png;
 pub mod properties;
 pub mod terminal;
+mod thumbnail;
 pub mod value;
 pub mod window;
 

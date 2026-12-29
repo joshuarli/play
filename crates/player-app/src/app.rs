@@ -2240,6 +2240,9 @@ fn toggle_value(toggle: Toggle, current: bool) -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn run_program(args: &[OsString]) -> Result<(), String> {
+    if let Some(result) = crate::thumbnail::run_subcommand(args) {
+        return result;
+    }
     if options::help_requested(args) {
         print!("{}", options::help());
         return Ok(());
@@ -2255,6 +2258,9 @@ pub fn run_program(args: &[OsString]) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn run_program(args: &[OsString]) -> Result<(), String> {
+    if let Some(result) = crate::thumbnail::run_subcommand(args) {
+        return result;
+    }
     if options::help_requested(args) {
         print!("{}", options::help());
         return Ok(());
