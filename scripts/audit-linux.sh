@@ -59,6 +59,11 @@ case "$description" in
     *) check "stripped $elf_arch ELF" 0 "$description" ;;
 esac
 
+if [ "$machine" = aarch64 ]; then
+    stack=$(readelf -lW "$PLAYER" | awk '$1 == "GNU_STACK" {print $6}')
+    check "AArch64 musl worker stack is 2 MiB" "$([ "$((${stack:-0}))" -eq 2097152 ] && echo 1 || echo 0)" "$stack"
+fi
+
 mapfile -t needed < <(readelf -dW "$PLAYER" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
 extra=()
 for lib in "${needed[@]}"; do

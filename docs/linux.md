@@ -14,6 +14,12 @@ Docker selects the host architecture by default. With an ARM64 Docker runner, us
 
 The build sets `-C target-feature=-crt-static`. A static-pie executable with Wayland in `NEEDED` dies in the musl loader before `main`; the production binary therefore uses the dynamic musl loader and a narrow shared-library set.
 
+On AArch64 musl the player requests a 2 MiB default thread stack through
+`PT_GNU_STACK`. Lavapipe can compile shaders on a native worker whose LLVM
+stack frame alone needs 128 KiB. That can exhaust the default musl stack
+before the first GUI frame. The Linux audit checks the installed ELF, and
+`tests/run.sh linux-gpu-next` exercises that path with a fresh cover image.
+
 ## Dependencies
 
 `scripts/build-deps-linux.sh` builds these as static libraries from pinned, checksum-verified sources into `.work/deps/linux`: Vulkan-Headers 1.4.363.0, shaderc 2026.4 (with glslang `e1b562a8`, SPIRV-Tools `ef96ed76`, SPIRV-Headers `04fd3caa`), and libplacebo 7.387.0. The vendored FFmpeg runtime (stripped Deckard FFmpeg 9.1 with dav1d and zlib statically inside its FFmpeg libraries, plus bundled libva and libdrm) is built by `scripts/build-ffmpeg-vendored.sh <arch>-unknown-linux-musl` into `.work/deps/ffmpeg-runtime/<arch>-unknown-linux-musl` and ships in the release tarball's `lib/`; see `docs/ffmpeg.md`. The dependency prefix holds no shared library; text shaping uses the system HarfBuzz and FreeType plus the shared rust-fontconfig library, which `crates/player-overlay/build.rs` links through pkg-config. `scripts/build-rust-fontconfig-linux.sh` builds that library for the Alpine image from the `laputa-systems/rust-fontconfig` tag `v5.0.2-laputa.2` (sha256 pinned in the script, resolution in `docker/linux/rust-fontconfig.Cargo.lock`, copied from Laputa's package) into `.work/deps/rust-fontconfig/<arch>-unknown-linux-musl`, with the `ffi` feature, fat LTO, `opt-level=s`, and SONAME `librust_fontconfig.so.5.0.2`. `RUST_FONTCONFIG_SOURCE` (a path inside the repository) builds an unreleased fork tree instead of the pinned tag. `RUST_FONTCONFIG_PREFIX` overrides the prefix, and a system install found by pkg-config (Laputa) works without it. `scripts/install-layout.sh` fills `lib/` with links to the FFmpeg runtime and this library.

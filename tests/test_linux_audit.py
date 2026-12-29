@@ -42,6 +42,7 @@ class LinuxAuditTest(unittest.TestCase):
             self.executable(tools / "file", "#!/bin/sh\nprintf 'ELF 64-bit x86-64 stripped\\n'\n")
             self.executable(tools / "readelf", '''#!/bin/sh
 case "$1" in
+  -lW) printf '%s\\n' "  GNU_STACK 0x000000 0x0 0x0 0x000000 ${AUDIT_STACK:-0x000000} RW 0x10" ;;
   -SW) [ "${AUDIT_FIXTURE_FAIL:-}" = sections ] && exit 1; printf '%s\\n' '  [35] .got PROGBITS' ;;
   -sW) [ "${AUDIT_FIXTURE_FAIL:-}" = symbols ] && exit 1; printf '%b' "$AUDIT_FIXTURE_ELF_SYMBOLS" ;;
   *) printf '%s\\n' ' 0x (NEEDED) Shared library: [libavcodec.so.61]' ' 0x (NEEDED) Shared library: [libavutil.so.59]' ' 0x (RUNPATH) Library runpath: [$ORIGIN/../lib]' ;;
@@ -75,6 +76,11 @@ exit 0
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("FAIL audit-linux: stripped ARM aarch64 ELF", rejected.stdout)
             self.executable(tools / "file", "#!/bin/sh\nprintf 'ELF 64-bit ARM aarch64 stripped\\n'\n")
+            small = subprocess.run([str(scripts / "audit-linux.sh")], env=dict(arm, AUDIT_STACK="0x020000"),
+                                   capture_output=True, text=True)
+            self.assertNotEqual(small.returncode, 0)
+            self.assertIn("FAIL audit-linux: AArch64 musl worker stack", small.stdout)
+            arm["AUDIT_STACK"] = "0x200000"
             accepted = subprocess.run([str(scripts / "audit-linux.sh")], env=arm, capture_output=True, text=True)
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
             self.executable(tools / "file", "#!/bin/sh\nprintf 'ELF 64-bit x86-64 stripped\\n'\n")
