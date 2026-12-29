@@ -1,6 +1,6 @@
 # Install and run
 
-macOS builds `dist/Player.app`; Linux x86-64 on musl builds `dist/player` and the tarball. Sections below cover macOS unless titled Linux.
+macOS builds `dist/Player.app`; Linux x86-64 and ARM64 on musl builds `dist/player` and the tarball. Sections below cover macOS unless titled Linux.
 
 ## Release artifacts
 
@@ -8,10 +8,10 @@ A `v*` tag runs `.github/workflows/release.yml`, which builds and publishes:
 
 - `Player-aarch64-apple-darwin.tar.xz`: `Player.app` for Apple Silicon.
 - `player-x86_64-linux-musl.tar.xz`: the Linux x86-64 musl binary and its README.
+- `player-aarch64-linux-musl.tar.xz` for ARM64 Linux on musl.
+- `SHA256SUMS`: the digests for all three archives.
 
-- `SHA256SUMS`: the digests for both archives.
-
-Both archives carry the vendored FFmpeg runtime built from this repository (see [FFmpeg](ffmpeg.md#installed-layout)); the Linux tarball bundles its libraries under `lib/`.
+All three archives carry the vendored FFmpeg runtime built from this repository (see [FFmpeg](ffmpeg.md#installed-layout)); each Linux tarball bundles its libraries under `lib/`.
 
 Verify the checksum before use. On a machine with the `~/usr` dotfiles, `sh dl player` installs the latest release and verifies it: `~/Applications/Player.app` plus `~/.local/bin/player` on macOS, or `~/.local/bin/player` on Linux. Set `PLAYER_APPLICATIONS_DIR` to change the macOS location. Remove a `make install` copy with `make uninstall` before the first `dl` install.
 
@@ -25,7 +25,7 @@ The build runs in Docker, in the pinned Alpine image (`docker/linux/Dockerfile`)
 make linux
 ```
 
-`make linux` builds the static dependency prefix with `scripts/build-deps-linux.sh`, then `scripts/release-linux.sh` builds, audits, and writes `dist/player-x86_64-linux-musl.tar.xz` with a `.sha256` file. The tarball holds `player` and a `README` naming the FFmpeg runtime release and listing the musl runtime packages. `make install` builds the same, installs `player` and a copy of the runtime's libraries as `~/.local/opt/player/{bin/player,lib}`, and links `~/.local/bin/player` to it; set `PLAYER_HOME` or `BINDIR` to change them, and `make uninstall` removes both. Run a file with `player FILE`. The system needs a Vulkan driver, a Wayland compositor, access to an ALSA playback node, a fontconfig configuration with a font, and the `librust_fontconfig` library; `docs/linux.md` covers the runtime set and the headless gates.
+`make linux` builds the static dependency prefix with `scripts/build-deps-linux.sh`, then `scripts/release-linux.sh` builds, audits, and writes `dist/player-<arch>-linux-musl.tar.xz` with a `.sha256` file. The tarball holds `player` and a `README` naming the FFmpeg runtime release and listing the musl runtime packages. `make install` builds the same, installs `player` and a copy of the runtime's libraries as `~/.local/opt/player/{bin/player,lib}`, and links `~/.local/bin/player` to it; set `PLAYER_HOME` or `BINDIR` to change them, and `make uninstall` removes both. Run a file with `player FILE`. The system needs a Vulkan driver, a Wayland compositor, access to an ALSA playback node, a fontconfig configuration with a font, and the `librust_fontconfig` library; `docs/linux.md` covers the runtime set and the headless gates.
 
 ## Release app
 

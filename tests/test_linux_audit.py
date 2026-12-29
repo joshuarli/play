@@ -38,9 +38,11 @@ class LinuxAuditTest(unittest.TestCase):
             unstripped.write_text("fixture")
             tools = root / "tools"
             tools.mkdir()
+            self.executable(tools / "uname", '#!/bin/sh\necho "${AUDIT_ARCH:-x86_64}"\n')
             self.executable(tools / "file", "#!/bin/sh\nprintf 'ELF 64-bit x86-64 stripped\\n'\n")
             self.executable(tools / "readelf", '''#!/bin/sh
 case "$1" in
+  -lW) printf '%s\\n' "  GNU_STACK 0x000000 0x0 0x0 0x000000 ${AUDIT_STACK:-0x000000} RW 0x10" ;;
   -SW) [ "${AUDIT_FIXTURE_FAIL:-}" = sections ] && exit 1; printf '%s\\n' '  [35] .got PROGBITS' ;;
   -sW) [ "${AUDIT_FIXTURE_FAIL:-}" = symbols ] && exit 1; printf '%b' "$AUDIT_FIXTURE_ELF_SYMBOLS" ;;
   *) printf '%s\\n' ' 0x (NEEDED) Shared library: [libavcodec.so.61]' ' 0x (NEEDED) Shared library: [libavutil.so.59]' ' 0x (RUNPATH) Library runpath: [$ORIGIN/../lib]' ;;
@@ -66,6 +68,22 @@ exit 0
             accepted = subprocess.run([str(scripts / "audit-linux.sh")], env=environment,
                                       capture_output=True, text=True)
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            arm_manifest = root / ".work/deps/ffmpeg-runtime/aarch64-unknown-linux-musl/share/ffmpeg-build/manifest.json"
+            arm_manifest.parent.mkdir(parents=True)
+            shutil.copy(manifest, arm_manifest)
+            arm = dict(environment, AUDIT_ARCH="aarch64")
+            rejected = subprocess.run([str(scripts / "audit-linux.sh")], env=arm, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("FAIL audit-linux: stripped ARM aarch64 ELF", rejected.stdout)
+            self.executable(tools / "file", "#!/bin/sh\nprintf 'ELF 64-bit ARM aarch64 stripped\\n'\n")
+            small = subprocess.run([str(scripts / "audit-linux.sh")], env=dict(arm, AUDIT_STACK="0x020000"),
+                                   capture_output=True, text=True)
+            self.assertNotEqual(small.returncode, 0)
+            self.assertIn("FAIL audit-linux: AArch64 musl worker stack", small.stdout)
+            arm["AUDIT_STACK"] = "0x200000"
+            accepted = subprocess.run([str(scripts / "audit-linux.sh")], env=arm, capture_output=True, text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            self.executable(tools / "file", "#!/bin/sh\nprintf 'ELF 64-bit x86-64 stripped\\n'\n")
             for symbol, elf_symbol in (
                 ("00000020 t av_frame_alloc\\n", "1536: 00000020 4 FUNC LOCAL DEFAULT 14 av_frame_alloc\\n"),
                 ("00000030 T av_frame_free$got\\n", "1537: 00000030 4 FUNC GLOBAL DEFAULT 14 av_frame_free$got\\n"),

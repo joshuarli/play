@@ -25,7 +25,8 @@ DECKARD_COMMIT = pin["DECKARD_COMMIT"]
 LIBRARIES = ["libavformat", "libavcodec", "libavutil", "libswscale"]
 NETWORK_SCHEMES = ROOT / "scripts" / "network-schemes.txt"
 LOCAL_PROTOCOLS = {"file", "pipe", "fd"}
-TARGETS = {"Darwin": "aarch64-apple-darwin", "Linux": "x86_64-unknown-linux-musl"}
+LINUX_TARGET = f"{platform.machine()}-unknown-linux-musl"
+TARGETS = {"Darwin": "aarch64-apple-darwin", "Linux": LINUX_TARGET}
 
 REQUIRED = {
     "demuxers": {"mov", "matroska", "avi", "mp3", "flac", "wav", "ogg"},
@@ -33,7 +34,7 @@ REQUIRED = {
 }
 REQUIRED_BY_TARGET = {
     "aarch64-apple-darwin": {"hwaccels": {"h264_videotoolbox", "hevc_videotoolbox"}},
-    "x86_64-unknown-linux-musl": {
+    LINUX_TARGET: {
         "decoders": {"av1"},
         "hwaccels": {"h264_vaapi", "hevc_vaapi", "vp9_vaapi", "av1_vaapi"},
     },
@@ -55,8 +56,8 @@ def manifest_path(target):
 
 def check():
     target = TARGETS.get(platform.system())
-    if target is None:
-        raise SystemExit(f"ffmpeg-audit: unsupported platform {platform.system()}")
+    if target is None or (target == LINUX_TARGET and platform.machine() not in ("x86_64", "aarch64")):
+        raise SystemExit(f"ffmpeg-audit: unsupported platform {platform.system()} {platform.machine()}")
     path = manifest_path(target)
     results = []
 

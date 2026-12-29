@@ -5,7 +5,7 @@ FROM base AS graphics-headers
 WORKDIR /sdk
 RUN apk update && apk fetch glib-dev harfbuzz-dev libva-dev && apk extract ./*.apk
 
-FROM base
+FROM base AS build-tools
 ADD --checksum=sha256:720a05ea4b6dbac75d19bb8fd9540e5083a429f0023aeb2bb08f19f97a1eb8dd https://mirror.17166969.xyz/current/alpine/keys/stuff-078fd572.rsa.pub /etc/apk/keys/stuff-078fd572.rsa.pub
 COPY --from=oci.17166969.xyz/owned-tools@sha256:eec462469e1c37ed397ef3aab7a8e4fbcff940729e31b948ff7efdcc89118ba2 /opt/laputa /opt/laputa
 ENV PATH=/opt/laputa/cpython/bin:$PATH:/opt/laputa/bin
@@ -27,6 +27,9 @@ COPY --from=graphics-headers /sdk/usr/include/harfbuzz /usr/include/harfbuzz
 COPY --from=graphics-headers /sdk/usr/include/va /usr/include/va
 RUN ln -s libharfbuzz.so.0 /usr/lib/libharfbuzz.so && ln -s libva.so.2 /usr/lib/libva.so
 
+FROM build-tools AS tools-arm64
+
+FROM build-tools AS tools-amd64
 RUN archive=ffmpeg-fixtures-9.0.2-x86_64-unknown-linux-musl.tar.xz \
  && curl -fsSL --retry 3 "https://github.com/laputa-systems/ffmpeg-build/releases/download/release-ac29c7720327f7dee4ed4677ce8421673fcc3563/$archive" -o "/tmp/$archive" \
  && echo "87e2bab4b54d2454ff34b9ac501cb2a4b53a2c7744538b46b114322db2f273d9  /tmp/$archive" | sha256sum -c - \
@@ -34,6 +37,7 @@ RUN archive=ffmpeg-fixtures-9.0.2-x86_64-unknown-linux-musl.tar.xz \
  && tar -xJf "/tmp/$archive" -C /opt/ffmpeg-fixtures --strip-components=1 \
  && rm "/tmp/$archive"
 
+FROM tools-${TARGETARCH}
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/ffmpeg-fixtures/bin:/opt/cargo/bin:$PATH
 COPY --from=rust /root/.rustup /opt/rustup
 COPY --from=rust /root/.cargo/bin /opt/cargo/bin

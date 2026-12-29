@@ -3742,6 +3742,17 @@ mod tests {
     }
 
     #[test]
+    fn decodes_mpng_in_matroska() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mpng.mkv");
+        let (frames, codec) = decode_path(path, HwRequest::None, true);
+        assert_eq!(codec, "png");
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|frame| (frame.width(), frame.height()) == (16, 16)));
+        assert_eq!(frames[0].best_effort_ticks(), 0);
+        assert_eq!(frames[1].best_effort_ticks(), 500);
+    }
+
+    #[test]
     fn png_matches_libavcodec_on_cover_fixture() {
         let decode_cover = |allow_native: bool| -> VideoFrame {
             let path = fixture("audio-cover.flac");

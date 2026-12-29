@@ -11,6 +11,10 @@ fn main() {
     if target != "linux" {
         return;
     }
+    if triple == "aarch64-unknown-linux-musl" {
+        // Lavapipe's LLVM JIT can use a 128 KiB frame on an AArch64 worker.
+        println!("cargo:rustc-link-arg-bin=player=-Wl,-z,stack-size=2097152");
+    }
     let closure = "../player-output/linux-link.args";
     player_build::emit_linux_closure(
         "player-app",

@@ -23,7 +23,7 @@ if [[ -z "$prefix" || "$prefix" -ef / ]] ||
 fi
 
 case "$(uname -s)" in
-    Linux) target=x86_64-unknown-linux-musl ;;
+    Linux) target="$(uname -m)-unknown-linux-musl" ;;
     *) printf 'error: the bin/lib layout is the Linux player layout\n' >&2; exit 2 ;;
 esac
 runtime_lib="${FFMPEG_PREFIX:-$ROOT/.work/deps/ffmpeg-runtime/$target}/lib"

@@ -113,6 +113,15 @@ mod tests {
     }
 
     #[test]
+    fn mpng_requires_a_bitmap_header_and_matching_fourcc() {
+        let film = concat!(env!("CARGO_MANIFEST_DIR"), "/../player-media/tests/fixtures/mpng.mkv");
+        let unknown = read_with(film, &[(b"MPNG", b"WVC1")]).err().unwrap();
+        assert_eq!(unknown, "unsupported: cannot read track 1 (V_MS/VFW/FOURCC WVC1)");
+        let short = read_with(film, &[(b"\x28\0\0\0\x10\0\0\0", b"\x14\0\0\0\x10\0\0\0")]).err().unwrap();
+        assert_eq!(short, "unsupported: cannot read track 1 (V_MS/VFW/FOURCC MPNG)");
+    }
+
+    #[test]
     fn a_file_without_a_track_to_play_names_them_all() {
         let error = read_with(TWO_SOUNDS, &[(b"V_MPEG4/ISO/AVC", b"V_MPEG4/ISO/XYZ"), (b"A_AAC", b"A_DTS")]).err().unwrap();
         assert_eq!(error, "cannot read track 1 (V_MPEG4/ISO/XYZ), track 2 (A_AC3), track 3 (A_DTS)");

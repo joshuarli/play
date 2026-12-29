@@ -20,17 +20,22 @@ export GIT_CEILING_DIRECTORIES="$SRC"
 SHADERC_PREBUILT_TAR="$ROOT/native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz"
 SHADERC_PREBUILT_SHA=cbd1172afd26321bac14ee9389b4981308717d06fdc27f742513b92091d4d1dd
 
-INPUT_HASH=$(cat "$ROOT/scripts/build-deps-linux.sh" "$ROOT/scripts/fetch-gluon.sh" "$ROOT/scripts/patches/libplacebo-python.patch" "$SHADERC_PREBUILT_TAR" | sha256sum | awk '{print $1}')
-
-case "$(uname -sm)/$(ldd --version 2>&1)" in
-    "Linux x86_64/"*musl*) ;;
+machine=$(uname -m)
+case "$(uname -s) $machine/$(ldd --version 2>&1)" in
+    "Linux x86_64/"*musl*|"Linux aarch64/"*musl*) ;;
     *)
-        printf 'error: requires x86_64 musl Linux; run through scripts/linux-container.sh\n' >&2
+        printf 'error: requires x86_64 or aarch64 musl Linux; run through scripts/linux-container.sh\n' >&2
         exit 1
         ;;
 esac
 
-GLUON=$("$ROOT/scripts/fetch-gluon.sh" x86_64-unknown-linux-musl)
+INPUT_HASH=$({
+    printf '%s\n' "$machine"
+    cat "$ROOT/scripts/build-deps-linux.sh" "$ROOT/scripts/fetch-gluon.sh" "$ROOT/scripts/patches/libplacebo-python.patch"
+    if [ "$machine" = x86_64 ]; then cat "$SHADERC_PREBUILT_TAR"; fi
+} | sha256sum | awk '{print $1}')
+
+GLUON=$("$ROOT/scripts/fetch-gluon.sh" "$machine-unknown-linux-musl")
 MESON=${MESON:-$GLUON/meson}
 NINJA=${NINJA:-$GLUON/ninja}
 MESON_SETUP=("$MESON" setup)
@@ -114,17 +119,58 @@ if ! have vulkan-headers; then
     stamp vulkan-headers
 fi
 
+build_shaderc() {
+    SH="shaderc-$SHADERC_VERSION.tar.gz"
+    fetch "https://github.com/google/shaderc/archive/refs/tags/v$SHADERC_VERSION.tar.gz" \
+        f06ce5bcca94e5df7f34e115743597d0ad2e13c5fe9213c67dc8c76031241947 "$SRC/$SH"
+    extract "$SRC/$SH" "$SRC/shaderc-$SHADERC_VERSION"
+    for dep in glslang spirv-headers spirv-tools; do
+        case "$dep" in
+            glslang)
+                rev=$GLSLANG_REV
+                dep_sha=907174a24713c6202c146f164bf81783f1fbc79c8cb821a30f18f159eb980312 ;;
+            spirv-headers)
+                rev=$SPIRV_HEADERS_REV
+                dep_sha=392f4801409aad9c4f1b77745f179952fd6264e4c8bd0fc1bc45dfa6807bf6d0 ;;
+            spirv-tools)
+                rev=$SPIRV_TOOLS_REV
+                dep_sha=82c62146083fd558735a3171cf97cfc47903ca7d368482e87f94bd44883c0f00 ;;
+        esac
+        archive="$SRC/$dep-$rev.tar.gz"
+        fetch "https://github.com/KhronosGroup/$dep/archive/$rev.tar.gz" "$dep_sha" "$archive"
+        rm -rf "$SRC/shaderc-$SHADERC_VERSION/third_party/$dep"
+        mkdir -p "$SRC/shaderc-$SHADERC_VERSION/third_party/$dep"
+        tar -xf "$archive" -C "$SRC/shaderc-$SHADERC_VERSION/third_party/$dep" --strip-components=1
+    done
+    rm -rf "$SRC/build-shaderc"
+    run_log shaderc cmake -S "$SRC/shaderc-$SHADERC_VERSION" \
+        -B "$SRC/build-shaderc" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=MinSizeRel \
+        -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON \
+        -DSHADERC_SKIP_COPYRIGHT_CHECK=ON -DSKIP_GLSLANG_INSTALL=ON \
+        -DSKIP_SPIRV_TOOLS_INSTALL=ON -DSKIP_GOOGLETEST_INSTALL=ON \
+        -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    run_log shaderc-build cmake --build "$SRC/build-shaderc" -j"$JOBS"
+    run_log shaderc-install cmake --install "$SRC/build-shaderc"
+    rm -f "$PREFIX"/lib/libshaderc_shared.so* "$PREFIX"/lib/libSPIRV-Tools-shared.so \
+        "$PREFIX/lib/pkgconfig/shaderc.pc"
+}
+
 if ! have shaderc; then
-    [ -f "$SHADERC_PREBUILT_TAR" ] || {
-        printf 'error: missing %s\n' "$SHADERC_PREBUILT_TAR" >&2
-        exit 1
-    }
-    [ "$(sha256sum "$SHADERC_PREBUILT_TAR" | awk '{print $1}')" = "$SHADERC_PREBUILT_SHA" ] || {
-        printf 'error: checksum mismatch for %s\n' "$SHADERC_PREBUILT_TAR" >&2
-        exit 1
-    }
-    mkdir -p "$PREFIX/include" "$PREFIX/lib/pkgconfig"
-    tar -xzf "$SHADERC_PREBUILT_TAR" -C "$PREFIX"
+    if [ "$machine" = aarch64 ]; then
+        build_shaderc
+    else
+        [ -f "$SHADERC_PREBUILT_TAR" ] || {
+            printf 'error: missing %s\n' "$SHADERC_PREBUILT_TAR" >&2
+            exit 1
+        }
+        [ "$(sha256sum "$SHADERC_PREBUILT_TAR" | awk '{print $1}')" = "$SHADERC_PREBUILT_SHA" ] || {
+            printf 'error: checksum mismatch for %s\n' "$SHADERC_PREBUILT_TAR" >&2
+            exit 1
+        }
+        mkdir -p "$PREFIX/include" "$PREFIX/lib/pkgconfig"
+        tar -xzf "$SHADERC_PREBUILT_TAR" -C "$PREFIX"
+    fi
     cat >"$PREFIX/lib/pkgconfig/shaderc_combined.pc" <<PC
 prefix=$PREFIX
 exec_prefix=\${prefix}

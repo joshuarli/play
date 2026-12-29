@@ -1,5 +1,5 @@
 #!/bin/sh
-# Linker wrapper for x86_64-unknown-linux-musl cargo links. The musl
+# Linker wrapper for Linux musl cargo links. The musl
 # target resolves `-l` flags in the `-Bstatic` region against static
 # archives only, so the shared-only system Wayland client never
 # resolves there. Drop the flag and re-add the library by absolute

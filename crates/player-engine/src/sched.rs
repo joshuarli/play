@@ -226,6 +226,7 @@ pub struct Scheduler<D, A, V, AO, VO> {
     audio_backlog: std::collections::VecDeque<AudioChunk>,
     startup_audio: std::collections::VecDeque<AudioChunk>,
     prerolling_video: bool,
+    wait_for_window: bool,
     /// The time of the first video packet.
     first_video: Option<f64>,
     audio_cursor: f64,
@@ -290,6 +291,7 @@ where
             audio_backlog: std::collections::VecDeque::new(),
             startup_audio: std::collections::VecDeque::new(),
             prerolling_video: false,
+            wait_for_window: false,
             first_video: None,
             audio_cursor: 0.0,
             output_cursor: 0.0,
@@ -353,6 +355,21 @@ where
         self.prerolling_video = self.demux.has_video();
     }
 
+    pub(crate) fn wait_for_window(&mut self) {
+        self.wait_for_window = self.demux.has_video() && !self.demux.has_audio();
+    }
+
+    pub(crate) fn waiting_for_window(&self) -> bool {
+        self.wait_for_window && self.stats.delivered != 0
+    }
+
+    pub(crate) fn start_window_clock(&mut self, now: f64) {
+        if self.waiting_for_window() && !matches!(self.state(), State::Paused { .. }) {
+            self.clock.set_paused(false, now);
+        }
+        self.wait_for_window = false;
+    }
+
     pub fn state(&self) -> State {
         *self.machine.state()
     }
@@ -366,10 +383,16 @@ where
         }
     }
 
-    fn present_frame(&mut self, frame: DecodedFrame) -> Result<(), String> {
+    fn present_frame(&mut self, frame: DecodedFrame, now: f64) -> Result<(), String> {
         let pts = frame.pts;
         match self.video_out.present(frame.pts, frame.id)? {
-            PresentOutcome::Delivered => self.stats.delivered += 1,
+            PresentOutcome::Delivered => {
+                self.stats.delivered += 1;
+                if self.waiting_for_window() {
+                    self.clock.seek_rebase(pts, now);
+                    self.clock.set_paused(true, now);
+                }
+            }
             PresentOutcome::Missing => self.stats.missing += 1,
             PresentOutcome::Discarded => self.stats.discarded += 1,
         }
@@ -679,6 +702,9 @@ where
         self.stats.steps += 1;
         self.observe(now);
         self.run_commands(now);
+        if self.waiting_for_window() {
+            return;
+        }
         if std::mem::take(&mut self.cues_due)
             && matches!(self.machine.state(), State::Playing | State::Paused { .. } | State::Draining)
         {
@@ -723,7 +749,7 @@ where
                 Command::Pause(pause) => {
                     let event = if pause { Event::Pause } else { Event::Resume };
                     if self.machine.apply(event).is_ok() {
-                        self.clock.set_paused(pause, now);
+                        self.clock.set_paused(pause || self.waiting_for_window(), now);
                         self.audio_out.set_paused(pause);
                         if pause && self.in_flight_seek.is_some() {
                             if let Err(message) = self.present_paused(now) {
@@ -737,6 +763,7 @@ where
                     }
                 }
                 Command::Seek(target, precision, generation) => {
+                    self.start_window_clock(now);
                     if !self.command_seek(target, precision, generation, now) {
                         self.stats.seeks_failed += 1;
                         self.stats.seek_failed_generation = generation;
@@ -1083,7 +1110,7 @@ where
             self.drop_late(frame);
         }
         match self.pending_frames.pop_front() {
-            Some(frame) => self.present_frame(frame),
+            Some(frame) => self.present_frame(frame, now),
             None => Ok(()),
         }
     }
@@ -1110,7 +1137,7 @@ where
             self.output_cursor = sound;
         } else if let Some(frame) = self.pending_frames.pop_front() {
             let pts = frame.pts;
-            self.present_frame(frame)?;
+            self.present_frame(frame, now)?;
             self.clock.seek_rebase(pts, now);
             self.output_cursor = pts;
         }
@@ -1608,7 +1635,7 @@ where
 
     fn present_due(&mut self, now: f64) {
         let position = self.clock.position(now);
-        while let Some(frame) = self.pending_frames.pop_front() {
+        while !self.waiting_for_window() && let Some(frame) = self.pending_frames.pop_front() {
             match judge_frame(frame.pts, position) {
                 FrameVerdict::Wait => {
                     self.pending_frames.push_front(frame);
@@ -1619,7 +1646,7 @@ where
                     self.drop_late(frame)
                 }
                 FrameVerdict::Present | FrameVerdict::DropLate => {
-                    if let Err(message) = self.present_frame(frame) {
+                    if let Err(message) = self.present_frame(frame, now) {
                         self.fail(message);
                         return;
                     }
@@ -1660,7 +1687,7 @@ where
         self.present_due(now);
         self.observe(now);
         // The last picture has a length too, such as that of a slide.
-        if self.pending_frames.is_empty() && audio_drained && !is_picture_due {
+        if !self.waiting_for_window() && self.pending_frames.is_empty() && audio_drained && !is_picture_due {
             let _ = self.machine.apply(Event::Drained);
             // Sound that ends right at the target of a seek never plays.
             self.complete_seek();

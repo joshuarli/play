@@ -2605,7 +2605,7 @@ def gate_linux_rust_link(results, args):
     for name, choice in [("cargo test", []), ("cargo test of vendored crates", vendored)]:
         proc = subprocess.run(
             ["cargo", "test", "--manifest-path", str(ROOT / "Cargo.toml"),
-             "--target", "x86_64-unknown-linux-musl", *choice],
+             "--target", f"{os.uname().machine}-unknown-linux-musl", *choice],
             cwd=str(ROOT), capture_output=True, text=True, timeout=600,
             env={
                 **os.environ,

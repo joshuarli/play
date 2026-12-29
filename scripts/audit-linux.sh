@@ -4,11 +4,17 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLAYER=$(readlink -f "${PLAYER:-$ROOT/dist/player}")
 UNSTRIPPED=${UNSTRIPPED:-$ROOT/build-linux/mpv}
-TARGET=x86_64-unknown-linux-musl
+machine=$(uname -m)
+case "$machine" in
+    x86_64) elf_arch=x86-64 ;;
+    aarch64) elf_arch="ARM aarch64" ;;
+    *) printf 'error: unsupported Linux architecture %s\n' "$machine" >&2; exit 2 ;;
+esac
+TARGET="$machine-unknown-linux-musl"
 RUNTIME=${FFMPEG_PREFIX:-$ROOT/.work/deps/ffmpeg-runtime/$TARGET}
 ALLOWED_NEEDED=(
     libvulkan.so.1 libwayland-client.so.0
-    libc.musl-x86_64.so.1 libz.so.1
+    "libc.musl-$machine.so.1" libz.so.1
     librust_fontconfig.so.5.0.2 libharfbuzz.so.0 libfreetype.so.6
 )
 FFMPEG_NEEDED_PATTERN='^lib(av[a-z]*|sw[a-z]*|postproc)\.so'
@@ -48,9 +54,15 @@ run_env=()
 
 description=$(file -L "$PLAYER")
 case "$description" in
-    *"ELF 64-bit"*"x86-64"*stripped*) check "stripped x86-64 ELF" 1 ;;
-    *) check "stripped x86-64 ELF" 0 "$description" ;;
+    *"not stripped"*) check "stripped $elf_arch ELF" 0 "$description" ;;
+    *"ELF 64-bit"*"$elf_arch"*stripped*) check "stripped $elf_arch ELF" 1 ;;
+    *) check "stripped $elf_arch ELF" 0 "$description" ;;
 esac
+
+if [ "$machine" = aarch64 ]; then
+    stack=$(readelf -lW "$PLAYER" | awk '$1 == "GNU_STACK" {print $6}')
+    check "AArch64 musl worker stack is 2 MiB" "$([ "$((${stack:-0}))" -eq 2097152 ] && echo 1 || echo 0)" "$stack"
+fi
 
 mapfile -t needed < <(readelf -dW "$PLAYER" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
 extra=()

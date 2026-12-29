@@ -2,6 +2,9 @@
 set -eu
 
 TARGET=${1:?usage: build-ffmpeg-vendored.sh TARGET}
+if [ "$TARGET" = native-linux ]; then
+    TARGET="$(uname -m)-unknown-linux-musl"
+fi
 ROOT=$(cd -- "$(dirname -- "$0")/.." >/dev/null && pwd)
 SRC="$ROOT/vendor/ffmpeg"
 WORK="$ROOT/.work/tmp/ffmpeg-vendored/$TARGET"
@@ -26,7 +29,13 @@ JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
 
 case "$TARGET" in
 aarch64-apple-darwin) HOST_OS=darwin ;;
-x86_64-unknown-linux-musl) HOST_OS=linux ;;
+x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)
+    host=$(uname -sm)
+    [ "$host" = "Linux ${TARGET%%-*}" ] || {
+        printf 'error: Linux FFmpeg requires a native build for %s\n' "$TARGET" >&2
+        exit 1
+    }
+    HOST_OS=linux ;;
 *) printf 'error: unsupported target %s\n' "$TARGET" >&2; exit 1 ;;
 esac
 
@@ -252,6 +261,16 @@ license_from() {
 }
 license_from "$DAV1D_SRC" "$LICENSES/dav1d-COPYING"
 license_from "$ZLIB_SRC" "$LICENSES/zlib-LICENSE"
+if [ "$HOST_OS" = linux ]; then
+    cp "$VA_SRC/COPYING" "$LICENSES/libva-COPYING"
+    # libdrm 2.4.122 carries its notices in the source headers, without a top-level COPYING.
+    for source in xf86drm.c xf86drmHash.c xf86drmRandom.c xf86drmSL.c xf86drmMode.c \
+        xf86drm.h xf86drmHash.h xf86drmRandom.h xf86drmMode.h libdrm_macros.h util_math.h \
+        include/drm/drm.h include/drm/drm_mode.h include/drm/drm_fourcc.h; do
+        printf '%s\n' "$source"
+        awk '/Copyright/ { seen = 1 } { print } seen && /\*\// { done = 1; exit } END { if (!done) exit 1 }' "$DRM_SRC/$source"
+    done > "$LICENSES/libdrm-NOTICES"
+fi
 
 python3 - "$ROOT" "$TARGET" "$HOST_OS" "$PREFIX" "$DECODERS" "$PARSERS" "$DEMUXERS" "$PROTOCOLS" "$HWACCELS" "$CONFIGURE_ARGS" "$DECKARD_COMMIT" "$BSFS" "$ZLIB_VERSION" "$LIBDRM_VERSION" "$LIBVA_VERSION" "$INPUT_HASH" "$BUILD" "$FFMPEG_VERSION" "$PLAY_COMMIT" <<'PY'
 import hashlib, json, pathlib, re, subprocess, sys

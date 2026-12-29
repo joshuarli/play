@@ -637,7 +637,7 @@ impl Window {
     }
 
     pub fn drain_input(&mut self) -> Result<Vec<InputEvent>, String> {
-        self.pump()?;
+        self.poll()?;
         Ok(self.app.pending.drain(..).collect())
     }
 

@@ -3,7 +3,8 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIST="$ROOT/dist"
-NAME=player-x86_64-linux-musl
+machine=$(uname -m)
+NAME=player-$machine-linux-musl
 TARBALL="$DIST/$NAME.tar.xz"
 STAGE="$ROOT/.work/tmp/release-linux"
 
@@ -19,15 +20,19 @@ runtime_packages=$(printf '%s\n' "$runtime_packages" | sort)
     exit 1
 }
 
-runtime=$(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["sources"]["ffmpeg"]["version"] + "+vendored-" + m["sources"]["ffmpeg"]["commit"])' "$ROOT/.work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/manifest.json")
+runtime=$(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["sources"]["ffmpeg"]["version"] + "+vendored-" + m["sources"]["ffmpeg"]["commit"])' "$ROOT/.work/deps/ffmpeg-runtime/$machine-unknown-linux-musl/share/ffmpeg-build/manifest.json")
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/bin"
+mkdir -p "$STAGE/bin" "$STAGE/lib"
 install -m 755 "$DIST/player" "$STAGE/bin/player"
-python3 -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], symlinks=False)' "$DIST/lib" "$STAGE/lib"
-python3 -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], symlinks=False)' "$ROOT/.work/deps/ffmpeg-runtime/x86_64-unknown-linux-musl/share/ffmpeg-build/licenses" "$STAGE/licenses"
+install -m 755 "$DIST"/lib/lib*.so* "$STAGE/lib/"
+mkdir "$STAGE/licenses"
+install -m 644 "$ROOT/.work/deps/ffmpeg-runtime/$machine-unknown-linux-musl/share/ffmpeg-build/licenses/"* "$STAGE/licenses/"
+fontconfig=${RUST_FONTCONFIG_PREFIX:-$ROOT/.work/deps/rust-fontconfig/$machine-unknown-linux-musl}
+install -m 644 "$fontconfig/share/licenses/rust-fontconfig/LICENSE" "$STAGE/licenses/rust-fontconfig-LICENSE"
+(cd "$STAGE/licenses" && sha256sum -c "$ROOT/scripts/linux-notices.sha256")
 cat >"$STAGE/README" <<README
-Player for Linux x86-64 on musl
+Player for Linux $machine on musl
 
 It plays local files only, with vo=gpu-next over Vulkan and Wayland and ALSA
 audio through Linux PCM device nodes. It links the vendored FFmpeg runtime
@@ -77,6 +82,7 @@ tar -xJf "$TARBALL" -C "$VERIFY"
     printf 'error: unexpected tarball contents: %s\n' "$(ls "$VERIFY")" >&2
     exit 1
 }
+(cd "$VERIFY/licenses" && sha256sum -c "$ROOT/scripts/linux-notices.sha256")
 cmp "$VERIFY/bin/player" "$DIST/player"
 version=$("$VERIFY/bin/player" --version)
 printf '%s\n' "$version" | sed -n 1,3p

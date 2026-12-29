@@ -30,8 +30,13 @@ FFMPEG_LIBRARIES = ("libavformat", "libavcodec", "libavutil")
 RUNTIME_LINK = ROOT / "dist/lib"
 
 
-def remove_generated_linux_runtime_links():
-    linux_target = "x86_64-unknown-linux-musl"
+def remove_generated_linux_runtime_links() -> bool:
+    return any(remove_linux_links_for_target(target) for target in (
+        "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+    ))
+
+
+def remove_linux_links_for_target(linux_target: str) -> bool:
     runtime = ROOT / ".work/deps/ffmpeg-runtime" / linux_target / "lib"
     fontconfig = ROOT / ".work/deps/rust-fontconfig" / linux_target / "lib"
     if not runtime.is_dir() or not fontconfig.is_dir():

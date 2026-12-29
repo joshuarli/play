@@ -217,6 +217,8 @@ pub mod well_known {
 
     /// Motion JPEG
     pub const CODEC_ID_MJPEG: VideoCodecId = VideoCodecId(0x100);
+    /// Portable Network Graphics
+    pub const CODEC_ID_PNG: VideoCodecId = VideoCodecId(0x101);
 
     // RAD Games Tools (Epic Games Tools) codecs
 

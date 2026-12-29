@@ -10,13 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def supported_host():
-    if sys.platform != "linux" or os.uname().machine != "x86_64" or not shutil.which("ldd"):
+    if sys.platform != "linux" or os.uname().machine not in ("x86_64", "aarch64") or not shutil.which("ldd"):
         return False
     result = subprocess.run(["ldd", "--version"], capture_output=True, text=True)
     return "musl" in (result.stdout + result.stderr).lower()
 
 
-@unittest.skipUnless(supported_host(), "requires x86-64 musl Linux")
+@unittest.skipUnless(supported_host(), "requires x86-64 or aarch64 musl Linux")
 class BuildFlagsTest(unittest.TestCase):
     def test_encoded_flags_keep_required_linux_policy(self):
         scratch = ROOT / ".work/tmp"
