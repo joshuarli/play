@@ -422,6 +422,7 @@ fn video_codec_name(codec: symphonia::core::codecs::video::VideoCodecId) -> Opti
         CODEC_ID_VP8 => "vp8",
         CODEC_ID_MPEG4 => "mpeg4",
         CODEC_ID_MJPEG => "mjpeg",
+        CODEC_ID_PNG => "png",
         _ => return None,
     };
     Some(name)
@@ -520,7 +521,7 @@ fn video_extradata(params: &symphonia::core::codecs::video::VideoCodecParameters
         CODEC_ID_H264 => Some(VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG),
         CODEC_ID_HEVC => Some(VIDEO_EXTRA_DATA_ID_HEVC_DECODER_CONFIG),
         CODEC_ID_AV1 => Some(VIDEO_EXTRA_DATA_ID_AV1_DECODER_CONFIG),
-        CODEC_ID_VP9 | CODEC_ID_VP8 | CODEC_ID_MJPEG => return Vec::new(),
+        CODEC_ID_VP9 | CODEC_ID_VP8 | CODEC_ID_MJPEG | CODEC_ID_PNG => return Vec::new(),
         _ => None,
     };
     if let Some(id) = wanted

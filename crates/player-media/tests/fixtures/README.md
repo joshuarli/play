@@ -1,3 +1,11 @@
+# PNG in Matroska
+
+`mpng.mkv` contains two PNG frames in a Video for Windows track. FFmpeg writes the `MPNG` FourCC in the track's bitmap header.
+
+```sh
+ffmpeg -filter_complex 'testsrc2=size=16x16:rate=2,format=rgb24' -frames:v 2 -c:v png crates/player-media/tests/fixtures/mpng.mkv
+```
+
 # Presentation geometry fixture
 
 `geometry-rotated.mp4` is a one-second MPEG-4 test pattern with 32 frames, coded at 64×32 with sample aspect ratio 2:1. A copy remux adds a 90-degree counterclockwise display matrix. Its presentation size is 32×128.

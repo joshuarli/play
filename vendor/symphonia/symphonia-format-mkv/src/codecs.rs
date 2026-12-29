@@ -295,6 +295,17 @@ fn acm_codec_id(wave_format: &[u8]) -> Option<AudioCodecId> {
     })
 }
 
+fn vfw_codec_id(bitmap_info: &[u8]) -> Option<VideoCodecId> {
+    let size = u32::from_le_bytes(bitmap_info.get(..4)?.try_into().ok()?) as usize;
+    if !(40..=bitmap_info.len()).contains(&size) {
+        return None;
+    }
+    match &bitmap_info[16..20] {
+        b"MPNG" => Some(CODEC_ID_PNG),
+        _ => None,
+    }
+}
+
 fn get_codec_id(track: &TrackElement) -> Option<CodecId> {
     let bit_depth = track.audio.as_ref().and_then(|a| a.bit_depth);
 
@@ -352,6 +363,7 @@ fn get_codec_id(track: &TrackElement) -> Option<CodecId> {
 
         // Video Codecs
         "V_MJPEG" => CodecId::Video(CODEC_ID_MJPEG),
+        "V_MS/VFW/FOURCC" => CodecId::Video(vfw_codec_id(track.codec_private.as_deref()?)?),
         "V_MPEG4/MS/V3" => CodecId::Video(CODEC_ID_MSMPEG4V3),
         "V_MPEG1" => CodecId::Video(CODEC_ID_MPEG1),
         "V_MPEG2" => CodecId::Video(CODEC_ID_MPEG2),

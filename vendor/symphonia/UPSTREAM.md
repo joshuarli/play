@@ -6,6 +6,7 @@ The revision is confirmed against the GitHub API (`repos/joshuarli/symphonia/com
 
 Modified in this repository after vendoring, so not pristine:
 
+- `symphonia-core` and `symphonia-format-mkv` identify PNG video by the `MPNG` FourCC in a Matroska Video for Windows bitmap header.
 - `symphonia-codec-aac`: multichannel AAC-LC in speaker order (`db7d1688`), configuration 12 and program channel layouts (`2f559d21`), a test (`5cefe2df`).
 - `symphonia-codec-opus`, `symphonia-common/src/xiph/audio/opus`: surround Opus through ruopus's multistream decoder (`05192ccb`).
 - `symphonia-common/src/mpeg/audio`, `symphonia-bundle-mp3`: MPEG layout handling and a clippy fix (`2f559d21`, `0a7cf7a6`).
