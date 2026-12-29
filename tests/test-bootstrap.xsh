@@ -1,6 +1,5 @@
 ##! Exercise the pinned bootstrap without network access.
-test interrupt_staged_download { |ctx|
-  let dir = test.temp_dir(ctx, name: "download")?
+tempdir dir {
   let cache = dir / "cache"
   cache.mkdir()
   cache.chmod(0o700)
