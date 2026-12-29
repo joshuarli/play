@@ -96,21 +96,7 @@ jobs:
         run: scripts/release.sh
 
       - name: Verify app
-        run: |
-          app=dist/Player.app
-          test -x "$app/Contents/MacOS/player"
-          test "$(lipo -archs "$app/Contents/MacOS/player")" = arm64
-          "$app/Contents/MacOS/player" --version > version.txt
-          grep -Fxq 'player mpv-compatible 0.43.6' version.txt
-          codesign --verify --deep --strict "$app"
-          {
-            otool -L "$app/Contents/MacOS/player"
-            find "$app/Contents/Frameworks" -name '*.dylib' -exec otool -L {} +
-          } | tee otool.txt
-          if grep -q /opt/homebrew otool.txt; then
-            echo "Homebrew dependency in bundle" >&2
-            exit 1
-          fi
+        run: sh bootstrap/xsh-run aarch64-apple-darwin bootstrap/xsh-runtime.lock scripts/ci/verify-app.xsh -- dist/Player.app
 
       - name: Package app
         run: |
