@@ -12,6 +12,8 @@ runs `scripts/build-deps-linux.sh` and `scripts/release-linux.sh` in the contain
 
 Docker selects the host architecture by default. With an ARM64 Docker runner, use `PLAYER_LINUX_ARCH=aarch64 make linux` to produce `dist/player-aarch64-linux-musl.tar.xz`. The container runs a native build. Use a separate checkout per architecture because build and release outputs share paths. ARM64 builds compile shaderc from pinned source with CMake, while x86-64 uses the checksum-pinned static archive. Both use the same shaderc and SPIR-V revisions.
 
+The Linux release archive contains `bin/player`, the shared libraries under `lib/`, the README and license files. Packaging dereferences runtime library links, excludes SDK metadata such as `pkgconfig/` and normalizes permissions so the build directory’s umask and setgid bit do not change the archive. The release check verifies the SHA-256 sidecar, extracts the archive, compares the executable to the built player, runs `--version` and audits the extracted binary.
+
 The build sets `-C target-feature=-crt-static`. A static-pie executable with Wayland in `NEEDED` dies in the musl loader before `main`; the production binary therefore uses the dynamic musl loader and a narrow shared-library set.
 
 On AArch64 musl the player requests a 2 MiB default thread stack through

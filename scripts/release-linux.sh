@@ -23,9 +23,9 @@ runtime_packages=$(printf '%s\n' "$runtime_packages" | sort)
 runtime=$(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["sources"]["ffmpeg"]["version"] + "+vendored-" + m["sources"]["ffmpeg"]["commit"])' "$ROOT/.work/deps/ffmpeg-runtime/$machine-unknown-linux-musl/share/ffmpeg-build/manifest.json")
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/bin"
+mkdir -p "$STAGE/bin" "$STAGE/lib"
 install -m 755 "$DIST/player" "$STAGE/bin/player"
-python3 -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], symlinks=False)' "$DIST/lib" "$STAGE/lib"
+install -m 755 "$DIST"/lib/lib*.so* "$STAGE/lib/"
 python3 -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], symlinks=False)' "$ROOT/.work/deps/ffmpeg-runtime/$machine-unknown-linux-musl/share/ffmpeg-build/licenses" "$STAGE/licenses"
 cat >"$STAGE/README" <<README
 Player for Linux $machine on musl

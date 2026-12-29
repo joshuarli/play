@@ -25,6 +25,12 @@ class ReleaseArchiveTest(unittest.TestCase):
             scripts.mkdir()
             dist = root / "dist"
             (dist / "lib").mkdir(parents=True)
+            sdk = root / "pkgconfig"
+            sdk.mkdir()
+            (sdk / "libavcodec.pc").write_text("prefix=/work/.work/deps/ffmpeg-runtime")
+            (dist / "lib/pkgconfig").symlink_to(sdk)
+            (root / "libavcodec.so.63").write_bytes(b"decoder")
+            (dist / "lib/libavcodec.so.63").symlink_to(root / "libavcodec.so.63")
             manifest = root / f".work/deps/ffmpeg-runtime/{machine}-unknown-linux-musl/share/ffmpeg-build/manifest.json"
             manifest.parent.mkdir(parents=True)
             manifest.write_text(
@@ -60,7 +66,10 @@ class ReleaseArchiveTest(unittest.TestCase):
                 text=True,
             )
             self.assertIn("tar.xz: OK", result.stdout)
-            self.assertTrue((dist / f"player-{machine}-linux-musl.tar.xz").is_file())
+            with tarfile.open(dist / f"player-{machine}-linux-musl.tar.xz", "r:xz") as archive:
+                self.assertEqual([name for name in archive.getnames() if name.startswith("lib/")],
+                                 ["lib/libavcodec.so.63"])
+                self.assertTrue(archive.getmember("lib/libavcodec.so.63").isfile())
             self.assertEqual(result.returncode, 42, (result.stdout, result.stderr))
 
     def test_archive_is_sorted_and_reproducible(self):
@@ -98,6 +107,11 @@ class ReleaseArchiveTest(unittest.TestCase):
             subprocess.run(command, check=True)
             first = archive.read_bytes()
             os.utime(stage, None)
+            if sys.platform.startswith("linux"):
+                (stage / "bin").chmod(0o2700)
+                (stage / "lib").chmod(0o2775)
+                (stage / "README").chmod(0o600)
+                (stage / executable).chmod(0o700)
             subprocess.run(command, check=True)
             self.assertEqual(first, archive.read_bytes())
             with tarfile.open(archive, "r:xz") as tar:
@@ -107,6 +121,10 @@ class ReleaseArchiveTest(unittest.TestCase):
                 self.assertEqual(names, sorted(names))
                 self.assertTrue(all((m.uid, m.gid, m.mtime) == (0, 0, 0) for m in members))
                 self.assertEqual(tar.getmember(executable).mode, 0o755)
+                if sys.platform.startswith("linux"):
+                    self.assertEqual(tar.getmember("lib").mode, 0o755)
+                    self.assertEqual(tar.getmember("bin").mode, 0o755)
+                    self.assertEqual(tar.getmember("README").mode, 0o644)
                 if link:
                     self.assertTrue(tar.getmember(link).issym())
                     self.assertEqual(tar.getmember(link).linkname, "player")
