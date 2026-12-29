@@ -57,7 +57,7 @@ cp "$LOCK" "$tree/Cargo.lock"
 printf '\n[workspace]\n' >>"$tree/Cargo.toml"
 
 export CARGO_TARGET_DIR="$SRC/target"
-export RUSTFLAGS="-C target-feature=-crt-static -C link-arg=-static-libgcc -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-soname,$SONAME"
+export RUSTFLAGS="-C target-feature=-crt-static -C link-arg=-static-libgcc -C link-arg=-lgcc -C link-arg=-Wl,-z,defs -C link-arg=-Wl,--as-needed -C link-arg=-Wl,-soname,$SONAME"
 unset CARGO_ENCODED_RUSTFLAGS
 (
     cd "$tree"
