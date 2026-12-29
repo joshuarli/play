@@ -71,6 +71,7 @@ unset CARGO_ENCODED_RUSTFLAGS
 
 install -m 755 "$CARGO_TARGET_DIR/$TARGET/release/librust_fontconfig.so" "$PREFIX/lib/$SONAME"
 ln -sfn "$SONAME" "$PREFIX/lib/librust_fontconfig.so"
+install -Dm644 "$tree/LICENSE" "$PREFIX/share/licenses/rust-fontconfig/LICENSE"
 install -m 644 "$tree/ffi/rust_fontconfig.h" "$PREFIX/include/rust-fontconfig/rust_fontconfig.h"
 cat >"$PREFIX/lib/pkgconfig/rust-fontconfig.pc" <<PC
 prefix=$PREFIX

@@ -14,6 +14,8 @@ Docker selects the host architecture by default. With an ARM64 Docker runner, us
 
 The Linux release archive contains `bin/player`, the shared libraries under `lib/`, the README and license files. Packaging dereferences runtime library links, excludes SDK metadata such as `pkgconfig/` and normalizes permissions so the build directory’s umask and setgid bit do not change the archive. The release check verifies the SHA-256 sidecar, extracts the archive, compares the executable to the built player, runs `--version` and audits the extracted binary.
 
+`scripts/release-linux.sh` checks the files under `licenses/` against `scripts/linux-notices.sha256` before packaging and again after extraction. FFmpeg, dav1d, zlib, libva and rust-fontconfig supply license files in their pinned source trees. libdrm 2.4.122 distributes its notices in individual files. `scripts/build-ffmpeg-vendored.sh` collects the leading comments from the core library sources and headers in a fixed order. When updating a dependency, review the upstream notices and the source list before updating any changed digests.
+
 The build sets `-C target-feature=-crt-static`. A static-pie executable with Wayland in `NEEDED` dies in the musl loader before `main`; the production binary therefore uses the dynamic musl loader and a narrow shared-library set.
 
 On AArch64 musl the player requests a 2 MiB default thread stack through

@@ -26,7 +26,11 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/lib"
 install -m 755 "$DIST/player" "$STAGE/bin/player"
 install -m 755 "$DIST"/lib/lib*.so* "$STAGE/lib/"
-python3 -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], symlinks=False)' "$ROOT/.work/deps/ffmpeg-runtime/$machine-unknown-linux-musl/share/ffmpeg-build/licenses" "$STAGE/licenses"
+mkdir "$STAGE/licenses"
+install -m 644 "$ROOT/.work/deps/ffmpeg-runtime/$machine-unknown-linux-musl/share/ffmpeg-build/licenses/"* "$STAGE/licenses/"
+fontconfig=${RUST_FONTCONFIG_PREFIX:-$ROOT/.work/deps/rust-fontconfig/$machine-unknown-linux-musl}
+install -m 644 "$fontconfig/share/licenses/rust-fontconfig/LICENSE" "$STAGE/licenses/rust-fontconfig-LICENSE"
+(cd "$STAGE/licenses" && sha256sum -c "$ROOT/scripts/linux-notices.sha256")
 cat >"$STAGE/README" <<README
 Player for Linux $machine on musl
 
@@ -78,6 +82,7 @@ tar -xJf "$TARBALL" -C "$VERIFY"
     printf 'error: unexpected tarball contents: %s\n' "$(ls "$VERIFY")" >&2
     exit 1
 }
+(cd "$VERIFY/licenses" && sha256sum -c "$ROOT/scripts/linux-notices.sha256")
 cmp "$VERIFY/bin/player" "$DIST/player"
 version=$("$VERIFY/bin/player" --version)
 printf '%s\n' "$version" | sed -n 1,3p
