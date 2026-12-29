@@ -34,35 +34,31 @@ jobs:
       actions: read
       contents: write
     steps:
-      - name: Download artifacts
+      - name: Download Player-aarch64-apple-darwin
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" --dir dist
-
-      - name: Assemble assets
-        run: |
-          mkdir -p release
-          find dist -type f -name '*.tar.xz' -exec cp {} release/ \;
-          test "$(find release -maxdepth 1 -type f | wc -l)" -eq 2
-          (cd release && sha256sum Player-aarch64-apple-darwin.tar.xz player-x86_64-linux-musl.tar.xz > SHA256SUMS)
-          cat release/SHA256SUMS
-
-      - name: Publish
+        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n Player-aarch64-apple-darwin -D release
+      - name: Download player-aarch64-linux-musl
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          cat > release-notes.md <<EOF
-          Player ${GITHUB_REF_NAME}
+        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n player-aarch64-linux-musl -D release
+      - name: Download player-x86_64-linux-musl
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n player-x86_64-linux-musl -D release
 
-          macOS: Player-aarch64-apple-darwin.tar.xz contains Player.app for Apple Silicon. It is ad-hoc signed, not notarized; open it from Finder with the context menu on first launch, or clear the quarantine attribute.
-
-          Linux: player-x86_64-linux-musl.tar.xz contains the x86-64 musl binary and a README with the runtime packages.
-
-          Both archives are listed in SHA256SUMS, which must be verified before use.
-          EOF
-          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" release/* --clobber
-          else
-              gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" release/* \
-                  --title "$GITHUB_REF_NAME" --notes-file release-notes.md
-          fi
+      - name: Verify Linux build checksums
+        working-directory: release
+        run: sha256sum -c player-aarch64-linux-musl.tar.xz.sha256 player-x86_64-linux-musl.tar.xz.sha256
+      - name: Checksum the three release archives
+        working-directory: release
+        run: sha256sum Player-aarch64-apple-darwin.tar.xz player-aarch64-linux-musl.tar.xz player-x86_64-linux-musl.tar.xz > SHA256SUMS
+      - name: Publish a new release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            Player.app for Apple Silicon is ad-hoc signed and unnotarized. Use the Finder context menu on first launch.
+            Linux musl archives for ARM64 and x86-64 include the player, FFmpeg libraries and runtime instructions.
+            Verify your archive with SHA256SUMS before use.
+        run: gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "$NOTES" SHA256SUMS Player-aarch64-apple-darwin.tar.xz player-aarch64-linux-musl.tar.xz player-x86_64-linux-musl.tar.xz

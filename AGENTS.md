@@ -1,6 +1,6 @@
 # Repository guide
 
-Player is a local-only media player built on a Rust playback engine, the vendored stripped FFmpeg 9.1 runtime, libplacebo, and an mpv-compatible application surface. The macOS release artifact is `dist/Player.app`; the Linux x86-64 musl artifact is `dist/player-x86_64-linux-musl.tar.xz`. The Cargo workspace manifest is at the repository root and the crates are under `crates/`.
+Player is a local-only media player built on a Rust playback engine, the vendored stripped FFmpeg 9.1 runtime, libplacebo, and an mpv-compatible application surface. The macOS release artifact is `dist/Player.app`; Linux musl produces `dist/player-<arch>-linux-musl.tar.xz` for x86_64 and aarch64. The Cargo workspace manifest is at the repository root and the crates are under `crates/`.
 
 The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; the active campaign is Rust-native media pipeline. Open tickets are in [TODO.md](TODO.md).
 
@@ -26,7 +26,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
   - `scripts/linux-container.sh python3 -m unittest discover -s tests -p test_build_flags.py` needs x86-64 musl; its live compiler check also needs kache.
   - `python3 -m unittest discover -s tests -p test_native_rpaths.py` needs macOS and kache.
 - The `fixtures` gate compares stream structure against `tests/fixtures/manifest.json` on every platform; byte hashes vary with the host's encoder libraries.
-- CI: `ci.yml` (Linux musl container) runs on pull requests and on main: a build job, then the `gpu`, `rust` and `rest` shards of the Linux suite (`tests/run.sh shard NAME`; `LINUX_SHARDS` in `tests/harness.py`), then the `Linux x86-64 musl` job that requires them all; `lint.yml` runs `make lint`; `macos.yml` builds and verifies the app and runs one gate, `damage`.
+- CI: `ci.yml` (Linux musl container) runs on pull requests and on main: native x86-64 and ARM64 builds with packaged runtime audits, then the `gpu`, `rust` and `rest` shards of the x86-64 Linux suite (`tests/run.sh shard NAME`; `LINUX_SHARDS` in `tests/harness.py`), then the `Linux x86-64 musl` job that requires them all; `lint.yml` runs `make lint`; `macos.yml` builds and verifies the app and runs one gate, `damage`.
 - CI path filter: every workflow starts with a `changes` job that maps the changed paths to job groups from the one table `scripts/ci/changed-paths.txt` (`scripts/ci/changes.sh`). A change that touches only prose runs no build, test or lint job, and the always-running `Linux x86-64 musl`, `macOS arm64` and `lint` jobs still report. Workflows, scripts, the table, manifests, the lockfile, toolchain pin, Makefile, `docker/`, `native/`, `vendor/`, `crates/`, `tests/` and the documents `tests/harness.py` requires run everything, as does a path no rule names. A push is filtered only when its first parent is the event's `before` commit and that commit's push run of the same workflow passed; a tag push (a release) always runs everything. `scripts/ci/test-changes.sh` tests the filter and runs in `lint.yml`; a new job needs `needs: changes` and the `code` gate, and goes into the workflow's result job.
 - Guards by boundary (gates are `tests/run.sh GATE`; unit tests ship in each crate):
   - CLI flags, help text, exit codes: gates `cli`, `cli-help`; `crates/player-app/src/options.rs` tests. Control characters in printed names and tags: `cli`; `terminal.rs` tests.
@@ -48,7 +48,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
 - The player does not auto-load user config. There is no scripting: no interpreter, script host, or script API. The on-screen controller is native Rust in `crates/player-app/src/osc.rs`.
 - Rust owns the playback pipeline (demux, decode, scheduling, audio, video rendering, subtitles, OSD), startup configuration, playlist, command validation, playback state, local file I/O, the application surface, and the OSC. The only C in-tree code is the macOS window bridge; everything else is a pinned native dependency.
 - Native-boundary `unsafe` lives in `player-media`, `player-output`, `player-display`, `player-overlay`, `player-engine`, and `player-audio`. Each block states its safety argument.
-- CI builds both release artifacts on GitHub. A `v*` tag runs `.github/workflows/release.yml`, which publishes the macOS app zip and the Linux tarball with `SHA256SUMS`. Gates are local commands. Do not notarize.
+- CI builds three release archives on GitHub. A `v*` tag runs `.github/workflows/release.yml`, which publishes the macOS and both Linux tarballs with `SHA256SUMS`. Gates are local commands. Do not notarize.
 - `TODO.md` holds open work. Delete a ticket when it is done; git history is the record.
 
 ## Documents

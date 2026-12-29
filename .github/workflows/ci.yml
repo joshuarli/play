@@ -52,11 +52,20 @@ jobs:
         run: scripts/ci/changes.sh ci scripts/ci/changed-paths.txt >>"$GITHUB_OUTPUT"
 
   build:
-    name: Build Linux x86-64 musl
+    name: Build Linux ${{ matrix.label }} musl
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, label: x86-64, runner: ubuntu-26.04}
+          - {arch: aarch64, label: ARM64, runner: ubuntu-26.04-arm}
+    env:
+      PLAYER_LINUX_ARCH: ${{ matrix.arch }}
+      ARTIFACT: player-${{ matrix.arch }}-linux-musl.tar.xz
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -78,16 +87,16 @@ jobs:
             .work/tmp/ffmpeg-vendored
             .work/tools/gluon
             .work/home/cargo
-          key: player-linux-deps-v3-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/**', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: player-linux-deps-v4-${{ matrix.arch }}-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/**', 'native/prebuilt/shaderc-combined-*-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            player-linux-deps-v3-
+            player-linux-deps-v4-${{ matrix.arch }}-
 
       - name: Restore the build image
         id: image
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/player-linux-image.tar
-          key: player-linux-image-v1-${{ hashFiles('docker/linux/Dockerfile', 'rust-toolchain.toml') }}
+          key: player-linux-image-v2-${{ matrix.arch }}-${{ hashFiles('docker/linux/Dockerfile', 'rust-toolchain.toml') }}
 
       - name: Load or build the build image
         run: |
@@ -126,7 +135,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: player-x86_64-linux-musl
+          name: player-${{ matrix.arch }}-linux-musl
           path: |
             dist/${{ env.ARTIFACT }}
             dist/${{ env.ARTIFACT }}.sha256
@@ -134,6 +143,7 @@ jobs:
 
       # The test shards run this binary; it is the unstripped one that scripts/release-linux.sh packages.
       - uses: actions/upload-artifact@v7.0.2
+        if: matrix.arch == 'x86_64'
         with:
           name: player-linux-binary
           path: build-linux/bin/mpv
@@ -172,14 +182,14 @@ jobs:
             .work/tmp/ffmpeg-vendored
             .work/tools/gluon
             .work/home/cargo
-          key: player-linux-deps-v3-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/**', 'native/prebuilt/shaderc-combined-x86_64-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
+          key: player-linux-deps-v4-x86_64-${{ hashFiles('scripts/build-deps-linux.sh', 'scripts/fetch-gluon.sh', 'scripts/patches/**', 'native/prebuilt/shaderc-combined-*-linux-musl-2026.4.tar.gz', 'scripts/build-ffmpeg-vendored.sh', 'vendor/ffmpeg/**', 'scripts/build-rust-fontconfig-linux.sh', 'docker/linux/rust-fontconfig.Cargo.lock', 'docker/linux/Dockerfile', 'Cargo.lock', 'rust-toolchain.toml') }}
           fail-on-cache-miss: true
 
       - name: Restore the build image
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/player-linux-image.tar
-          key: player-linux-image-v1-${{ hashFiles('docker/linux/Dockerfile', 'rust-toolchain.toml') }}
+          key: player-linux-image-v2-x86_64-${{ hashFiles('docker/linux/Dockerfile', 'rust-toolchain.toml') }}
 
       - name: Load the build image
         run: |
