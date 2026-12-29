@@ -38,14 +38,15 @@ uninstall:
 	rm -rf "$(INSTALLED_HOME)"
 endif
 
-lint:
 ifeq ($(shell uname -s),Darwin)
-	cargo check --workspace --all-targets
+LINT_HOST := aarch64-apple-darwin
 else
-	scripts/linux-container.sh scripts/build-ffmpeg-vendored.sh native-linux
-	scripts/linux-container.sh scripts/build-rust-fontconfig-linux.sh
-	scripts/linux-container.sh cargo check --workspace --all-targets
+LINT_HOST := $(shell uname -m)-unknown-linux-musl
+LINT_MODE := --container
 endif
+
+lint:
+	sh bootstrap/xsh-run "$(LINT_HOST)" bootstrap/xsh-runtime.lock scripts/ci/lint.xsh -- $(LINT_MODE)
 
 test:
 ifeq ($(shell uname -s),Darwin)
