@@ -829,6 +829,64 @@ mod tests {
     }
 
     #[test]
+    fn silent_window_waits_for_its_first_presentation() {
+        let mut h = Harness::with_video_delay(FakeDemux::build(1.0, 10.0, 0.0, 0, false, false), 0);
+        h.sim.enable_video_preroll();
+        h.sim.wait_for_window();
+        h.sim.open();
+        h.step_checked(0.0);
+        assert_eq!(h.stats().delivered, 1);
+        h.now = 5.0;
+        h.step_checked(0.0);
+        assert_eq!(h.sim.clock_position(h.now), 0.0);
+        assert_eq!((h.stats().delivered, h.stats().dropped_late), (1, 0));
+        h.sim.start_window_clock(h.now);
+        for _ in 0..110 {
+            h.step_checked(DT);
+        }
+        assert_eq!(h.sim.state(), State::Ended);
+        assert_eq!((h.stats().delivered, h.stats().dropped_late), (10, 0));
+    }
+
+    #[test]
+    fn presentation_does_not_resume_a_paused_window() {
+        let mut h = Harness::new(FakeDemux::build(1.0, 10.0, 0.0, 0, false, false), false);
+        h.sim.enable_video_preroll();
+        h.sim.wait_for_window();
+        h.run(2, DT, &[(1, Command::Pause(true))]);
+        assert!(h.sim.waiting_for_window());
+        h.sim.start_window_clock(h.now);
+        h.step_checked(1.0);
+        assert_eq!(h.sim.clock_position(h.now), 0.0);
+        h.sim.send(Command::Pause(false));
+        h.step_checked(0.2);
+        assert!((h.sim.clock_position(h.now) - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_seek_replaces_the_pending_window_start() {
+        let mut h = Harness::new(FakeDemux::build(2.0, 10.0, 0.0, 0, false, false), false);
+        h.sim.enable_video_preroll();
+        h.sim.wait_for_window();
+        h.run(2, DT, &[(1, Command::Seek(1.0, SeekPrecision::Exact, 1))]);
+        assert!(!h.sim.waiting_for_window());
+        let position = h.sim.clock_position(h.now);
+        assert!(position >= 1.0);
+        h.sim.start_window_clock(h.now);
+        assert_eq!(h.sim.clock_position(h.now), position);
+    }
+
+    #[test]
+    fn a_window_with_sound_does_not_wait_for_presentation() {
+        let mut h = Harness::new(FakeDemux::av(1.0, 10.0, 0.04), false);
+        h.sim.enable_video_preroll();
+        h.sim.wait_for_window();
+        h.run(200, DT, &[]);
+        assert_eq!(h.sim.state(), State::Ended);
+        assert_eq!((h.stats().delivered, h.stats().dropped_late), (10, 0));
+    }
+
+    #[test]
     fn video_only_runs_on_system_clock() {
         let mut h = Harness::new(FakeDemux::build(1.0, 25.0, 0.0, 0, false, false), false);
         h.run(400, DT, &[]);

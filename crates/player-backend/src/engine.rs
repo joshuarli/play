@@ -186,6 +186,10 @@ impl EngineBackend {
         renderer.render(&scene, width, height)
     }
 
+    pub fn first_frame_presented(&self) {
+        self.engine.first_frame_presented();
+    }
+
     pub fn latest_frame(&self) -> Option<PresentedFrame> {
         self.engine.drain_frames().pop()
     }

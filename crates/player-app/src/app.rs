@@ -486,6 +486,8 @@ impl App {
             SchedulerEngine::load_audio_only(&entry.path, sink, start)
         } else if self.options.null_video {
             SchedulerEngine::load_null_video(&entry.path, sink, start)
+        } else if self.window.is_some() {
+            SchedulerEngine::load_for_window(&entry.path, sink, start)
         } else {
             SchedulerEngine::load(&entry.path, sink, start)
         };
@@ -1058,6 +1060,9 @@ impl App {
                 }
                 self.is_black = wants_black;
                 if new_frames && !wants_black {
+                    if self.shown == 0 && let Some(backend) = &self.backend {
+                        backend.first_frame_presented();
+                    }
                     self.shown += 1;
                 }
                 self.presented_serial = self.frame_serial;

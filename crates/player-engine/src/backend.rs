@@ -695,6 +695,7 @@ impl Default for EngineStatus {
 }
 
 enum WorkerCommand {
+    FirstFramePresented,
     SetPaused(bool),
     Seek(f64, SeekPrecision, u64),
     SeekBy(f64, SeekPrecision, u64),
@@ -758,26 +759,30 @@ impl Default for StartState {
 
 impl SchedulerEngine {
     pub fn load(path: impl AsRef<Path>, kind: SinkKind, start: StartState) -> Result<Self, String> {
-        Self::start(path.as_ref(), kind, start, true, true)
+        Self::start(path.as_ref(), kind, start, VideoMode::Frames)
+    }
+
+    /// For a window that calls `first_frame_presented` after submitting the first picture.
+    pub fn load_for_window(path: impl AsRef<Path>, kind: SinkKind, start: StartState) -> Result<Self, String> {
+        Self::start(path.as_ref(), kind, start, VideoMode::Window)
     }
 
     pub fn load_null_video(path: impl AsRef<Path>, kind: SinkKind, start: StartState) -> Result<Self, String> {
-        Self::start(path.as_ref(), kind, start, true, false)
+        Self::start(path.as_ref(), kind, start, VideoMode::Discard)
     }
 
     pub fn load_audio_only(path: impl AsRef<Path>, kind: SinkKind, start: StartState) -> Result<Self, String> {
-        Self::start(path.as_ref(), kind, start, false, false)
+        Self::start(path.as_ref(), kind, start, VideoMode::AudioOnly)
     }
 
     fn start(
         path: &Path,
         kind: SinkKind,
         start: StartState,
-        include_video: bool,
-        render_video: bool,
+        video_mode: VideoMode,
     ) -> Result<Self, String> {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-        let (mut engine, setup, links) = Self::prepare(path, kind, start, include_video, render_video);
+        let (mut engine, setup, links) = Self::prepare(path, kind, start, video_mode);
         let announce = Announce::Ready(ready_tx);
         let worker = thread::Builder::new()
             .name("player-scheduler".to_string())
@@ -805,8 +810,7 @@ impl SchedulerEngine {
         path: &Path,
         kind: SinkKind,
         start: StartState,
-        include_video: bool,
-        render_video: bool,
+        video_mode: VideoMode,
     ) -> (Self, WorkerSetup, WorkerLinks) {
         let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>();
         // Bounded: present blocks when the consumer falls behind instead of
@@ -822,7 +826,7 @@ impl SchedulerEngine {
             paused: start.paused,
             ..EngineStatus::default()
         }));
-        let setup = WorkerSetup { path: path.to_owned(), kind, start, include_video, render_video };
+        let setup = WorkerSetup { path: path.to_owned(), kind, start, video_mode };
         let links = WorkerLinks { commands: command_rx, state: state.clone(), frames_tx };
         let engine = SchedulerEngine {
             commands: command_tx,
@@ -842,7 +846,7 @@ impl SchedulerEngine {
         if self.asked_to_follow.as_ref().is_some_and(|(asked, with)| asked == path && *with == start) {
             return;
         }
-        let (engine, setup, links) = Self::prepare(path, kind, start.clone(), true, false);
+        let (engine, setup, links) = Self::prepare(path, kind, start.clone(), VideoMode::Discard);
         let announce = Announce::Followed(Box::new(Followed {
             before: self.state.clone(),
             successor: self.successor.clone(),
@@ -868,6 +872,11 @@ impl SchedulerEngine {
 
     fn send(&self, command: WorkerCommand) {
         let _ = self.commands.send(command);
+    }
+
+    /// Starts a silent window's clock once the first picture has reached the swapchain.
+    pub fn first_frame_presented(&self) {
+        self.send(WorkerCommand::FirstFramePresented);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -983,12 +992,19 @@ type BuiltWorker = (
     Option<SoundForm>,
 );
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VideoMode {
+    AudioOnly,
+    Discard,
+    Frames,
+    Window,
+}
+
 struct WorkerSetup {
     path: PathBuf,
     kind: SinkKind,
     start: StartState,
-    include_video: bool,
-    render_video: bool,
+    video_mode: VideoMode,
 }
 
 struct WorkerLinks {
@@ -1056,7 +1072,7 @@ fn sound_form(demux: &EngineDemux, selected: usize) -> Result<(StreamInfo, Sound
 
 /// Opens a file that can go on without a gap: one with only sound, and of the same form.
 fn open_follower(setup: &WorkerSetup, form: SoundForm, sink: &dyn AudioSink) -> Option<(EngineDemux, EngineAudio)> {
-    let demux = EngineDemux::open_with(&setup.path, setup.include_video, &setup.start.audio_files).ok()?;
+    let demux = EngineDemux::open_with(&setup.path, setup.video_mode != VideoMode::AudioOnly, &setup.start.audio_files).ok()?;
     let selected = demux.selected_audio_stream().filter(|_| demux.selected_video().is_none())?;
     let (info, next_form) = sound_form(&demux, selected).ok()?;
     if next_form != form {
@@ -1084,7 +1100,7 @@ fn work(file: WorkerFile) {
 
 /// Plays one file. Gives the next one if that goes on where this one ends.
 fn run_worker((setup, links, announce): WorkerFile, before: Option<Follow>) -> Option<(WorkerFile, Option<Follow>)> {
-    let WorkerSetup { path, kind, start, include_video, render_video } = setup;
+    let WorkerSetup { path, kind, start, video_mode } = setup;
     let WorkerLinks { commands, state, frames_tx } = links;
     let mut guard = PanicGuard {
         state: state.clone(),
@@ -1094,7 +1110,7 @@ fn run_worker((setup, links, announce): WorkerFile, before: Option<Follow>) -> O
         let (demux, audio, sink, form) = match before {
             Some(Follow { demux, audio, sink, form }) => (demux, audio, sink, Some(form)),
             None => {
-                let demux = EngineDemux::open_with(&path, include_video, &start.audio_files)?;
+                let demux = EngineDemux::open_with(&path, video_mode != VideoMode::AudioOnly, &start.audio_files)?;
                 if let Some(selected) = demux.selected_audio_stream() {
                     let (info, form) = sound_form(&demux, selected).map_err(|error| format!("{}: {error}", path.display()))?;
                     let (layout, rate) = form;
@@ -1123,7 +1139,7 @@ fn run_worker((setup, links, announce): WorkerFile, before: Option<Follow>) -> O
                     eprintln!("player: hardware decoding unavailable, using software: {reason}");
                 }
                 let shared = decoder.shared();
-                if render_video {
+                if matches!(video_mode, VideoMode::Frames | VideoMode::Window) {
                     (
                         decoder,
                         EngineVideoOutput::open(shared, frames_tx),
@@ -1160,6 +1176,9 @@ fn run_worker((setup, links, announce): WorkerFile, before: Option<Follow>) -> O
             .unwrap_or((0, 0));
         let mut scheduler = EngineScheduler::new(demux, audio, video, output, video_out);
         scheduler.enable_video_preroll();
+        if video_mode == VideoMode::Window && !start.paused {
+            scheduler.wait_for_window();
+        }
         let mut subs = Vec::new();
         for stream in scheduler.demux().sub_streams().to_vec() {
             let Some(info) = scheduler.demux().sub_info(stream) else {
@@ -1288,11 +1307,12 @@ fn run_worker((setup, links, announce): WorkerFile, before: Option<Follow>) -> O
             worker.scheduler.audio_output_mut().is_followed = false;
         }
         let now = start.elapsed().as_secs_f64();
-        if now - published_at >= STATUS_PUBLISH_INTERVAL || parked(worker.scheduler.state()) {
+        let waiting = parked(worker.scheduler.state()) || worker.scheduler.waiting_for_window();
+        if now - published_at >= STATUS_PUBLISH_INTERVAL || waiting {
             worker.publish(&state, now);
             published_at = now;
         }
-        if parked(worker.scheduler.state()) {
+        if waiting {
             received = commands.recv().ok();
             stopped = received.is_none();
             continue;
@@ -1395,6 +1415,7 @@ struct Worker {
 impl Worker {
     fn apply(&mut self, state: &Arc<Mutex<EngineStatus>>, now: f64, command: WorkerCommand) {
         match command {
+            WorkerCommand::FirstFramePresented => self.scheduler.start_window_clock(now),
             WorkerCommand::SetPaused(paused) => self.scheduler.send(Command::Pause(paused)),
             WorkerCommand::Seek(seconds, precision, generation) => {
                 self.scheduler.send(Command::Seek(seconds, precision, generation))
@@ -1971,7 +1992,7 @@ mod tests {
     fn the_next_song_follows_without_a_gap() {
         let music: Vec<i16> = (0..24_000).map(|at| (at * 7 % 30_000 + 1) as i16).collect();
         let (first, second) = (write_wav("first", 48_000, &music[..14_321]), write_wav("second", 48_000, &music[14_321..]));
-        let (mut engine, setup, links) = SchedulerEngine::prepare(&first, SinkKind::Null, StartState::default(), true, false);
+        let (mut engine, setup, links) = SchedulerEngine::prepare(&first, SinkKind::Null, StartState::default(), VideoMode::Discard);
         let (ready, _is_ready) = mpsc::channel();
         engine.follow_with(&second, SinkKind::Null, StartState::default());
         let ending = thread::spawn(move || {
@@ -2007,7 +2028,7 @@ mod tests {
     /// The sound of a film that is played from the start, and from `seek` on once it runs.
     fn heard(film: &Path, seek: Option<f64>) -> Vec<f32> {
         let (ready, _is_ready) = mpsc::channel();
-        let (engine, setup, links) = SchedulerEngine::prepare(film, SinkKind::Null, StartState::default(), true, false);
+        let (engine, setup, links) = SchedulerEngine::prepare(film, SinkKind::Null, StartState::default(), VideoMode::Discard);
         let demux = EngineDemux::open(film).unwrap();
         let (info, form) = sound_form(&demux, demux.selected_audio_stream().unwrap()).unwrap();
         let audio = EngineAudio::open(&info, 48_000, form.0).unwrap();
@@ -2096,7 +2117,7 @@ mod tests {
     /// Plays a file that another one is to follow. When that is about to happen, `act` is done. Gives the file that did
     /// follow, and what it was like at first and at its end.
     fn interrupted(files: &[PathBuf; 3], at: HandOver, act: fn(&mut Person, &PathBuf)) -> Option<(PathBuf, EngineStatus, EngineStatus)> {
-        let (mut engine, setup, links) = SchedulerEngine::prepare(&files[0], SinkKind::Null, StartState::default(), false, false);
+        let (mut engine, setup, links) = SchedulerEngine::prepare(&files[0], SinkKind::Null, StartState::default(), VideoMode::AudioOnly);
         engine.follow_with(&files[1], SinkKind::Null, StartState::default());
         let person = Person { engine: Some(engine), start: StartState::default(), next: Some(files[1].clone()), is_paused: false };
         let shared = Arc::new(Mutex::new(person));
