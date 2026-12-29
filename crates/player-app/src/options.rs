@@ -249,7 +249,7 @@ struct CommandSpec {
 
 const CLI: CommandSpec = CommandSpec {
     usage: "player [options] [FILE]...",
-    description: "Play local files or playlists. FILE is optional and repeatable; -- ends options.",
+    description: "Play local files or playlists. FILE is optional and repeatable; -- ends options. Use thumbnail or preview for PPM output.",
     options: OPTION_SPECS,
     examples: &[
         &["player", "movie.mkv"],
