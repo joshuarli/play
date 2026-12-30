@@ -48,4 +48,4 @@ Run `player -h` or `player --help` for the complete command-line reference and e
 
 ## Limits
 
-Video currently decodes in software. Window rendering accepts a subset of 8-bit pixel formats; 10-bit input presentation is still open, and Metal output is SDR. Paths must be UTF-8. Linux requires musl and Wayland; glibc and X11 are not supported. [TODO.md](TODO.md) tracks the open playback and interaction limitations.
+Video currently decodes in software. Window rendering accepts a subset of 8-bit pixel formats; 10-bit input presentation is still open, and Metal output is SDR. Paths must be UTF-8. Linux requires musl and Wayland; glibc and X11 are not supported. [work/tickets](work/tickets) tracks the open playback and interaction limitations.

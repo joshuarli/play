@@ -1,0 +1,20 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-56"
+  },
+  "title": "Several Python unit-test files still run outside make test and CI",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The normal unit gate now runs the fast `MacosBuildDepsTest` subset, bundle, Linux container and Linux audit checks alongside the harness, CTRS and perfstat tests; `ProcessCpuTests` is also included. Current Linux CI has passed these named gates. The remaining `LibplaceboPythonTest`, build-flags and native-rpaths checks have documented standalone commands that need pinned Gluon, x86-64 musl/kache, and macOS/kache respectively. Their current native execution and setup costs are not established by the earlier 235 s discovery measurement. Where: `tests/harness.py` (`UNIT_TESTS`, `LINUX_UNIT_TESTS`); `tests/test_build_deps.py`, `tests/test_build_flags.py`, `tests/test_native_rpaths.py`; `AGENTS.md` (standalone verification commands).",
+  "recommendation": "Run and measure the documented remaining standalone targets on their pinned platforms, separating setup from execution cost. Retain the fast routine checks and the explicit native/tool-dependent targets unless actual qualification justifies a different roster; record the remaining costs.",
+  "scope": [
+    "tests/harness.py",
+    "tests/test_build_deps.py",
+    "tests/test_build_flags.py",
+    "tests/test_native_rpaths.py",
+    "AGENTS.md"
+  ]
+}

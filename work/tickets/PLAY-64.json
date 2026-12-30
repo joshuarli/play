@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-64"
+  },
+  "title": "Production presentation code still calls expect",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The playback crates avoid `unwrap` and `expect` in production. The presentation crates still have `expect` calls in Linux text rendering and the overlay build script. Presentation test helpers also use `expect`, which is fine in tests. Where: `crates/player-overlay/src/text/linux.rs:690`, `crates/player-overlay/src/text/linux.rs:810`, `crates/player-overlay/src/text/linux.rs:1052`, `crates/player-overlay/build.rs:17`, `crates/player-display/tests/present.rs`.",
+  "recommendation": "Replace the production `expect` calls with explicit handling. Check the crates with `make lint` in the musl container and run the Linux typography and Wayland presentation tests.",
+  "scope": [
+    "crates/player-overlay/src/text/linux.rs",
+    "crates/player-overlay/build.rs",
+    "crates/player-display/tests/present.rs"
+  ]
+}

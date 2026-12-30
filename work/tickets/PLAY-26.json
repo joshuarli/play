@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-26"
+  },
+  "title": "SubRip formatting is discarded instead of rendered",
+  "priority": "P3",
+  "state": "open",
+  "problem": "markup_free strips SubRip italic, bold, underline, strike, and font-color tags. TextBlock carries one style for the whole block, so the native text backends cannot preserve per-span formatting. The current limitation is deliberate in the parser but loses presentation information from supported subtitle files. Where: `crates/player-engine/src/sub.rs:208`, `crates/player-overlay/src/text.rs:36`.",
+  "recommendation": "Parse the supported SubRip tags into typed text spans and carry attributes through Core Text ranges and HarfBuzz runs, retaining plain-text fallback for malformed markup. Verify mixed styles and color within one line without broadening the SubRip-only format boundary. This needs someone with a Mac: no hosted job runs the Core Text half, so its drawing has to be checked there.",
+  "scope": [
+    "crates/player-engine/src/sub.rs",
+    "crates/player-overlay/src/text.rs"
+  ]
+}

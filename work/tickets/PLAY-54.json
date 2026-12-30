@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-54"
+  },
+  "title": "GUI letter bindings use US physical key positions",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Wayland discards the keymap and forwards keycodes; macOS drops the key event's character/modifier information. Both gui_key_name tables map fixed physical positions to US letters. A non-US layout therefore does not follow the displayed letter bindings; on AZERTY the US-Q position is labeled A but still invokes quit. TUI text input follows a different path. Where: `crates/player-display/src/display.rs:208`, `crates/player-display/bridge/metal_window.m:271`, `crates/player-app/src/window.rs:165`, `crates/player-app/src/window.rs:186`.",
+  "recommendation": "Translate printable keys through the active platform layout while retaining explicit handling for navigation and other non-text keys. On Wayland retain and interpret the owned keymap; on macOS use the event's translated character information. Verify quit, mute, and OSC controls with US and a non-US layout, including modifier behavior.",
+  "scope": [
+    "crates/player-display/src/display.rs",
+    "crates/player-display/bridge/metal_window.m",
+    "crates/player-app/src/window.rs"
+  ]
+}

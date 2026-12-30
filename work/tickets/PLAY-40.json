@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-40"
+  },
+  "title": "The hover benchmark does not establish its intended pointer rate",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The recorded hover run achieved about 6 Hz rather than the intended 60 Hz, with roughly 150 ms per synchronous IPC mouse command. The harness waits for each reply before its 1/60-second sleep; its JSON already reports the achieved pointer_rate_hz. The current bottleneck is unproven: a blocking present and harness waiting are candidates, not established causes. Historical CPU comparisons need this workload qualification. Where: `scripts/bench.py:624`, `crates/player-app/src/app.rs:715`, `crates/player-app/src/app.rs:794`, [benchmark results](docs/metrics.md).",
+  "recommendation": "Measure command round-trip time on a quiet qualified host and use the existing pointer_rate_hz result to establish the workload. Trace the delay through IPC polling and present before changing either the app or harness, and retain the achieved rate in performance comparisons. If app latency is confirmed, fix it separately from benchmark pacing and compare equivalent input workloads.",
+  "scope": [
+    "scripts/bench.py",
+    "crates/player-app/src/app.rs",
+    "docs/metrics.md"
+  ]
+}

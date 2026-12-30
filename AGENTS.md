@@ -2,7 +2,7 @@
 
 Player is a local-only media player built on a Rust playback engine, the vendored stripped FFmpeg 9.1 runtime, libplacebo, and an mpv-compatible application surface. The macOS release artifact is `dist/Player.app`; Linux musl produces `dist/player-<arch>-linux-musl.tar.xz` for x86_64 and aarch64. The Cargo workspace manifest is at the repository root and the crates are under `crates/`.
 
-The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; the active campaign is Rust-native media pipeline. Open tickets are in [TODO.md](TODO.md).
+The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; the active campaign is Rust-native media pipeline. Open tickets are in [work/tickets](work/tickets).
 
 ## Commands
 
@@ -49,7 +49,7 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
 - Rust owns the playback pipeline (demux, decode, scheduling, audio, video rendering, subtitles, OSD), startup configuration, playlist, command validation, playback state, local file I/O, the application surface, and the OSC. The only C in-tree code is the macOS window bridge; everything else is a pinned native dependency.
 - Native-boundary `unsafe` lives in `player-media`, `player-output`, `player-display`, `player-overlay`, `player-engine`, and `player-audio`. Each block states its safety argument.
 - CI builds three release archives on GitHub. A `v*` tag runs `.github/workflows/release.yml`, which publishes the macOS and both Linux tarballs with `SHA256SUMS`. Gates are local commands. Do not notarize.
-- `TODO.md` holds open work. Delete a ticket when it is done; git history is the record.
+- `work/tickets/` holds open work. Delete a ticket when it is done; git history is the record.
 
 ## Documents
 
@@ -63,4 +63,4 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds current and future work; 
 - [docs/rust-text-differential.md](docs/rust-text-differential.md): LAP-51 evidence for the Rust text stack against HarfBuzz and FreeType.
 - [docs/tui-design.md](docs/tui-design.md): terminal UI layout, art transport, and limits.
 - [docs/rfc/PLAY-30-osc-coordinates.md](docs/rfc/PLAY-30-osc-coordinates.md): draft OSC coordinate and injected-input contract.
-- [TODO.md](TODO.md): open work.
+- [work/tickets](work/tickets): open work.

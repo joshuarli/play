@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-30"
+  },
+  "title": "Windowed OSC input checks lack an agreed coordinate contract",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The earlier Retina run reported osc-areas in 2560x1440 backing pixels where the gate expected a 1280x720 layout, plus IPC pointer motion that did not reveal or hide the OSC. The current bridge converts native motion to backing pixels and real/injected input reach the app handlers; the current windowed failure remains unproven on hardware. Changing API units without a contract could break clients while merely hiding a test mismatch. Where: `crates/player-display/bridge/metal_window.m:295`, `crates/player-app/src/app.rs:821`, `crates/player-app/src/app.rs:1441`, `tests/osc_input.py:61`.",
+  "recommendation": "Resolve the coordinate and injected-input contract in the linked draft, then reproduce on a real Retina window for both backends. Derive expected hit regions from the actual output size and separately test motion-driven reveal/hide; keep headless coverage and verify 1x as well as 2x scaling. Design: [Draft RFC](docs/rfc/PLAY-30-osc-coordinates.md)",
+  "scope": [
+    "crates/player-display/bridge/metal_window.m",
+    "crates/player-app/src/app.rs",
+    "tests/osc_input.py"
+  ]
+}

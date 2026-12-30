@@ -1,0 +1,19 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-68"
+  },
+  "title": "Playback leftovers: double observe in sched step, unproven decoder finish case, VideoToolbox lease witness",
+  "priority": "P4",
+  "state": "open",
+  "problem": "On the default state arm, `Scheduler::step` calls `observe(now)` twice. A decoder finish without an output cursor discards converted samples, and reachability with pending samples remains unproven. The NV12/P010 tests compare imported frames with transferred frames across reuse, seek and shutdown. The earlier fault injection showed the import-ring test could pass after early lease release, so those pixel comparisons do not establish the release boundary. Where: `crates/player-engine/src/sched.rs:414`, `crates/player-audio/src/decode.rs:156`, `crates/player-output/src/context.rs:168`, `crates/player-engine/src/video.rs:592`.",
+  "recommendation": "Drop the redundant observe; show or rule out the finish case; add a test that fails when leases are released early.",
+  "scope": [
+    "crates/player-engine/src/sched.rs",
+    "crates/player-audio/src/decode.rs",
+    "crates/player-output/src/context.rs",
+    "crates/player-engine/src/video.rs"
+  ]
+}

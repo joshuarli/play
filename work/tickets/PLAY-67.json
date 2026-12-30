@@ -1,0 +1,19 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-67"
+  },
+  "title": "Small dead-code and safety leftovers from the application and harness pass",
+  "priority": "P4",
+  "state": "open",
+  "problem": "`Osc::overlay` and its `Rendered::full` field serve only tests. `GLSLANG_REV`, `SPIRV_HEADERS_REV` and `SPIRV_TOOLS_REV` are assigned in both dependency scripts and exported on macOS, with no in-tree consumers. The `play`, `mpv-diff` and `build` gates are registered outside both suites. Where: `crates/player-app/src/osc.rs` (`Osc::overlay`, `Rendered::full`); `scripts/build-deps.sh:131`, `scripts/build-deps-linux.sh:95`; `tests/harness.py` (gate roster).",
+  "recommendation": "Remove unused pins together when the resulting dependency-cache rebuild is acceptable. Review the test-only OSC cache and standalone gate callers before changing them.",
+  "scope": [
+    "crates/player-app/src/osc.rs",
+    "scripts/build-deps.sh",
+    "scripts/build-deps-linux.sh",
+    "tests/harness.py"
+  ]
+}

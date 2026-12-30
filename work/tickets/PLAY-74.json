@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-74"
+  },
+  "title": "VA-API presentation is a host transfer; native Linux validation outstanding",
+  "priority": "P3",
+  "state": "open",
+  "problem": "VA-API decode itself is wired into the scheduler: Linux defaults to `--hwdec=auto`, `player-media` creates a VA-API device when a DRM render node is present, and any failure falls back to software decode in `EngineVideo::open`. But every decoded VA-API frame is transferred to host memory (`av_hwframe_transfer_data`) before presentation, so playback pays a full-frame readback and gains no zero-copy benefit. No native Linux hardware run has validated frame delivery, seeking, or the transfer path on the vendored runtime; the x86 assembly build and checkasm gate run in CI, but comparative decode/startup/seek numbers on native Linux hardware do not exist yet. Where: `crates/player-media/src/video.rs` (`configure`, `transfer_to_software`), `crates/player-engine/src/video.rs:50` (`PresentedFrame::from_frame` transfers hardware frames on non-macOS), `scripts/release-linux.sh` README.",
+  "recommendation": "On a Linux host with a VA-API driver and render node, validate hwdec end to end (frame counts and hashes against software decode, seek, fallback with the node hidden). Then present VA-API surfaces without the host transfer where the Vulkan output allows it (dmabuf import through libplacebo), keeping the transfer as fallback. Record native Linux checkasm counts and `scripts/bench.py` / `scripts/measure.sh final` numbers in `docs/metrics.md`.",
+  "scope": [
+    "crates/player-media/src/video.rs",
+    "crates/player-engine/src/video.rs",
+    "scripts/release-linux.sh"
+  ]
+}

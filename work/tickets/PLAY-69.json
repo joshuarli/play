@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-69"
+  },
+  "title": "Verify windowed and audio paths after renderer changes",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Repeated screenshots can reuse `screenshot_renderer`. The windowed GUI case takes one screenshot and checks its dimensions, so it does not exercise reuse. The earlier GUI, GPU API, TUI, and CoreAudio checks were deferred. The current checklist still records window and hardware audio checks as pending. Where: `crates/player-app/src/app.rs:1492`, `tests/harness.py:436`, `tests/harness.py:1819`, [manual checklist](docs/manual-checklist.md).",
+  "recommendation": "When window and audio testing is permitted, run the GUI, GPU API, TUI and audio gates on macOS. Extend the screenshot case to take repeated screenshots and verify correct output through renderer reuse; investigate any failures.",
+  "scope": [
+    "crates/player-app/src/app.rs",
+    "tests/harness.py",
+    "docs/manual-checklist.md"
+  ]
+}
