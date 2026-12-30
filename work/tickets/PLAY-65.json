@@ -1,13 +1,1 @@
-{
-  "kind": "ticket",
-  "version": 2,
-  "ref": {
-    "repo": "joshuarli/play",
-    "id": "PLAY-65"
-  },
-  "title": "Public playback and presentation items with no callers",
-  "priority": "P3",
-  "state": "open",
-  "problem": "These public items have no workspace callers (two only test callers), so they are either API for external consumers or dead code. Where: AudioClock::is_paused, Resampler::buffered_input_frames, PlaybackState::supports_bool and supports_number, VideoFrame::pts_ticks, OverlayImage::alpha_at, Anchor::CENTER; output_latency and render_rgba (test callers only).",
-  "recommendation": "Decide per item: remove, or keep as documented API with a test that exercises the contract."
-}
+{"done_when":["Inventory each named item and all workspace callers, including test-only uses. For retained APIs exercise observable behavior in package tests. Require downstream compatibility review before removal, then build and test affected dependents."],"kind":"ticket","priority":"P3","problem":"These public items have no workspace callers (two only test callers), so they are either API for external consumers or dead code. Where: AudioClock::is_paused, Resampler::buffered_input_frames, PlaybackState::supports_bool and supports_number, VideoFrame::pts_ticks, OverlayImage::alpha_at, Anchor::CENTER; output_latency and render_rgba (test callers only).","recommendation":"Decide per item: remove, or keep as documented API with a test that exercises the contract.","ref":{"id":"PLAY-65","repo":"joshuarli/play"},"scope":["crates/player-audio/src","crates/player-core/src/state.rs","crates/player-media/src/video.rs","crates/player-output/src/render.rs","crates/player-overlay/src"],"state":"open","title":"Public playback and presentation items with no callers","version":2}
