@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-88"
+  },
+  "title": "Turning audio off in an audio-only file leaves playback running forever",
+  "priority": "P3",
+  "state": "open",
+  "problem": "With no track left to read, the scheduler never reaches the end of the file. It stays in `Playing`, and its position runs past the duration. Found by a random search over the scheduler simulation. Where: `crates/player-engine/src/sched.rs` (`Command::DisableAudio`).",
+  "recommendation": "Owner decision. Either end playback at once, or play silently and end at the duration. Compare with mpv first.",
+  "scope": [
+    "crates/player-engine/src/sched.rs"
+  ]
+}

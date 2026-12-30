@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-77"
+  },
+  "title": "H.264 interpolation narrowing: per-position range analysis and i16 slice",
+  "priority": "P2",
+  "state": "open",
+  "problem": "interpolation is the next kernel family by measured share (15.0% of sintel serial decode). First-pass tap6 intermediates on raw 8-bit samples fit i16 ([-2550, 10710], 3x headroom), but the j-position cascades apply tap6 to unclipped first-pass outputs and reach ±428400 — they cannot narrow without the bias/separation tricks ffmpeg's NEON uses. The simple positions (a/b/c/d/h/n and the e/g/p/r diagonal averages) can narrow because they only ever filter raw samples. Where: `vendor/oxideav-h264/src/mc.rs` (`luma`, `chroma`, `tap6`). More history: https://github.com/joshuarli/play/blob/cae4fc8064134518c4454766a4d3af02ecacc423/TODO.md (PLAY-77).",
+  "recommendation": "Defer further narrowing unless a new profile shows measurable interpolation cost. Follow the order below if that changes.",
+  "scope": [
+    "vendor/oxideav-h264/src/mc.rs"
+  ]
+}

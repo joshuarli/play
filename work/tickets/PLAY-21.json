@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-21"
+  },
+  "title": "Terminal-launched macOS keyboard focus still needs owner verification",
+  "priority": "P2",
+  "state": "open",
+  "problem": "Terminal-launch keyboard focus remains unverified on the current build. On the AppKit main thread, window creation sets the activation policy to regular, makes the window key, assigns the view as first responder, and requests app activation. The owner session check is still pending. Where: `crates/player-display/bridge/metal_window.m:80`, `crates/player-display/bridge/metal_window.m:399`, [manual checklist](docs/manual-checklist.md).",
+  "recommendation": "On an Apple Silicon Mac, launch `build/mpv FILE` from Terminal and verify immediate keyboard control under both Metal and Vulkan without clicking the window. Record the result and trace activation and focus at launch if it fails.",
+  "scope": [
+    "crates/player-display/bridge/metal_window.m",
+    "docs/manual-checklist.md"
+  ]
+}

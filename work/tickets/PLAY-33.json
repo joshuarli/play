@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-33"
+  },
+  "title": "Metal swapchain output is limited to 8-bit SDR",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The Metal swapchain sets `CAMetalLayer` to `BGRA8Unorm` and has no EDR/HDR output contract. The renderer already accepts 10-bit source frames, which still feed the same 8-bit layer. Where: `scripts/patches/libplacebo-metal.patch:2345`.",
+  "recommendation": "Define and implement the layer pixel format, extended-range content setting, EDR color space, and matching libplacebo swapchain color metadata together. Preserve an explicit SDR fallback and verify tone mapping and output range on a suitable display before claiming HDR support.",
+  "scope": [
+    "scripts/patches/libplacebo-metal.patch"
+  ]
+}

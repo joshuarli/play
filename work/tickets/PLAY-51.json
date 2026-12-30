@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-51"
+  },
+  "title": "CoreAudio buffer-allocation failure disposes the queue twice",
+  "priority": "P3",
+  "state": "open",
+  "problem": "Once CoreAudioSink owns the queue, an AudioQueueAllocateBuffer failure manually calls AudioQueueDispose and returns. Dropping the already-constructed sink calls stop_streaming and AudioQueueDispose on the same handle again. The duplicate cleanup is source-confirmed, but the allocation-failure path and its native outcome were not exercised on macOS. Where: `crates/player-audio/src/backend_coreaudio.rs:198`, `crates/player-audio/src/backend_coreaudio.rs:215`, `crates/player-audio/src/backend_coreaudio.rs:425`.",
+  "recommendation": "Transfer cleanup responsibility exactly once when constructing the sink and let its owner handle subsequent failures. Add an injected allocation failure after ownership transfer and assert one disposal, covering failure after an earlier buffer allocation as well.",
+  "scope": [
+    "crates/player-audio/src/backend_coreaudio.rs"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-53"
+  },
+  "title": "Large Finder open batches silently lose files",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The 64-slot input ring holds only 63 events and silently drops the next event when full. Early Finder opens accumulate in an array, then window creation enqueues the entire batch while the playback caller is blocked in dispatch_sync and cannot drain it. A batch of more than 63 valid local files therefore loses entries, while the Finder delegate reports success. This is deterministic from the queue/control flow; Finder was not exercised here. Where: `crates/player-display/bridge/metal_window.m:56`, `crates/player-display/bridge/metal_window.m:69`, `crates/player-display/bridge/metal_window.m:120`, `crates/player-display/bridge/metal_window.m:425`.",
+  "recommendation": "Deliver file-open batches through a representation that preserves the complete batch, or surface an explicit failure before claiming success. Keep any coalescing limited to input for which loss is acceptable. Verify a startup batch larger than the ring and repeated batches while ordinary input is pending.",
+  "scope": [
+    "crates/player-display/bridge/metal_window.m"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-65"
+  },
+  "title": "Public playback and presentation items with no callers",
+  "priority": "P3",
+  "state": "open",
+  "problem": "These public items have no workspace callers (two only test callers), so they are either API for external consumers or dead code. Where: AudioClock::is_paused, Resampler::buffered_input_frames, PlaybackState::supports_bool and supports_number, VideoFrame::pts_ticks, OverlayImage::alpha_at, Anchor::CENTER; output_latency and render_rgba (test callers only).",
+  "recommendation": "Decide per item: remove, or keep as documented API with a test that exercises the contract."
+}

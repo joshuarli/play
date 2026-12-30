@@ -1,0 +1,18 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/play",
+    "id": "PLAY-70"
+  },
+  "title": "Build the Linux container's C and C++ with the owned clang",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The Linux container still installs Alpine `build-base`, and the musl link wrapper uses the GCC unwinder. The parked branch `build/owned-clang` at `8276458` switches native C and C++ to clang from the owned tools v6 image, retains libstdc++ for prebuilt libshaderc, and uses compiler-rt and static LLVM libunwind. The branch has no PR and predates the current tools image pin and vendored FFmpeg 9.1 build. Where: `docker/linux/Dockerfile`, `docker/linux/musl-cc-wrap.sh`, `scripts/build-deps-linux.sh`; branch `build/owned-clang`.",
+  "recommendation": "Refresh the parked branch against `main` and adapt the compiler selection to the current owned tools image and vendored FFmpeg build. Verify the native dependency build, the release link closure and `make test` in the Linux container before opening a PR.",
+  "scope": [
+    "docker/linux/Dockerfile",
+    "docker/linux/musl-cc-wrap.sh",
+    "scripts/build-deps-linux.sh"
+  ]
+}
