@@ -13,5 +13,8 @@
   "scope": [
     "crates/player-display/bridge/metal_window.m",
     "docs/manual-checklist.md"
+  ],
+  "decision_ids": [
+    "PLAY-21/focus"
   ]
 }

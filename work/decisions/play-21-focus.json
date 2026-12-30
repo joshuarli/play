@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "id": "PLAY-21/focus",
+  "repo": "joshuarli/play",
+  "question": "On an Apple Silicon Mac, open a file with `build/mpv FILE` from Terminal and say whether the keyboard works without a click, under Metal and Vulkan.",
+  "kind": "action",
+  "options": [],
+  "reason": "Focus depends on a real desktop session, and the code has no recorded check in one.",
+  "risk": "If focus fails, the player ignores keys until you click it.",
+  "recommendation": null,
+  "blocked": [
+    {
+      "repo": "joshuarli/play",
+      "id": "PLAY-21"
+    }
+  ],
+  "evidence": [
+    {
+      "ref": "docs/manual-checklist.md",
+      "revision": "cb59685432205ac5f0198a87d5d997cceff8d9d5",
+      "status": "ready"
+    }
+  ],
+  "prerequisites": [],
+  "answers": [],
+  "fulfillment": []
+}
