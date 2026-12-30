@@ -1127,6 +1127,14 @@ pub(crate) struct InfoElement {
     writing_app: Box<str>,
 }
 
+impl InfoElement {
+    pub(crate) fn title_tag(&self) -> Option<Tag> {
+        let title = self.title.as_ref().filter(|title| !title.trim().is_empty())?;
+        let title = Arc::new(title.to_string());
+        Some(Tag { raw: RawTag::new("TITLE", title.clone()), std: Some(StandardTag::TrackTitle(title)) })
+    }
+}
+
 impl EbmlElement<MkvSchema> for InfoElement {
     const TYPE: MkvElement = MkvElement::Info;
 
@@ -1182,12 +1190,9 @@ impl EbmlElement<MkvSchema> for InfoElement {
             timestamp_scale,
             duration,
             title: title.map(|it| it.into_boxed_str()),
-            muxing_app: muxing_app
-                .ok_or(EbmlError::ElementError("mkv: missing info muxing app"))?
-                .into_boxed_str(),
-            writing_app: writing_app
-                .ok_or(EbmlError::ElementError("mkv: missing info writing app"))?
-                .into_boxed_str(),
+            // Nothing depends on these names, so a file that misses one can be read.
+            muxing_app: muxing_app.unwrap_or_default().into_boxed_str(),
+            writing_app: writing_app.unwrap_or_default().into_boxed_str(),
         })
     }
 }
@@ -1404,6 +1409,11 @@ impl EbmlElement<MkvSchema> for TagsElement {
 pub type TargetTagsMap = HashMap<TargetUid, Vec<Tag>>;
 
 impl TagsElement {
+    /// A segment can have several of these elements, for which no order is stated.
+    pub(crate) fn joined(elements: Vec<TagsElement>) -> Self {
+        TagsElement { tags: elements.into_iter().flat_map(|element| element.tags).collect() }
+    }
+
     pub(crate) fn into_metadata(
         mut self,
         target_tags: &mut TargetTagsMap,

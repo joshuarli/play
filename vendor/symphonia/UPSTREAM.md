@@ -61,5 +61,6 @@ Modified in this repository after vendoring, so not pristine:
 - `symphonia-format-mkv`: without cues, a seek looks by halves for a cluster before the time and walks from there. Before, it walked all clusters up to the time, which are thousands of reads in a long recording. The walked clusters stay in order, with a mark at each gap, and a gap is filled when the last keyframe can be in it (2026-12-27).
 - `symphonia-format-isomp4`: a seek in a fragmented file looks by halves for the fragments around the time, by the times in `tfdt`. Before, it read all fragments up to the time. The fragments that are passed over aren't known then, so a seek back can forget the known ones and start anew. If the fragments don't say their times, or these aren't in order, all are read as before (2026-12-27).
 - `symphonia-format-isomp4`: the last fragment is read even if no `mdat` header follows it (2026-12-27).
+- `symphonia-format-mkv`: the title of the segment is a tag, and attached pictures are visuals, the one named `cover.*` as the front cover. The tags of all `Tags` elements are in one revision, not each in one that hides those before it. A file without the names of the programs that wrote it opens (2026-12-27).
 
 `git log -- vendor/symphonia` lists every local change. Keep local changes in those commits so a refresh can reapply them.

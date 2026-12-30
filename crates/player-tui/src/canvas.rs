@@ -1,17 +1,39 @@
 use std::fmt::Write as _;
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::art::Rgb;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
+    /// What is written over the character, such as accents, and then zeros.
+    pub marks: [char; MAX_MARKS],
     pub fg: Rgb,
     pub bg: Rgb,
     pub bold: bool,
     pub half: Option<(Rgb, Rgb)>,
     pub cont: bool,
+}
+
+/// Enough for any language. More are left out.
+pub const MAX_MARKS: usize = 4;
+
+const NO_MARKS: [char; MAX_MARKS] = ['\0'; MAX_MARKS];
+
+/// How many cells a character takes. A mark takes none, because it is written over the one before it.
+pub fn char_width(ch: char) -> usize {
+    ch.width().unwrap_or(1)
+}
+
+pub fn text_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// Whether a character that takes no cell would change more than the one before it: the direction of the line, or
+/// the width of a symbol.
+fn is_left_out(ch: char) -> bool {
+    matches!(ch, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fe0f}')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +58,7 @@ impl Canvas {
             cells: vec![
                 Cell {
                     ch: ' ',
+                    marks: NO_MARKS,
                     fg: (242, 238, 232),
                     bg,
                     bold: false,
@@ -56,7 +79,7 @@ impl Canvas {
     }
 
     pub fn set(&mut self, x: usize, y: usize, ch: char, fg: Rgb, bg: Rgb, bold: bool) {
-        let width = ch.width().unwrap_or(1).max(1);
+        let width = char_width(ch).max(1);
         if width > 2 {
             return;
         }
@@ -67,6 +90,7 @@ impl Canvas {
             if let Some(index) = self.index(x, y) {
                 self.cells[index] = Cell {
                     ch,
+                    marks: NO_MARKS,
                     fg,
                     bg,
                     bold,
@@ -75,6 +99,7 @@ impl Canvas {
                 };
                 self.cells[index + 1] = Cell {
                     ch: ' ',
+                    marks: NO_MARKS,
                     fg,
                     bg,
                     bold,
@@ -85,6 +110,7 @@ impl Canvas {
         } else if let Some(index) = self.index(x, y) {
             self.cells[index] = Cell {
                 ch,
+                marks: NO_MARKS,
                 fg,
                 bg,
                 bold,
@@ -96,26 +122,38 @@ impl Canvas {
 
     pub fn put(&mut self, x: usize, y: usize, text: &str, fg: Rgb, bg: Rgb, bold: bool) -> usize {
         let mut cursor = x;
+        let mut last: Option<usize> = None;
         for ch in text.chars() {
             if ch == '\n' {
                 break;
             }
             let ch = if ch.is_control() { ' ' } else { ch };
-            let width = ch.width().unwrap_or(1).max(1);
+            let width = char_width(ch);
+            if width == 0 {
+                // Few terminals join symbols into one, such as a family.
+                let is_joiner = |index: usize| ch == '\u{200d}' && char_width(self.cells[index].ch) == 2;
+                if let Some(index) = last.filter(|index| !is_left_out(ch) && !is_joiner(*index))
+                    && let Some(mark) = self.cells[index].marks.iter_mut().find(|mark| **mark == '\0')
+                {
+                    *mark = ch;
+                }
+                continue;
+            }
             if cursor + width > self.cols {
                 break;
             }
             self.set(cursor, y, ch, fg, bg, bold);
+            last = self.index(cursor, y);
             cursor += width;
         }
         cursor
     }
 
     pub fn center(&mut self, y: usize, text: &str, fg: Rgb, bg: Rgb, bold: bool) {
-        let width = text.width();
+        let width = text_width(text);
         if width > self.cols {
             let text = truncate(text, self.cols);
-            let x = (self.cols - text.width()) / 2;
+            let x = (self.cols - text_width(&text)) / 2;
             self.put(x, y, &text, fg, bg, bold);
         } else {
             self.put((self.cols - width) / 2, y, text, fg, bg, bold);
@@ -123,7 +161,7 @@ impl Canvas {
     }
 
     pub fn put_right(&mut self, right: usize, y: usize, text: &str, fg: Rgb, bg: Rgb) {
-        let width = text.width();
+        let width = text_width(text);
         if width >= right {
             self.put(0, y, &truncate(text, right), fg, bg, false);
         } else {
@@ -137,6 +175,7 @@ impl Canvas {
                 if let Some(index) = self.index(col, row) {
                     self.cells[index] = Cell {
                         ch: ' ',
+                        marks: NO_MARKS,
                         fg: (242, 238, 232),
                         bg,
                         bold: false,
@@ -175,6 +214,7 @@ impl Canvas {
         if let Some(index) = self.index(x, y) {
             self.cells[index] = Cell {
                 ch: '▀',
+                marks: NO_MARKS,
                 fg: top,
                 bg: bottom,
                 bold: false,
@@ -220,6 +260,14 @@ impl Canvas {
                     current = Some(style);
                 }
                 out.push(cell.ch);
+                if cell.marks != NO_MARKS {
+                    out.extend(cell.marks.iter().filter(|mark| **mark != '\0'));
+                    // Terminals don't agree on how wide the result is, so say where the next cell is.
+                    let next = x + 1 + char_width(cell.ch);
+                    if next <= self.cols {
+                        let _ = write!(out, "\x1b[{};{next}H", y + 1);
+                    }
+                }
             }
             out.push_str("\x1b[0m");
         }
@@ -229,7 +277,7 @@ impl Canvas {
 }
 
 pub fn truncate(text: &str, max: usize) -> String {
-    if text.width() <= max {
+    if text_width(text) <= max {
         return text.to_owned();
     }
     if max == 0 {
@@ -238,7 +286,7 @@ pub fn truncate(text: &str, max: usize) -> String {
     let mut out = String::new();
     let mut width = 0;
     for ch in text.chars() {
-        let ch_width = ch.width().unwrap_or(1).max(1);
+        let ch_width = char_width(ch);
         if width + ch_width + 1 > max {
             break;
         }
@@ -252,6 +300,23 @@ pub fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_are_written_with_the_character_before_them() {
+        let (fg, bg) = ((255, 255, 255), (0, 0, 0));
+        let mut canvas = Canvas::new(6, 1, bg);
+        assert_eq!(canvas.put(0, 0, "e\u{323}\u{302}\u{202e}語\u{301}a", fg, bg, false), 4);
+        assert_eq!(canvas.cells[0].marks, ['\u{323}', '\u{302}', '\0', '\0']);
+        assert_eq!((canvas.cells[1].ch, canvas.cells[3].ch), ('語', 'a'));
+        assert!(canvas.render(None).contains("e\u{323}\u{302}\u{1b}[1;2H語\u{301}\u{1b}[1;4Ha"));
+        assert_eq!(truncate("e\u{301}e\u{301}e\u{301}", 3), "e\u{301}e\u{301}e\u{301}");
+        assert_eq!(truncate("e\u{301}e\u{301}e\u{301}", 2), "e\u{301}…");
+        assert_eq!(canvas.put(0, 0, "👨\u{200d}👩", fg, bg, false), 4);
+        assert_eq!(canvas.cells[0].marks, NO_MARKS);
+        // A mark has nothing to go over at the start of a text.
+        assert_eq!(canvas.put(5, 0, "\u{301}b", fg, bg, false), 6);
+        assert_eq!((canvas.cells[5].ch, canvas.cells[5].marks), ('b', NO_MARKS));
+    }
 
     #[test]
     fn wide_characters_occupy_two_cells() {

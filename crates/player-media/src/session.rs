@@ -678,6 +678,9 @@ fn same_stream(a: &StreamInfo, b: &StreamInfo) -> bool {
 
 fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
     use symphonia::core::meta::StandardTag;
+    if let Some(name) = matroska_tag_key(&tag.raw.key) {
+        return name;
+    }
     if let Some(standard) = &tag.std {
         let name = match standard {
             StandardTag::TrackTitle(_) | StandardTag::ChapterTitle(_) => "title",
@@ -703,6 +706,23 @@ fn pilot_tag_key(tag: &symphonia::core::meta::Tag) -> String {
         return name.to_string();
     }
     tag.raw.key.to_ascii_lowercase()
+}
+
+/// The key of a Matroska tag that says what it is about, such as `ALBUM@TITLE`. FFmpeg writes all tags of a song or
+/// film as those of its album or movie, which need no name of that.
+fn matroska_tag_key(raw: &str) -> Option<String> {
+    let (target, name) = raw.split_once('@')?;
+    let is_whole = matches!(target, "ALBUM" | "MOVIE");
+    let key = match name {
+        "TITLE" if target == "ALBUM" => "album",
+        "TITLE" if matches!(target, "MOVIE" | "TRACK" | "SONG" | "EPISODE") => "title",
+        "ARTIST" | "ALBUM" | "ALBUM_ARTIST" | "COMPOSER" | "GENRE" | "COMMENT" | "ENCODER" => name,
+        "DATE" | "DATE_RELEASED" | "DATE_RECORDED" => "date",
+        "PART_NUMBER" => "track",
+        _ if is_whole => name,
+        _ => return None,
+    };
+    Some(key.to_ascii_lowercase())
 }
 
 /// A genre can be a number in the file.
@@ -1455,7 +1475,15 @@ impl MediaSession {
                 // which are joined as ffmpeg does it.
                 let mut seen = std::collections::HashMap::new();
                 for tag in &revision.media.tags {
-                    let key = pilot_tag_key(tag);
+                    let mut key = pilot_tag_key(tag);
+                    // An MKV can say the same of the song and of its album. The song comes first.
+                    let is_known = |key: &str| out.iter().any(|(known, _): &(String, String)| known == key);
+                    if tag.raw.key == "ALBUM@ARTIST" && is_known("artist") && !seen.contains_key("album@artist") {
+                        key = "album_artist".to_string();
+                    }
+                    if tag.raw.key.contains('@') && !seen.contains_key(&tag.raw.key.to_ascii_lowercase()) && is_known(&key) {
+                        continue;
+                    }
                     if key.is_empty() {
                         // Split-off fragments never consume the raw key.
                         continue;
@@ -3562,6 +3590,65 @@ mod tests {
 
     fn pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
         tags.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    }
+
+    /// A Matroska element with a size of four bytes.
+    fn mkv(id: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        [id, &(0x1000_0000 | body.len() as u32).to_be_bytes(), &body].concat()
+    }
+
+    /// FFmpeg writes all tags without saying what they are about. MKVToolNix has those of the song and of its album,
+    /// each on a level of its own. The title is that of the segment.
+    #[test]
+    fn the_tags_and_covers_of_a_matroska_file_are_read() {
+        let tag = |level: Option<u8>, tags: &[(&str, &str)]| {
+            let target = level.map(|level| mkv(&[0x68, 0xca], &[&[level]])).unwrap_or_default();
+            let named = |(name, value): &(&str, &str)| {
+                mkv(&[0x67, 0xc8], &[&mkv(&[0x45, 0xa3], &[name.as_bytes()]), &mkv(&[0x44, 0x87], &[value.as_bytes()])])
+            };
+            let tags = tags.iter().flat_map(named).collect::<Vec<u8>>();
+            mkv(&[0x73, 0x73], &[&mkv(&[0x63, 0xc0], &[&target]), &tags])
+        };
+        let elements = |tags: &[Vec<u8>]| tags.iter().flat_map(|tag| mkv(&[0x12, 0x54, 0xc3, 0x67], &[tag])).collect::<Vec<u8>>();
+        let file = |title: &str, rest: &[&[u8]]| {
+            let head = mkv(&[0x1a, 0x45, 0xdf, 0xa3], &[&mkv(&[0x42, 0x82], &[b"matroska"])]);
+            let info = mkv(&[0x15, 0x49, 0xa9, 0x66], &[&mkv(&[0x7b, 0xa9], &[title.as_bytes()])]);
+            let sound = mkv(&[0xe1], &[&mkv(&[0xb5], &[&8000f32.to_be_bytes()]), &mkv(&[0x9f], &[&[1]]), &mkv(&[0x62, 0x64], &[&[16]])]);
+            let number = [mkv(&[0xd7], &[&[1]]), mkv(&[0x73, 0xc5], &[&[1]]), mkv(&[0x83], &[&[2]])].concat();
+            let track = mkv(&[0xae], &[&number, &mkv(&[0x86], &[b"A_PCM/INT/LIT"]), &sound]);
+            let block = mkv(&[0xa3], &[&[0x81, 0, 0, 0x80], &[0; 1600]]);
+            let cluster = mkv(&[0x1f, 0x43, 0xb6, 0x75], &[&mkv(&[0xe7], &[&[0]]), &block]);
+            let tracks = mkv(&[0x16, 0x54, 0xae, 0x6b], &[&track]);
+            [head, mkv(&[0x18, 0x53, 0x80, 0x67], &[&info, &tracks, &rest.concat(), &cluster])].concat()
+        };
+
+        let ffmpeg = [("ARTIST", "Mira"), ("ALBUM", "Low"), ("DATE", "2026"), ("PART_NUMBER", "3/12"), ("ALBUM_ARTIST", "Vale")];
+        let (tags, ..) = tags_of("a.mka", &file("Night", &[&elements(&[tag(None, &ffmpeg)])]));
+        let names = [("title", "Night"), ("artist", "Mira"), ("album", "Low"), ("date", "2026"), ("track", "3/12"), ("album_artist", "Vale")];
+        assert_eq!(tags, pairs(&names));
+
+        let album = tag(Some(50), &[("TITLE", "Low"), ("ARTIST", "Vale"), ("DATE_RELEASED", "2026")]);
+        let song = tag(Some(30), &[("TITLE", "Night"), ("ARTIST", "Mira"), ("PART_NUMBER", "3")]);
+        let (mut tags, ..) = tags_of("b.mka", &file("", &[&elements(&[album, song])]));
+        tags.sort();
+        let names = [("album", "Low"), ("album_artist", "Vale"), ("artist", "Mira"), ("date", "2026"), ("title", "Night"), ("track", "3")];
+        assert_eq!(tags, pairs(&names));
+
+        let attached = |name: &str, kind: &str, data: &[u8]| {
+            let named = [mkv(&[0x46, 0x6e], &[name.as_bytes()]), mkv(&[0x46, 0x60], &[kind.as_bytes()])].concat();
+            mkv(&[0x61, 0xa7], &[&named, &mkv(&[0x46, 0x5c], &[data]), &mkv(&[0x46, 0xae], &[&[data[0]]])])
+        };
+        let (font, back) = (attached("a.ttf", "font/ttf", b"1"), attached("back.png", "image/png", b"2"));
+        let files = mkv(&[0x19, 0x41, 0xa4, 0x69], &[&font, &back, &attached("Cover.jpg", "image/jpeg", b"3")]);
+        let path = std::env::temp_dir().join(format!("play-attached-{}.mka", std::process::id()));
+        std::fs::write(&path, file("Night", &[&files])).expect("writes");
+        let session = MediaSession::open(&path);
+        std::fs::remove_file(&path).expect("cleans up");
+        let session = session.expect("opens");
+        assert_eq!(session.metadata(), pairs(&[("title", "Night")]));
+        assert_eq!(session.cover().expect("reads").expect("a cover").data, b"3");
+        assert_eq!(session.streams().iter().filter(|stream| stream.attached).count(), 2);
     }
 
     /// iTunes wrote the sizes of ID3v2.4 frames as plain numbers. Text that is stated as Latin-1 is often Windows-1252.
