@@ -298,11 +298,14 @@ mod asm {
             });
             nasm.flag(&format!("-I{}/", out_dir.to_str().unwrap()));
             nasm.flag("-Isrc/");
-            let obj = nasm.compile_objects().unwrap_or_else(|e| {
+            let mut obj = nasm.compile_objects().unwrap_or_else(|e| {
                 println!("cargo:warning={e}");
                 panic!("NASM build failed. Make sure you have nasm installed or disable the \"asm\" feature.\n\
                     You can get NASM from https://nasm.us or your system's package manager.\n\nerror: {e}");
             });
+            // nasm-rs returns the objects in the order its parallel jobs finish.
+            // In a fixed order the archive is the same for every build.
+            obj.sort_unstable();
 
             // cc is better at finding the correct archiver
             let mut cc = cc::Build::new();
